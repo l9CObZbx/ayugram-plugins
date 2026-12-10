@@ -3,7 +3,7 @@ __id__ = "media_organizer"
 __name__ = "Media Organizer"
 __description__ = "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 __category__ = ["chats", "tools"]
 
 from dataclasses import dataclass
@@ -25,6 +25,7 @@ class _Entry:
     size: int
     duration: int
     date: int
+    source_group: int = 0
 
 
 def _plan(entries, limit):
@@ -34,10 +35,39 @@ def _plan(entries, limit):
     result = []
     for entry in entries:
         family = "visual" if entry.kind in ("photo", "video") else entry.kind
-        if not result or result[-1][0] != family or len(result[-1][1]) == limit:
+        if entry.kind == "gif" or not result or result[-1][0] != family or len(result[-1][1]) == limit:
             result.append((family, []))
         result[-1][1].append(entry)
     return tuple(tuple(chunk) for _, chunk in result)
+
+
+def _original_key(entry):
+    return (entry.key[0], "album", entry.source_group) if entry.source_group else (
+        entry.key[0], "message", entry.key[1])
+
+
+def _original_order(entries):
+    albums = {}
+    for entry in sorted(entries, key=lambda item: (item.date, item.key)):
+        albums.setdefault(_original_key(entry), []).append(entry)
+    return [entry for album in albums.values() for entry in album]
+
+
+def _original_breaks(entries):
+    return {right.key for left, right in zip(entries, entries[1:])
+            if _original_key(left) != _original_key(right)}
+
+
+def _editor_plan(entries, limit, boundaries):
+    if boundaries is None:
+        return _plan(entries, limit)
+    groups, run = [], []
+    for entry in entries:
+        if run and entry.key in boundaries:
+            groups.extend(_plan(run, limit))
+            run = []
+        run.append(entry)
+    return tuple(groups) + _plan(run, limit)
 
 
 def _sort(entries, field, desc=False):
@@ -66,6 +96,19 @@ def _message_blocked(owner, media):
                 or getattr(owner, "ayuDeleted", False) or owner.ttl or owner.ttl_period
                 or media.ttl_seconds
                 or getattr(owner, "ephemeral_receiver_bot_id", 0))
+
+
+def _server_failure(text):
+    tag = text.strip().upper()
+    if tag.startswith("FILE_REFERENCE"):
+        return "reference"
+    if tag.startswith(("FLOOD_WAIT", "SLOWMODE_WAIT")):
+        return "rate"
+    if tag.startswith(("CHAT_SEND_", "CHAT_WRITE_", "CHAT_FORWARDS_", "USER_BANNED", "USER_IS_BLOCKED", "PEER_ID_INVALID")):
+        return "rights"
+    if tag in ("MEDIA_INVALID", "MEDIA_EMPTY", "MULTI_MEDIA_TOO_LONG", "GROUPED_MEDIA_INVALID", "DOCUMENT_INVALID", "PHOTO_INVALID"):
+        return "format"
+    return "server"
 
 
 from android.content import ClipData
@@ -292,7 +335,11 @@ class MediaOrganizer(BasePlugin):
             view = menu.getItem(_ACTION_ID)
             show = self._ordinary(chat) and any(int(m.size()) > 0 for m in self._selection_maps(chat))
             if view is None and show:
-                view = menu.addItem(_ACTION_ID, int(self.classes["Mark"].msg_forward))
+                drawable = self.classes["Mark"]
+                icon = getattr(drawable, "msg_media", None)
+                if icon is None:
+                    icon = jclass("android.R$drawable").ic_menu_gallery
+                view = menu.addItem(_ACTION_ID, int(icon))
                 view.setContentDescription(self._t("Organize media", "整理媒体"))
                 ref = WeakReference(chat)
                 epoch = self.epoch
@@ -369,9 +416,10 @@ class MediaOrganizer(BasePlugin):
         if isinstance(media, self.classes["Photo"]):
             kind, reference = "photo", media.photo
         elif isinstance(media, self.classes["Document"]):
-            if message.isSticker() or message.isAnimatedSticker() or message.isRoundVideo() or message.isVoice() or message.isGif():
+            if message.isSticker() or message.isAnimatedSticker() or message.isRoundVideo() or message.isVoice():
                 return None
-            kind = "video" if message.isVideo() else ("music" if message.isMusic() else "file")
+            kind = ("gif" if message.isGif() else "video" if message.isVideo() else
+                    "music" if message.isMusic() else "file")
             reference = media.document
         else:
             return None
@@ -382,10 +430,11 @@ class MediaOrganizer(BasePlugin):
                 or reference.file_reference is None or len(reference.file_reference) == 0):
             return None
         key = (int(message.getDialogId()), int(message.getId()))
-        labels = {"photo": ("Photo", "图片"), "video": ("Video", "视频"), "file": ("File", "文件"), "music": ("Audio", "音频")}
+        labels = {"photo": ("Photo", "图片"), "video": ("Video", "视频"), "file": ("File", "文件"), "music": ("Audio", "音频"), "gif": ("GIF", "动图")}
         name = (str(message.getDocumentName() or "") if kind != "photo" else "") or self._t(*labels[kind])
         return _Entry(message, media, reference, key, kind, name[:250], max(0, int(message.getSize())),
-                      max(0, int(message.getDuration())) if kind == "video" else 0, int(owner.date))
+                      max(0, int(message.getDuration())) if kind == "video" else 0, int(owner.date),
+                      int(getattr(owner, "grouped_id", 0) or 0))
 
     def _open(self, chat):
         if not self._ordinary(chat) or not chat.getActionBar().isActionModeShowed():
@@ -409,8 +458,7 @@ class MediaOrganizer(BasePlugin):
             self._alert(chat, self._t("No eligible media. Protected, expired and unsupported items are excluded.",
                                       "没有可整理的媒体。受保护、过期和不支持的内容会被排除。"))
             return
-        entries.sort(key=lambda entry: (entry.date, entry.key))
-        self._editor(chat, account, entries, skipped)
+        self._editor(chat, account, _original_order(entries), skipped)
 
     def _dp(self, n):
         return int(self.classes["A"].dp(float(n)))
@@ -456,31 +504,58 @@ class MediaOrganizer(BasePlugin):
             wrapper.addView(view)
         return view
 
-    def _thumbnail(self, ctx, account, entry):
-        # Only a native small thumbnail is requested; never the selected full-size media.
+    def _thumbnail(self, ctx, account, entry, preview=False):
+        # Request an app-native thumbnail only, not the media file.
         view = self.classes["Thumb"](ctx)
         view.getImageReceiver().setCurrentAccount(account)
+        view.setRoundRadius(self._dp(6))
+        view.setAspectFit(bool(preview))
         thumb = None
+        cap = 640 if preview else 320
+        icon = int(jclass("android.R$drawable").ic_menu_gallery)
         if not getattr(entry.media, "spoiler", False):
             ref = entry.reference
             sizes = ref.sizes if entry.kind == "photo" else ref.thumbs
-            size = self.classes["Files"].getClosestPhotoSizeWithSize(sizes, 55, True)
-            if size is not None and max(int(size.w), int(size.h)) <= 160:
-                if entry.kind == "photo":
-                    thumb = self.classes["Location"].getForPhoto(size, ref)
-                else:
-                    thumb = self.classes["Location"].getForDocument(size, ref)
+            if sizes is not None:
+                # Use the largest small thumbnail already offered by the server, including
+                # stripped thumbnails (which may have unset dimensions).
+                chosen, best = None, -1
+                for i in range(int(sizes.size())):
+                    candidate = sizes.get(i)
+                    side = max(int(candidate.w), int(candidate.h))
+                    if side <= cap and side > best:
+                        chosen, best = candidate, side
+                if chosen is not None:
+                    if entry.kind == "photo":
+                        thumb = self.classes["Location"].getForPhoto(chosen, ref)
+                    else:
+                        thumb = self.classes["Location"].getForDocument(chosen, ref)
         if thumb is not None:
-            view.setImage(thumb, "48_48", "jpg", ctx.getDrawable(int(self.classes["Mark"].msg_forward)), entry.message)
+            view.setImage(thumb, "240_240" if preview else "96_96",
+                          ctx.getDrawable(icon), entry.message)
         else:
-            view.setImageResource(int(self.classes["Mark"].msg_forward))
+            view.setImageResource(icon)
         return view
+
+    def _show_thumbnail(self, chat, account, entry):
+        try:
+            builder = self._builder(chat)
+            builder.set_title(entry.name)
+            panel = LinearLayout(chat.getParentActivity())
+            panel.setOrientation(1)
+            panel.addView(self._thumbnail(panel.getContext(), account, entry, True),
+                          LinearLayout.LayoutParams(-1, self._dp(230)))
+            builder.set_view(panel)
+            builder.set_positive_button(self._t("Close", "关闭"), None)
+            self._shown(builder)
+        except Exception as exc:
+            self._log("thumbnail preview unavailable", exc)
 
     def _editor(self, chat, account, entries, skipped):
         ctx = chat.getParentActivity()
         if ctx is None:
             return
-        state = {"limit": 10, "drag": None}
+        state = {"limit": 10, "breaks": _original_breaks(entries), "drag": None}
         epoch = self.epoch
         wrap = LinearLayout(ctx)
         wrap.setOrientation(1)
@@ -492,52 +567,110 @@ class MediaOrganizer(BasePlugin):
         wrap.addView(info)
         scroll = ScrollView(ctx)
         screen_dp = int(ctx.getResources().getConfiguration().screenHeightDp)
-        wrap.addView(scroll, LinearLayout.LayoutParams(-1, self._dp(max(140, min(330, screen_dp - 340)))))
+        wrap.addView(scroll, LinearLayout.LayoutParams(-1, self._dp(max(140, min(520, screen_dp - 240)))))
         listing = LinearLayout(ctx)
         listing.setOrientation(1)
         scroll.addView(listing)
 
+        def plan():
+            return _editor_plan(entries, state["limit"], state["breaks"])
+
+        def toggle_boundary(index):
+            if not self.active or self.epoch is not epoch or index < 1:
+                return
+            breaks = {chunk[0].key for chunk in plan()[1:]}
+            key = entries[index].key
+            if key in breaks:
+                breaks.remove(key)
+            else:
+                breaks.add(key)
+            state["limit"], state["breaks"] = 10, breaks
+            render()
+
         def render():
             if not self.active or self.epoch is not epoch:
                 return
-            chunks = _plan(entries, state["limit"])
-            groups = " + ".join(str(len(chunk)) for chunk in chunks) or "0"
-            status = self._t(f"{len(entries)} items • grouping: {groups}", f"{len(entries)} 项 · 分组：{groups}")
+            chunks = plan()
+            detail = self._t(f"{len(entries)} items · {len(chunks)} groups",
+                             f"{len(entries)} 项 · {len(chunks)} 组")
             if skipped:
-                status += self._t(f" • {skipped} excluded", f" · 已排除 {skipped} 项")
-            info.setText(status)
+                detail += self._t(f" · {skipped} excluded", f" · 已排除 {skipped} 项")
+            info.setText(detail)
             listing.removeAllViews()
-            for i, entry in enumerate(entries):
-                item = LinearLayout(ctx)
-                item.setGravity(16)
-                item.setPadding(self._dp(4), self._dp(5), 0, self._dp(5))
-                listing.addView(item)
-                try:
-                    thumb = self._thumbnail(ctx, account, entry)
-                except Exception:
-                    thumb = self._label(ctx, chat, "▪")
-                item.addView(thumb, LinearLayout.LayoutParams(self._dp(42), self._dp(42)))
-                from datetime import datetime
-                stamp = datetime.fromtimestamp(entry.date).strftime("%Y-%m-%d %H:%M")
-                amount = f"{entry.size / 1048576:.2f} MiB" if entry.size else self._t("Unknown size", "大小未知")
-                duration = f" · {entry.duration // 60}:{entry.duration % 60:02d}" if entry.duration else ""
-                label = self._label(ctx, chat, f"{i + 1}. {entry.name}\n{amount}{duration}\n{stamp}", 12)
-                label.setMaxLines(3)
-                label.setPadding(self._dp(8), 0, 0, 0)
-                item.addView(label, LinearLayout.LayoutParams(0, -2, 1.0))
-                self._button(item, chat, "↑", lambda index=i: shift(index, index - 1)).setContentDescription(self._t("Move up", "上移"))
-                self._button(item, chat, "↓", lambda index=i: shift(index, index + 1)).setContentDescription(self._t("Move down", "下移"))
-                self._button(item, chat, "×", lambda index=i: remove(index)).setContentDescription(self._t("Remove", "移除"))
-                label.setOnLongClickListener(OnLongClickListener(lambda view, index=i: start_drag(view, index)))
-                item.setOnDragListener(_Drop(lambda view, event, index=i: drop(view, event, index)))
+            i = 0
+            for group_idx, chunk in enumerate(chunks, 1):
+                start = i
+                same_album = all(_original_key(entry) == _original_key(chunk[0]) for entry in chunk)
+                tag = (self._t("Original album", "原相册") if chunk[0].source_group
+                       else self._t("Original message", "原消息")) if same_album else ""
+                header = LinearLayout(ctx)
+                header.setGravity(16)
+                caption = self._t(f"Group {group_idx} • {len(chunk)} items", f"第 {group_idx} 组 · {len(chunk)} 项")
+                caption += f" · {tag}" if tag else ""
+                title = self._label(ctx, chat, caption, 14)
+                title.setPadding(self._dp(6), self._dp(9), 0, self._dp(6))
+                title.setTypeface(None, 1)
+                header.addView(title, LinearLayout.LayoutParams(0, -2, 1.0))
+                if start and len(chunks[group_idx - 2]) + len(chunk) <= _MAX_ALBUM and len(
+                        _plan(chunks[group_idx - 2] + chunk, _MAX_ALBUM)) == 1:
+                    self._button(header, chat, self._t("Join above", "并入上一组"),
+                                 lambda index=start: toggle_boundary(index))
+                listing.addView(header)
+                for row, entry in enumerate(chunk):
+                    index = i
+                    i += 1
+                    item = LinearLayout(ctx)
+                    item.setGravity(16)
+                    item.setPadding(self._dp(4), self._dp(4), 0, self._dp(4))
+                    listing.addView(item)
+                    try:
+                        thumb = self._thumbnail(ctx, account, entry)
+                        if not getattr(entry.media, "spoiler", False):
+                            thumb.setOnClickListener(OnClickListener(
+                                lambda _, current=entry: self._show_thumbnail(chat, account, current)))
+                    except Exception as exc:
+                        self._log("thumbnail unavailable", exc)
+                        thumb = self._label(ctx, chat, self._t("No preview", "无预览"), 12)
+                    item.addView(thumb, LinearLayout.LayoutParams(self._dp(80), self._dp(80)))
+                    amount = f"{entry.size / 1048576:.2f} MiB" if entry.size else self._t("Unknown size", "大小未知")
+                    duration = f" · {entry.duration // 60}:{entry.duration % 60:02d}" if entry.duration else ""
+                    details = LinearLayout(ctx)
+                    details.setOrientation(1)
+                    details.setPadding(self._dp(8), 0, 0, 0)
+                    item.addView(details, LinearLayout.LayoutParams(0, -2, 1.0))
+                    label = self._label(ctx, chat, f"{index + 1}. {entry.name}\n{amount}{duration}", 13)
+                    label.setMaxLines(3)
+                    details.addView(label)
+                    if row:
+                        self._button(details, chat, self._t("Split here", "从这里分组"),
+                                     lambda pos=index: toggle_boundary(pos))
+                    controls = LinearLayout(ctx)
+                    item.addView(controls)
+                    self._button(controls, chat, "↑", lambda pos=index: shift(pos, pos - 1)).setContentDescription(self._t("Move up", "上移"))
+                    self._button(controls, chat, "↓", lambda pos=index: shift(pos, pos + 1)).setContentDescription(self._t("Move down", "下移"))
+                    self._button(controls, chat, "×", lambda pos=index: remove(pos)).setContentDescription(self._t("Remove", "移除"))
+                    for drag_handle in (label, thumb):
+                        drag_handle.setOnLongClickListener(OnLongClickListener(lambda view, pos=index: start_drag(view, pos)))
+                    item.setOnDragListener(_Drop(lambda view, event, pos=index: drop(view, event, pos)))
 
         def shift(index, end):
-            if self.active and self.epoch is epoch and _move(entries, index, end):
+            if not self.active or self.epoch is not epoch:
+                return
+            saved = state["breaks"]
+            positions = [i for i, entry in enumerate(entries) if saved is not None and entry.key in saved]
+            if _move(entries, index, end):
+                if saved is not None:
+                    state["breaks"] = {entries[i].key for i in positions}
                 render()
 
         def remove(index):
             if self.active and self.epoch is epoch and 0 <= index < len(entries):
-                entries.pop(index)
+                removed = entries.pop(index)
+                boundaries = state["breaks"]
+                if boundaries is not None and removed.key in boundaries:
+                    boundaries.discard(removed.key)
+                    if 0 < index < len(entries):
+                        boundaries.add(entries[index].key)
                 render()
 
         def start_drag(view, index):
@@ -571,25 +704,47 @@ class MediaOrganizer(BasePlugin):
         def choose_sort():
             fields = ("name", "size", "duration", "date")
             names = [self._t("Name", "文件名"), self._t("Size", "大小"), self._t("Video duration", "视频时长"), self._t("Message date", "发送时间")]
-            options(self._t("Sort media", "排序媒体"), [f"{name} {arrow}" for name in names for arrow in ("↑", "↓")],
-                    lambda i: (entries.__setitem__(slice(None), _sort(entries, fields[i // 2], bool(i % 2))), render()))
+            def choose(i):
+                if state["breaks"] is None:
+                    entries[:] = _sort(entries, fields[i // 2], bool(i % 2))
+                else:
+                    groups = [_sort(chunk, fields[i // 2], bool(i % 2)) for chunk in plan()]
+                    entries[:] = [entry for chunk in groups for entry in chunk]
+                    state["breaks"] = {chunk[0].key for chunk in groups[1:]}
+                render()
+            options(self._t("Sort media", "排序媒体"),
+                    [f"{name} {arrow}" for name in names for arrow in ("↑", "↓")], choose)
 
         def choose_limit():
             def choose(i):
-                state["limit"] = i + 1
+                if i == 0:
+                    entries[:] = _original_order(entries)
+                    state["limit"], state["breaks"] = 10, _original_breaks(entries)
+                else:
+                    state["limit"], state["breaks"] = i, None
                 render()
-            options(self._t("Items per group", "每组数量"), [self._t("1 (split into singles)", "1（拆成单条）")] +
+            options(self._t("Items per group", "每组数量"), [self._t("Restore original groups", "恢复原分组"),
+                    self._t("1 (split into singles)", "1（拆成单条）")] +
                     [str(i) for i in range(2, 11)], choose)
 
+        def reverse():
+            if state["breaks"] is None:
+                entries.reverse()
+            else:
+                groups = [tuple(reversed(chunk)) for chunk in reversed(plan())]
+                entries[:] = [entry for chunk in groups for entry in chunk]
+                state["breaks"] = {chunk[0].key for chunk in groups[1:]}
+            render()
+
         self._button(toolbar, chat, self._t("Sort", "排序"), choose_sort, True)
-        self._button(toolbar, chat, self._t("Reverse", "反转"), lambda: (entries.reverse(), render()), True)
+        self._button(toolbar, chat, self._t("Reverse", "反转"), reverse, True)
         self._button(toolbar, chat, self._t("Group size", "分组数量"), choose_limit, True)
         builder = self._builder(chat)
         builder.set_title(self._t("Organize media", "整理媒体"))
         builder.set_view(wrap)
         builder.set_negative_button(self._t("Cancel", "取消"), None)
-        builder.set_positive_button(self._t("Choose destination", "选择发送位置"), lambda *_: run_on_ui_thread(
-            lambda: self._destinations(chat, account, _plan(entries, state["limit"]), epoch), 80))
+        builder.set_positive_button(self._t("Share to…", "分享至…"), lambda *_: run_on_ui_thread(
+            lambda: self._destinations(chat, account, plan(), epoch), 80))
         render()
         self._shown(builder)
 
@@ -601,22 +756,7 @@ class MediaOrganizer(BasePlugin):
             return
         if chat.getParentActivity() is None or int(chat.getCurrentAccount()) != account:
             return
-        try:
-            builder = self._builder(chat)
-            builder.set_title(self._t("Send organized media to…", "将整理后的媒体发送到…"))
-
-            def pick(_, index):
-                if int(index) == 0:
-                    saved = int(self.classes["User"].getInstance(account).getClientUserId())
-                    run_on_ui_thread(lambda: self._preview(chat, account, saved, plan, epoch), 80)
-                else:
-                    run_on_ui_thread(lambda: self._pick_chat(chat, account, plan, epoch), 80)
-
-            builder.set_items([self._t("Saved Messages", "收藏消息"), self._t("Choose a chat or group", "选择聊天或群组")], pick)
-            builder.set_negative_button(self._t("Cancel", "取消"), None)
-            self._shown(builder)
-        except Exception as exc:
-            self._log("destination menu unavailable", exc)
+        self._pick_chat(chat, account, plan, epoch)
 
     def _pick_chat(self, chat, account, plan, epoch):
         if not self.active or epoch is not self.epoch or chat.getParentActivity() is None:
@@ -684,12 +824,12 @@ class MediaOrganizer(BasePlugin):
             if (group is None or group.min or group.restricted or group.migrated_to is not None
                     or tools.isNotInChat(group) or tools.isForum(group)
                     or (tools.isChannel(group) and not group.megagroup)
-                    or bool(group.slowmode_enabled) or not tools.canSendMessages(group)
+                    or bool(group.slowmode_enabled)
                     or int(getattr(group, "send_paid_messages_stars", 0)) > 0):
                 raise ValueError("group unavailable")
-            permissions = {"photo": tools.canSendPhoto, "video": tools.canSendVideo,
-                           "file": tools.canSendDocument, "music": tools.canSendMusic}
-            if any(not permissions[kind](group) for kind in {e.kind for chunk in plan for e in chunk}):
+            permissions = {"photo": "canSendPhoto", "video": "canSendVideo",
+                           "file": "canSendDocument", "music": "canSendMusic", "gif": "canSendStickers"}
+            if any(not getattr(tools, permissions[kind])(group) for kind in {e.kind for chunk in plan for e in chunk}):
                 raise ValueError("media permission")
             name = str(group.title or "")
         peer = controller.getInputPeer(did)
@@ -708,13 +848,9 @@ class MediaOrganizer(BasePlugin):
             target, _ = self._target(controller, account, did, plan)
             builder = self._builder(context)
             builder.set_title(self._t("Review before sending", "发送前确认"))
-            text = [self._t(f"To: {target}", f"发往：{target}"),
-                    self._t("Original messages stay unchanged. New messages have no forward attribution.",
-                            "保留原消息。新消息不带转发来源标记。")]
-            for i, chunk in enumerate(plan, 1):
-                names = "\n".join(f"    {j}. {entry.name}" for j, entry in enumerate(chunk, 1))
-                text.append(self._t(f"Group {i} · {len(chunk)} item(s)", f"第 {i} 组 · {len(chunk)} 项") + "\n" + names)
-            builder.set_message("\n\n".join(text))
+            count = sum(map(len, plan))
+            builder.set_message(self._t(f"Send {count} items in {len(plan)} groups to {target}?",
+                                        f"将 {count} 项（{len(plan)} 组）发送到「{target}」？"))
             builder.set_negative_button(self._t("Cancel", "取消"), None)
             builder.set_positive_button(self._t("Send", "确认发送"), lambda *_: run_on_ui_thread(
                 lambda: self._send_confirmed(chat, context, account, did, plan, epoch), 80))
@@ -739,25 +875,21 @@ class MediaOrganizer(BasePlugin):
     def _request(self, peer, chunk):
         from secrets import randbelow
 
-        def append(item, entry, flag):
+        def append(item, entry):
             item.media = self._input(entry)
             item.random_id = 1 + randbelow((1 << 63) - 1)
-            item.message = str(entry.message.messageOwner.message or "")
-            entities = entry.message.messageOwner.entities
-            if entities is not None and int(entities.size()) > 0:
-                item.flags |= flag
-                item.entities = entities
+            item.message = ""
 
         if len(chunk) == 1:
             req = self.classes["One"]()
             req.peer = peer
-            append(req, chunk[0], 8)
+            append(req, chunk[0])
             return req
         req = self.classes["Many"]()
         req.peer = peer
         for entry in chunk:
             item = self.classes["Single"]()
-            append(item, entry, 1)
+            append(item, entry)
             req.multi_media.add(item)
         return req
 
@@ -765,65 +897,96 @@ class MediaOrganizer(BasePlugin):
         if not self.active or epoch is not self.epoch or self.busy:
             return
         self.busy = True
-        state = {"confirmed": 0}
-        controller = self.classes["Controllers"].getInstance(account)
-        connection = self.classes["Delivery"].getInstance(account)
+        state = {"confirmed": 0, "local_refresh": False}
+        reasons = {
+            "account": ("The active account changed.", "当前账号已切换。"),
+            "source": ("A source item changed or is no longer eligible.", "原消息已变更，或不再允许整理。"),
+            "destination": ("The target is unavailable or does not allow this media type.", "目标聊天不可用，或不允许发送这种媒体。"),
+            "request": ("This client could not submit the request. Check the target before retrying.", "当前客户端未能提交请求。重试前请先查看目标聊天。"),
+            "reference": ("Telegram rejected an expired reference. Reopen the original chat online and select it again.", "媒体引用已失效。请联网重新打开原聊天，再选一次。"),
+            "rights": ("Telegram rejected the send due to chat permissions.", "Telegram 根据聊天权限拒绝发送。"),
+            "format": ("Telegram refused the media or grouping. Try sending the items individually.", "Telegram 不接受该媒体或分组。可以试着拆成单条。"),
+            "rate": ("Telegram is limiting the send rate. Try again later.", "Telegram 正在限制发送频率，请稍后重试。"),
+            "server": ("Telegram did not confirm the request. Check the target before retrying.", "Telegram 未确认。重试前请先查看目标聊天。"),
+        }
 
-        def finish(ok):
+        def finish(reason=None):
             if epoch is not self.epoch:
                 return
             self.busy = False
             n = state["confirmed"]
-            if ok:
-                self._alert(context, self._t(f"Telegram accepted {n} group(s). Original messages were kept.",
-                                            f"Telegram 已接受 {n} 组，原消息未改动。"))
+            if reason is not None:
+                self._log("send stopped: " + reason)
+                result = self._t(f"Confirmed {n}/{len(plan)} groups. ", f"已确认发送 {n}/{len(plan)} 组。") + self._t(*reasons[reason])
             else:
-                self._alert(context, self._t(
-                    f"Stopped: {n}/{len(plan)} group(s) confirmed. Check the target chat before retrying. No upload fallback.",
-                    f"发送已停止：确认 {n}/{len(plan)} 组。重试前请查看目标聊天。不会改为重新上传。"))
+                result = self._t(f"Telegram accepted {n} groups.", f"Telegram 已接受 {n} 组。")
+            if state["local_refresh"]:
+                result += self._t(" Reopen the target if the messages are missing.", "如果没显示，请重新打开目标聊天。")
+            self._alert(context, result)
+
+        try:
+            controller = self.classes["Controllers"].getInstance(account)
+            delivery = self.classes["Delivery"]
+            connection = delivery.getInstance(account)
+        except Exception as exc:
+            self._log("connection setup failed", exc)
+            finish("request")
+            return
 
         def step(i):
             if not self.active or epoch is not self.epoch:
                 return
             if i == len(plan):
-                finish(True)
+                finish()
                 return
+            stage = "account"
             try:
                 if int(chat.getCurrentAccount()) != account or int(context.getCurrentAccount()) != account:
-                    raise ValueError("account changed")
-                # Recheck actual message, account and restriction flags after preview and before every request.
+                    finish(stage)
+                    return
+                stage = "source"
                 refreshed = []
                 for entry in plan[i]:
                     latest = self._entry(chat, controller, entry.message)
                     if (latest is None or latest.key != entry.key or latest.kind != entry.kind
                             or int(latest.reference.id) != int(entry.reference.id)):
-                        raise ValueError("source changed")
+                        finish(stage)
+                        return
                     refreshed.append(latest)
+                stage = "destination"
                 _, peer = self._target(controller, account, did, plan)
+                stage = "request"
                 req = self._request(peer, refreshed)
 
                 def complete(response, error):
-                    ok = error is None and response is not None
-                    if ok:
+                    reason = None
+                    local_refresh = False
+                    if error is not None or response is None:
+                        # Classify in memory; never log or display raw server strings.
+                        reason = _server_failure(str(getattr(error, "text", "") or ""))
+                    else:
                         try:
-                            controller.processUpdates(cast(jclass(_TL + "Updates"), response), False)
+                            local_refresh = isinstance(response, jclass(_TL + "TL_updateShortSentMessage"))
+                            if not local_refresh:
+                                controller.processUpdates(cast(jclass(_TL + "Updates"), response), False)
                         except Exception as exc:
-                            self._log("updates not confirmed locally", exc)
-                            ok = False
-                    if not ok:
-                        self._log("native send rejected or not confirmed")
+                            # The server accepted this group even if local refresh failed.
+                            self._log("updates not applied locally", exc)
+                            local_refresh = True
+
                     def continue_ui():
                         if not self.active or epoch is not self.epoch:
                             return
-                        if not ok:
-                            finish(False)
+                        if reason is not None:
+                            finish(reason)
                             return
                         state["confirmed"] += 1
+                        state["local_refresh"] |= local_refresh
                         step(i + 1)
                     run_on_ui_thread(continue_ui)
 
-                connection.sendRequest(req, _Reply(complete), int(connection.RequestFlagFailOnServerErrors))
+                connection.sendRequest(req, _Reply(complete), int(delivery.RequestFlagFailOnServerErrors))
             except Exception as exc:
-                self._log("send preflight failed", exc)
-                finish(False)
+                self._log("send failed at " + stage, exc)
+                finish(stage)
         step(0)

@@ -3,6 +3,7 @@ import ast
 from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "plugins/media_organizer.plugin"
 TREE = ast.parse(SOURCE.read_text(encoding="utf-8"), str(SOURCE))
@@ -47,6 +48,34 @@ class PlannerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan(items, 11)
         self.assertEqual(plan([], 10), ())
+
+    def test_initial_groups_and_manual_regroup(self):
+        items = [
+            item(1, source_group=11),
+            item(2, source_group=11),
+            item(3, source_group=22),
+            item(4, source_group=22),
+            item(5, source_group=22),
+        ]
+        start = fixture["_original_order"](list(reversed(items)))
+        self.assertEqual(start, items)
+        breaks = fixture["_original_breaks"](start)
+        recipe = fixture["_editor_plan"]
+        self.assertEqual(recipe(start, 10, breaks), (tuple(items[:2]), tuple(items[2:])))
+        self.assertEqual([len(chunk) for chunk in recipe(start, 3, None)], [3, 2])
+        self.assertEqual([len(chunk) for chunk in recipe(start, 10, set())], [5])
+
+    def test_gif_is_always_a_single_message(self):
+        entries = [item(i, kind) for i, kind in enumerate(("photo", "gif", "gif", "video"))]
+        self.assertEqual([len(chunk) for chunk in plan(entries, 10)], [1, 1, 1, 1])
+
+    def test_server_error_classifies_without_raw_detail(self):
+        failure = fixture["_server_failure"]
+        self.assertEqual(failure("FILE_REFERENCE_EXPIRED"), "reference")
+        self.assertEqual(failure("CHAT_SEND_PHOTOS_FORBIDDEN"), "rights")
+        self.assertEqual(failure("SLOWMODE_WAIT_10"), "rate")
+        self.assertEqual(failure("MEDIA_INVALID"), "format")
+        self.assertEqual(failure("anything else"), "server")
 
     def test_sort_drag_remove(self):
         items = [item(1, name="Z"), item(2, name="a"), item(3, name="B")]
@@ -148,14 +177,68 @@ class PacketTest(unittest.TestCase):
         req = p._request("destination", (photo, video))
         self.assertEqual([m.media.id.id for m in req.multi_media], [12, 23])
         self.assertTrue(req.multi_media[0].media.spoiler)
-        self.assertEqual(req.multi_media[0].flags, 1)
+        self.assertEqual(req.multi_media[0].flags, 0)
         self.assertNotEqual(req.multi_media[0].random_id, req.multi_media[1].random_id)
         self.assertFalse(hasattr(req, "allow_paid_stars"))
         self.assertFalse(hasattr(req.multi_media[0].media, "file"))
         single = p._request("destination", (photo,))
-        self.assertEqual(single.flags, 8)
-        self.assertEqual(single.message, "one")
+        self.assertEqual(single.flags, 0)
+        self.assertEqual(single.message, "")
+        self.assertEqual(photo.message.messageOwner.message, "one")
         self.assertEqual(single.media.id.file_reference, b"ref")
+
+
+class SendFlowTest(unittest.TestCase):
+    def send(self, results):
+        plugin = Plugin()
+        plugin.epoch = object()
+        plugin.active, plugin.busy = True, False
+        plugin._t = lambda en, zh: zh
+        answers, requests = [], []
+        plugin._alert = lambda _, message: answers.append(message)
+        plugin._log = lambda *args: None
+        entries = tuple((item(i, reference=NS(id=i)),) for i in (1, 2))
+        by_message = {entry.key: entry for chunk in entries for entry in chunk}
+        for chunk in entries:
+            chunk[0].message = chunk[0].key
+        for_result = iter(results)
+
+        def request(req, callback, flags):
+            requests.append(req)
+            callback(*next(for_result))
+
+        def cannot_refresh(*args):
+            raise RuntimeError("local display error")
+
+        controller = NS(processUpdates=cannot_refresh)
+        plugin.classes = {
+            "Controllers": NS(getInstance=lambda _: controller),
+            "Delivery": NS(getInstance=lambda _: NS(sendRequest=request),
+                           RequestFlagFailOnServerErrors=1),
+        }
+        plugin._entry = lambda chat, controller, msg: by_message[msg]
+        plugin._target = lambda *args: ("target", object())
+        plugin._request = lambda _, entries: tuple(entries)
+        chat = NS(getCurrentAccount=lambda: 1)
+        mocked = {"_Reply": lambda call: call, "run_on_ui_thread": lambda call: call(),
+                  "cast": lambda cls, value: value, "jclass": lambda _: type(None)}
+        with patch.dict(fixture, mocked):
+            plugin._send_confirmed(chat, chat, 1, 123, entries, plugin.epoch)
+        self.assertFalse(plugin.busy)
+        return answers, requests
+
+    def test_refresh_failure_does_not_report_zero_or_abort_accepted_groups(self):
+        answers, requests = self.send([(object(), None), (object(), None)])
+        self.assertEqual(len(requests), 2)
+        self.assertIn("已接受 2 组", answers[0])
+        self.assertIn("重新打开目标聊天", answers[0])
+
+    def test_server_permission_error_stops_remaining_groups(self):
+        answers, requests = self.send([(None, NS(text="CHAT_SEND_PHOTOS_FORBIDDEN"))])
+        self.assertEqual(len(requests), 1)
+        self.assertIn("0/2", answers[0])
+        self.assertIn("聊天权限", answers[0])
+        self.assertNotIn("CHAT_SEND_PHOTOS_FORBIDDEN", answers[0])
 
 
 if __name__ == "__main__":

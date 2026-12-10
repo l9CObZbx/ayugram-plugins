@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## 0.1.3 — Cache and organizer UX / 缓存和媒体整理体验
+
+- Batch Download uses an offline-cache icon and transient feedback when there is nothing to queue.
+- Media Organizer starts from the original album boundaries, shows larger native thumbnails, and previews regrouping in the editor. GIFs are eligible as single messages when permitted.
+- The native chat picker opens directly; only a concise send confirmation remains. Group media permissions are checked by type, and send failures distinguish stale references, permissions, grouping, and unconfirmed requests.
+- 离线缓存替换图标和空结果提示；媒体整理支持原相册预览、拆分合并、动图单发和原生聊天选择器。Android 新交互须真机复测。
+
 ## 0.1.2 — Selection toolbar compatibility / 多选工具栏兼容性
 
 - Both plugins use the public `ChatActivity.isReport()` when available, with the older `reportType` layout as a fallback. Neither plugin enables its action in report mode.

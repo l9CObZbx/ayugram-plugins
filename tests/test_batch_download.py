@@ -18,6 +18,7 @@ def load_plugin():
         "java": types.SimpleNamespace(jclass=Mock(), jlong=int),
         "ui": types.SimpleNamespace(),
         "ui.alert": types.SimpleNamespace(AlertDialogBuilder=Mock()),
+        "ui.bulletin": types.SimpleNamespace(BulletinHelper=Mock()),
         "ui.settings": types.SimpleNamespace(Switch=Mock()),
     }
     loader = importlib.machinery.SourceFileLoader("batch_download_under_test", str(FILE))
@@ -59,8 +60,10 @@ class LocalTests(unittest.TestCase):
             return (item, 42)
 
         selected = ["a", "cached", "a", None, "error", "b"]
-        rows, skipped, failed = PLUGIN.collect_plan(selected, shape, lambda row: row[0] != "cached")
-        self.assertEqual((rows, skipped, failed), ([("a", 42), ("b", 42)], 3, 1))
+        rows, counts = PLUGIN.collect_plan(
+            selected, shape, lambda row: PLUGIN.CACHED if row[0] == "cached" else PLUGIN.READY)
+        self.assertEqual(rows, [("a", 42), ("b", 42)])
+        self.assertEqual(dict(counts), {"ready": 2, "cached": 1, "duplicate": 1, "excluded": 1, "failed": 1})
 
     def test_protection_flags_and_migrated_peer(self):
         normal = NS(noforwards=False)
@@ -76,20 +79,98 @@ class LocalTests(unittest.TestCase):
         self.assertFalse(PLUGIN.BatchDownload._peer_allowed(controller, migrated))
 
     def test_cached_and_active_native_entries(self):
-        loader = Mock()
+        plugin, loader = PLUGIN.BatchDownload(), Mock()
+        plugin._cache_allowed = Mock(return_value=True)
         loader.isLoadingFile.return_value = True
         message = NS(mediaExists=False, attachPathExists=False)
         row = ("native_key", 42, message, object(), None)
-        self.assertFalse(PLUGIN.BatchDownload._available(loader, row))
+        self.assertEqual(plugin._row_state(None, loader, row, ()), PLUGIN.DOWNLOADING)
         loader.getPathToAttach.assert_not_called()
         loader.isLoadingFile.return_value = False
         message.mediaExists = True
-        self.assertFalse(PLUGIN.BatchDownload._available(loader, row))
+        self.assertEqual(plugin._row_state(None, loader, row, ()), PLUGIN.CACHED)
         message.mediaExists = False
         loader.getPathToAttach.return_value.isFile.return_value = True
-        self.assertFalse(PLUGIN.BatchDownload._available(loader, row))
+        self.assertEqual(plugin._row_state(None, loader, row, ()), PLUGIN.CACHED)
         loader.getPathToAttach.return_value.isFile.return_value = False
-        self.assertTrue(PLUGIN.BatchDownload._available(loader, row))
+        self.assertEqual(plugin._row_state(None, loader, row, ()), PLUGIN.READY)
+        plugin._cache_allowed.return_value = False
+        loader.getPathToAttach.reset_mock()
+        self.assertEqual(plugin._row_state(None, loader, row, ()), PLUGIN.STORAGE)
+        loader.getPathToAttach.assert_not_called()
+
+    def test_toolbar_uses_storage_icon(self):
+        plugin = PLUGIN.BatchDownload()
+        plugin._active = True
+        plugin._screen_allowed = Mock(return_value=True)
+        plugin._selected_messages = Mock(return_value=[NS(type=2)])
+        plugin._message = NS(TYPE_PHOTO=1, TYPE_VIDEO=2, TYPE_FILE=3, TYPE_GIF=4)
+        plugin._view, plugin._android = NS(VISIBLE=0), NS(dp=lambda x: x)
+        plugin._buttons, plugin._reference = [], lambda obj: NS(get=lambda: obj)
+        plugin._t = lambda en, zh: en
+        chat, toolbar = Mock(), Mock()
+        chat.getActionBar.return_value.getActionMode.return_value = toolbar
+        toolbar.getItem.return_value = None
+        with patch.object(PLUGIN, "jclass", return_value=NS(msg_filled_storageusage=794)) as lookup:
+            plugin._sync_button(chat)
+        lookup.assert_called_once_with(PLUGIN.MESSENGER + "R$drawable")
+        toolbar.addItemWithWidth.assert_called_once_with(PLUGIN.ITEM, 794, 44, "Batch Download")
+
+    def make_clickable(self, rows, states):
+        plugin, chat = PLUGIN.BatchDownload(), Mock()
+        plugin._active = True
+        plugin._screen_allowed = Mock(return_value=True)
+        plugin._storage_roots = Mock(return_value=())
+        plugin._log_count = Mock()
+        plugin._loader = Mock()
+        plugin._wifi = Mock(return_value=True)
+        plugin._t = lambda en, zh: en
+        plugin._selected_messages = Mock(return_value=rows)
+        plugin._candidate = Mock(side_effect=lambda _, row: row)
+        plugin._row_state = Mock(side_effect=lambda chat, loader, row, roots: states[row[0]])
+        return plugin, chat
+
+    def test_all_local_media_displays_bulletin_not_confirmation(self):
+        row = ("local", 42)
+        plugin, chat = self.make_clickable([row, row], {"local": PLUGIN.CACHED})
+        plugin._wifi.return_value = False
+        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+            plugin._click(chat)
+        bulletin.show_info.assert_called_once_with("Selected media is already on this device.", chat)
+        dialog.assert_not_called()
+        plugin._wifi.assert_not_called()
+
+    def test_mixed_unavailable_media_bulletin_does_not_claim_all_cached(self):
+        plugin, chat = self.make_clickable([("a", 42), ("b", 43), None, ("c", 44)], {
+            "a": PLUGIN.CACHED, "b": PLUGIN.DOWNLOADING, "c": PLUGIN.STORAGE})
+        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+            plugin._click(chat)
+        bulletin.show_info.assert_called_once()
+        message = bulletin.show_info.call_args.args[0]
+        for piece in ("1 on device", "1 downloading", "1 ineligible", "1 blocked by storage settings"):
+            self.assertIn(piece, message)
+        dialog.assert_not_called()
+
+    def test_empty_selection_has_no_confirmation(self):
+        plugin, chat = self.make_clickable([], {})
+        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+            plugin._click(chat)
+        bulletin.show_info.assert_called_once_with("No media selected.", chat)
+        dialog.assert_not_called()
+
+    def test_ready_media_still_requires_confirmation(self):
+        row = ("a", 42)
+        plugin, chat = self.make_clickable([row], {"a": PLUGIN.READY})
+        plugin._queue = Mock()
+        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+            plugin._click(chat)
+        bulletin.show_info.assert_not_called()
+        dialog.return_value.show.assert_called_once()
+        plugin._queue.assert_not_called()
+        confirm = dialog.return_value.set_positive_button.call_args.args[1]
+        confirm()
+        plugin._queue.assert_called_once_with(chat, plugin._loader.getInstance.return_value, [row],
+                                              chat.getParentActivity.return_value)
 
     def test_candidate_never_unwraps_or_queues_special_media(self):
         plugin = PLUGIN.BatchDownload()
@@ -127,7 +208,7 @@ class LocalTests(unittest.TestCase):
         plugin._loader = NS(PRIORITY_NORMAL=1, PRIORITY_NORMAL_UP=2)
         plugin._screen_allowed = Mock(return_value=True)
         plugin._wifi = Mock(return_value=True)
-        plugin._available = Mock(return_value=True)
+        plugin._row_state = Mock(return_value=PLUGIN.READY)
         plugin._storage_roots = Mock(return_value=())
         plugin._cache_allowed = Mock(return_value=True)
         plugin._notice = Mock()
@@ -163,7 +244,7 @@ class LocalTests(unittest.TestCase):
         plugin._loader = NS(PRIORITY_NORMAL=1, PRIORITY_NORMAL_UP=2)
         plugin._screen_allowed = Mock(return_value=True)
         plugin._wifi = Mock(return_value=True)
-        plugin._available = Mock(return_value=True)
+        plugin._row_state = Mock(return_value=PLUGIN.READY)
         plugin._storage_roots = Mock(return_value=())
         plugin._cache_allowed = Mock(return_value=True)
         plugin._notice, plugin._log_count = Mock(), Mock()

@@ -1,4 +1,6 @@
 """AyuGram action-mode integration; all transfers use Telegram FileLoader."""
+from collections import Counter
+
 from android_utils import OnClickListener, run_on_ui_thread
 from base_plugin import BasePlugin, MethodHook
 import hook_utils
@@ -6,11 +8,16 @@ from java import jclass, jlong
 from ui.alert import AlertDialogBuilder
 from ui.settings import Switch
 
+try:
+    from ui.bulletin import BulletinHelper
+except ImportError:
+    BulletinHelper = None
+
 __id__ = "ayu_batch_download"
 __name__ = "Batch Download"
 __description__ = "Queue selected chat media in the native cache / 批量缓存选中的聊天媒体"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 __category__ = ["media", "chats", "tools"]
 
 ITEM = 0x61797501
@@ -19,6 +26,13 @@ CHAT = "org.telegram.ui.ChatActivity"
 MESSENGER = "org.telegram.messenger."
 TLRPC = "org.telegram.tgnet.TLRPC$"
 LIMIT = 100
+READY = "ready"
+CACHED = "cached"
+DOWNLOADING = "downloading"
+EXCLUDED = "excluded"
+STORAGE = "storage"
+FAILED = "failed"
+DUPLICATE = "duplicate"
 
 
 def reflected_field(owner, name):
@@ -70,20 +84,34 @@ def size_text(total):
         value /= 1024
 
 
-def collect_plan(messages, candidate, available):
+def collect_plan(messages, candidate, classify):
     """Candidate validation and a native-key de-duplication pass."""
-    rows, seen, skipped, failed = [], set(), 0, 0
+    rows, seen, counts = [], set(), Counter()
     for message in messages:
         try:
             row = candidate(message)
-            if row is None or row[0] in seen or not available(row):
-                skipped += 1
+            if row is None:
+                counts[EXCLUDED] += 1
                 continue
+            if row[0] in seen:
+                counts[DUPLICATE] += 1
+                continue
+            state = classify(row)
             seen.add(row[0])
-            rows.append(row)
+            counts[state] += 1
+            if state == READY:
+                rows.append(row)
         except Exception:
-            failed += 1
-    return rows, skipped, failed
+            counts[FAILED] += 1
+    return rows, counts
+
+
+def storage_icon():
+    # The same resource as the native Settings > Data and Storage > Storage Usage row.
+    try:
+        return jclass(MESSENGER + "R$drawable").msg_filled_storageusage
+    except Exception:
+        return jclass("android.R$drawable").ic_menu_save
 
 
 class _After(MethodHook):
@@ -238,11 +266,7 @@ class BatchDownload(BasePlugin):
                 return
             if item is None:
                 title = self._t("Batch Download", "批量缓存")
-                try:
-                    icon = jclass(MESSENGER + "R$drawable").msg_download
-                except Exception:
-                    icon = jclass("android.R$drawable").stat_sys_download
-                item = menu.addItemWithWidth(ITEM, icon, self._android.dp(44), title)
+                item = menu.addItemWithWidth(ITEM, storage_icon(), self._android.dp(44), title)
                 self._buttons = [ref for ref in self._buttons if ref.get() is not None]
                 self._buttons.append(self._reference(item))
                 chat_ref = self._reference(chat)
@@ -303,15 +327,26 @@ class BatchDownload(BasePlugin):
         return (key, max(0, int(payload.size)), message, payload, photo_location)
 
     @staticmethod
-    def _available(loader, row):
+    def _transfer_state(loader, row):
         key, _, message, payload, _ = row
         if loader.isLoadingFile(key):
-            return False
-        # Don't inspect or copy the local attachPath; native flags and the target file
-        # handle previously completed cache objects, including offscreen messages.
+            return DOWNLOADING
+        # Native flags also account for local files attached to outgoing messages.
         if message.mediaExists or message.attachPathExists:
-            return False
-        return not loader.getPathToAttach(payload, None, False, False).isFile()
+            return CACHED
+        return READY
+
+    def _row_state(self, chat, loader, row, roots):
+        state = self._transfer_state(loader, row)
+        if state != READY:
+            return state
+        # Resolve native paths only after verifying the target directories.
+        if not self._cache_allowed(chat, row, roots):
+            return STORAGE
+        payload = row[3]
+        if loader.getPathToAttach(payload, None, False, False).isFile():
+            return CACHED
+        return READY
 
     def _wifi(self, context):
         if not self.get_setting(WIFI, False):
@@ -368,12 +403,46 @@ class BatchDownload(BasePlugin):
         return all(directory is None or under_root(str(directory.getCanonicalPath()), roots)
                    for directory in possible)
 
-    def _notice(self, context, title, body):
-        dialog = AlertDialogBuilder(context)
-        dialog.set_title(title)
-        dialog.set_message(body)
-        dialog.set_positive_button(self._t("OK", "确定"), lambda *_: None)
-        dialog.show()
+    def _notice(self, chat, body):
+        if BulletinHelper is not None:
+            try:
+                BulletinHelper.show_info(body, chat)
+                return
+            except Exception:
+                pass
+        # Older SDK builds still get a temporary hint, never a blocking dialog.
+        context = chat.getParentActivity()
+        if context is not None:
+            toast = jclass("android.widget.Toast")
+            toast.makeText(context, body, toast.LENGTH_SHORT).show()
+
+    def _empty_notice(self, counts):
+        other = counts[EXCLUDED] + counts[STORAGE] + counts[FAILED]
+        cached, downloading = counts[CACHED], counts[DOWNLOADING]
+        if cached and not downloading and not other:
+            return self._t("Selected media is already on this device.",
+                           "所选媒体已在本机，无需重复下载。")
+        if downloading and not cached and not other:
+            return self._t("Selected media is already downloading.",
+                           "所选媒体已在下载队列中。")
+        if not (cached or downloading or other):
+            return self._t("No media selected.", "没有选中的媒体。")
+        parts = []
+        if cached:
+            parts.append(self._t(f"{cached} on device", f"{cached} 项已在本机"))
+        if downloading:
+            parts.append(self._t(f"{downloading} downloading", f"{downloading} 项下载中"))
+        if counts[EXCLUDED]:
+            excluded = counts[EXCLUDED]
+            parts.append(self._t(f"{excluded} ineligible", f"{excluded} 项不符合缓存条件"))
+        if counts[FAILED]:
+            failed = counts[FAILED]
+            parts.append(self._t(f"{failed} could not be checked", f"{failed} 项状态无法确认"))
+        if counts[STORAGE]:
+            storage = counts[STORAGE]
+            parts.append(self._t(f"{storage} blocked by storage settings",
+                                 f"{storage} 项受储存或相册设置限制"))
+        return self._t("Nothing to queue: ", "没有可加入队列的媒体：") + " · ".join(parts)
 
     def _click(self, chat):
         if not self._active:
@@ -386,31 +455,21 @@ class BatchDownload(BasePlugin):
                 return
             wifi_message = self._t("Connect to Wi-Fi before queuing media.", "连接 Wi-Fi 后再批量缓存。")
             title = self._t("Batch Download", "批量缓存")
-            if not self._wifi(context):
-                self._notice(context, title, wifi_message)
-                return
             loader = self._loader.getInstance(chat.getCurrentAccount())
             roots = self._storage_roots(context)
-            outside = 0
-
-            def available(row):
-                nonlocal outside
-                if not self._cache_allowed(chat, row, roots):
-                    outside += 1
-                    return False
-                return self._available(loader, row)
-
-            rows, skipped, failed = collect_plan(
-                self._selected_messages(chat), lambda msg: self._candidate(chat, msg), available)
+            rows, counts = collect_plan(
+                self._selected_messages(chat), lambda msg: self._candidate(chat, msg),
+                lambda row: self._row_state(chat, loader, row, roots))
+            skipped, failed = sum(counts.values()) - counts[FAILED] - len(rows), counts[FAILED]
             self._log_count(f"Batch Download plan: eligible={len(rows)} skipped={skipped} failed={failed}")
             storage_hint = self._t(
                 "Skipped to avoid public storage. Check Save to Gallery and Telegram's storage location.",
                 "为避免写入公共目录已跳过。请检查「保存到相册」和 Telegram 储存位置。")
             if not rows:
-                body = self._t("No eligible uncached media.", "没有可加入队列的未缓存媒体。")
-                if outside:
-                    body += "\n" + storage_hint
-                self._notice(context, title, body)
+                self._notice(chat, self._empty_notice(counts))
+                return
+            if not self._wifi(context):
+                self._notice(chat, wifi_message)
                 return
             total, unknown = sum(row[1] for row in rows), sum(not row[1] for row in rows)
             body = self._t(f"{len(rows)} media · {size_text(total)}", f"{len(rows)} 项媒体 · {size_text(total)}")
@@ -418,7 +477,7 @@ class BatchDownload(BasePlugin):
                 body += self._t(f" + {unknown} unknown sizes", f" + {unknown} 项大小未知")
             if skipped or failed:
                 body += self._t(f"\nSkipped: {skipped + failed}.", f"\n已跳过：{skipped + failed} 项。")
-            if outside:
+            if counts[STORAGE]:
                 body += "\n" + storage_hint
             dialog = AlertDialogBuilder(context)
             dialog.set_title(title)
@@ -448,8 +507,7 @@ class BatchDownload(BasePlugin):
                     key, _, message, payload, photo_location = row
                     fresh_row = self._candidate(chat, message)
                     if (fresh_row is None or fresh_row[0] != key or
-                            not self._cache_allowed(chat, fresh_row, roots) or
-                            not self._available(loader, fresh_row)):
+                            self._row_state(chat, loader, fresh_row, roots) != READY):
                         continue
                     key, _, message, payload, photo_location = fresh_row
                     old_cancelled = message.loadingCancelled
@@ -474,8 +532,7 @@ class BatchDownload(BasePlugin):
                 except Exception:
                     failed += 1
             self._log_count(f"Batch Download enqueue: requested={started} failed={failed}")
-            self._notice(context, self._t("Batch Download", "批量缓存"),
-                         self._t(f"Requested: {started}. Not queued: {len(rows)-started}.",
-                                 f"已请求：{started} 项。未入队：{len(rows)-started} 项。"))
+            self._notice(chat, self._t(f"Requested: {started}. Not queued: {len(rows)-started}.",
+                                      f"已请求：{started} 项。未入队：{len(rows)-started} 项。"))
         except Exception:
             self._log_count("Batch Download: enqueue canceled")

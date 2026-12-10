@@ -6,8 +6,8 @@
 
 | 插件 | 用途 |
 | --- | --- |
-| [Batch Download · 批量缓存](plugins/batch_download.plugin) | 聊天记录多选媒体，调用原生下载与缓存，提供数量、大小提示和 Wi-Fi 限制。 |
-| [Media Organizer · 媒体整理](plugins/media_organizer.plugin) | 对选中的媒体排序、拆分和重新分组，预览后发送到收藏消息或可用目标，保留原消息。 |
+| [Batch Download · 批量缓存](plugins/batch_download.plugin) | 聊天记录多选媒体，通过离线缓存图标调用原生缓存；无任务时用轻提示，提供数量、大小及 Wi-Fi 限制。 |
+| [Media Organizer · 媒体整理](plugins/media_organizer.plugin) | 先按原消息／相册显示缩略图，再拖动、拆分或合并；通过原生聊天选择器发往可用目标，保留原消息。 |
 
 **需要支持 Python 插件的 AyuGram Full，Lite 不支持。** 官方 2026-11-04 Full 版基于 exteraGram 13.1.1。这里是测试预览，不代表手机上已经验证。不是 AyuGram、exteraGram 或 Telegram 官方项目。
 
@@ -22,6 +22,6 @@
 
 如果你的 Full 版有 **插件 → Catalog（插件目录）→ Repositories（仓库）**，添加本仓库的 HTTPS GitHub 地址。默认分支根目录有 [`extera-plugins.json`](extera-plugins.json)。需要显式指定分支时可使用仓库地址后接 `/tree/main`；部分客户端可借此使用 jsDelivr 镜像，但镜像更新可能滞后。菜单不存在时改走手动安装。AyuGram 真机添加自定义 Git 仓库仍待验证。
 
-批量缓存不写相册或公共下载目录；如果该聊天启用了「保存到相册」且原生请求可能写入公共目录，插件会跳过相关媒体。缓存仍受 Telegram 清理和容量规则管理。媒体整理不调用 AyuForward，也不会通过下载再上传来规避限制。受保护、阅后即焚、秘密聊天等媒体不应由插件绕过限制。
+媒体整理发送新的媒体消息，不复制标题文字或转发来源；动图只能单独发送。批量缓存不写相册或公共下载目录；如果该聊天启用了「保存到相册」且原生请求可能写入公共目录，插件会跳过相关媒体。缓存仍受 Telegram 清理和容量规则管理。媒体整理不调用 AyuForward，也不会通过下载再上传来规避限制。受保护、阅后即焚、秘密聊天等媒体不应由插件绕过限制。
 
 [官方 AyuGram 发布](https://t.me/s/ayugramreleases) · [exteraGram SDK](https://plugins.exteragram.app/docs) · [Catalog 规范](https://plugins.exteragram.app/docs/plugin-repositories)

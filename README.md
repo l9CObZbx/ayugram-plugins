@@ -7,8 +7,8 @@ API key, telemetry, or third-party Python requirements.
 
 | Plugin | What it does |
 | --- | --- |
-| [Batch Download](plugins/batch_download.plugin) | Select media from a chat to request native caching, with a queue summary and an optional Wi-Fi guard. |
-| [Media Organizer](plugins/media_organizer.plugin) | Sort, split, or regroup selected media before sending it to Saved Messages or an allowed destination. Source messages are not edited or deleted. |
+| [Batch Download](plugins/batch_download.plugin) | Select media from a chat to request native caching, with an offline-cache icon, non-blocking empty-state feedback, a queue summary, and an optional Wi-Fi guard. |
+| [Media Organizer](plugins/media_organizer.plugin) | Start with the original album boundaries, preview thumbnails, and reorder or regroup before choosing a permitted destination in the native chat picker. Original messages stay untouched. |
 
 **Compatibility:** use a plugin-capable AyuGram **Full** build, not Lite. The
 2026-11-04 Full release is based on exteraGram 13.1.1. Source review and Python

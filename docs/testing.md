@@ -1,6 +1,6 @@
 # Android test checklist / 安卓真机测试
 
-Status: **not performed on a device / 真机待验证**. Use your own media in
+Status: **v0.1.3 device retest pending / v0.1.3 真机待复测**. Use your own media in
 Saved Messages and a private test chat. Start with one plugin enabled.
 
 ## Batch Download / 批量缓存
@@ -9,7 +9,7 @@ Saved Messages and a private test chat. Start with one plugin enabled.
    Batch Download. Check that the dialog's count and known total match selection
    and that an album item is not counted twice.
 2. Start one of the videos manually first. Invoke Batch Download again; the
-   running video should not start again. Try an already cached file as well.
+   running video should not start again. Repeat with only cached items and then with no eligible items; each case should show transient feedback without an OK button.
 3. Compare native progress and cancellation with tapping a video cover. Keep an
    eye on photo behavior separately: Telegram's Downloads UI can differ by
    media type. No new gallery or Downloads file should be created.
@@ -21,14 +21,9 @@ Saved Messages and a private test chat. Start with one plugin enabled.
 
 ## Media Organizer / 媒体整理
 
-1. In an ordinary test chat select standalone media and an album. Review source
-   count and sort order. Check filename, size, video duration, message time,
-   descending/ascending, reverse, and individual removal. Try reordering before
-   selecting the target.
-2. Preview groups of 1, 3 and 10 where available. Try 11 compatible items and a
-   mix of photos, videos, and ordinary files. Check incompatible kinds aren't
-   incorrectly mixed and source messages remain unchanged.
-3. Try Saved Messages, then a normal destination where you may post. Cancel once
+1. In an ordinary test chat select standalone media and an album. The default display should keep original album boundaries and show photo/video thumbnails when available. Tap a thumbnail, drag to another position, then try sorting and removing a single item.
+2. Choose a group size and verify every group header and member updates in place. Try manual split/join, 11 compatible items, and a GIF (must be sent alone). Source messages must remain unchanged.
+3. Use Share to open the native chat picker. Try Saved Messages, then an ordinary group where you may send the selected media. Cancel once
    before confirmation; confirm once and verify actual groups/order in the target.
    A server rejection must not fall back to local downloading or reuploading.
 4. With a second account or a disposable group, check a read-only destination and
