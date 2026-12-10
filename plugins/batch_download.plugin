@@ -17,7 +17,7 @@ __id__ = "ayu_batch_download"
 __name__ = "Batch Download"
 __description__ = "Queue selected chat media in the native cache / 批量缓存选中的聊天媒体"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 __category__ = ["media", "chats", "tools"]
 
 ITEM = 0x61797501
@@ -420,29 +420,25 @@ class BatchDownload(BasePlugin):
         other = counts[EXCLUDED] + counts[STORAGE] + counts[FAILED]
         cached, downloading = counts[CACHED], counts[DOWNLOADING]
         if cached and not downloading and not other:
-            return self._t("Selected media is already on this device.",
-                           "所选媒体已在本机，无需重复下载。")
-        if downloading and not cached and not other:
-            return self._t("Selected media is already downloading.",
-                           "所选媒体已在下载队列中。")
-        if not (cached or downloading or other):
-            return self._t("No media selected.", "没有选中的媒体。")
-        parts = []
-        if cached:
-            parts.append(self._t(f"{cached} on device", f"{cached} 项已在本机"))
-        if downloading:
-            parts.append(self._t(f"{downloading} downloading", f"{downloading} 项下载中"))
-        if counts[EXCLUDED]:
-            excluded = counts[EXCLUDED]
-            parts.append(self._t(f"{excluded} ineligible", f"{excluded} 项不符合缓存条件"))
-        if counts[FAILED]:
-            failed = counts[FAILED]
-            parts.append(self._t(f"{failed} could not be checked", f"{failed} 项状态无法确认"))
-        if counts[STORAGE]:
-            storage = counts[STORAGE]
-            parts.append(self._t(f"{storage} blocked by storage settings",
-                                 f"{storage} 项受储存或相册设置限制"))
-        return self._t("Nothing to queue: ", "没有可加入队列的媒体：") + " · ".join(parts)
+            return self._t("All cached", "全部已缓存")
+        if downloading and not other:
+            return self._t("Downloading", "下载中")
+        return self._t("Nothing to cache", "无可缓存项")
+
+    @staticmethod
+    def _in_selection_mode(chat):
+        bar = chat.getActionBar()
+        return bar is not None and bool(bar.isActionModeShowed())
+
+    def _finish_selection(self, chat, text):
+        # clearSelectionMode is ChatActivity's native selection-only operation.
+        # Never route this through Back; it can leave the chat or dismiss a sheet.
+        try:
+            if self._in_selection_mode(chat):
+                chat.clearSelectionMode()
+        except Exception as exc:
+            self._log_count(f"Batch Download: selection could not be cleared ({type(exc).__name__})")
+        self._notice(chat, text)
 
     def _click(self, chat):
         if not self._active:
@@ -466,7 +462,7 @@ class BatchDownload(BasePlugin):
                 "Skipped to avoid public storage. Check Save to Gallery and Telegram's storage location.",
                 "为避免写入公共目录已跳过。请检查「保存到相册」和 Telegram 储存位置。")
             if not rows:
-                self._notice(chat, self._empty_notice(counts))
+                self._finish_selection(chat, self._empty_notice(counts))
                 return
             if not self._wifi(context):
                 self._notice(chat, wifi_message)
@@ -493,21 +489,27 @@ class BatchDownload(BasePlugin):
         if not self._active:
             return
         started = 0
-        failed = 0
+        skipped = Counter()
+        wifi_blocked = False
         try:
-            if not self._screen_allowed(chat):
+            if not self._screen_allowed(chat) or not self._in_selection_mode(chat):
                 return
             # Recheck again after the preview, since account configuration and
             # native upload/download state can change while the dialog is open.
             roots = self._storage_roots(context)
             for row in rows:
                 if not self._wifi(context):
+                    wifi_blocked = True
                     break
                 try:
                     key, _, message, payload, photo_location = row
                     fresh_row = self._candidate(chat, message)
-                    if (fresh_row is None or fresh_row[0] != key or
-                            self._row_state(chat, loader, fresh_row, roots) != READY):
+                    if fresh_row is None or fresh_row[0] != key:
+                        skipped[EXCLUDED] += 1
+                        continue
+                    state = self._row_state(chat, loader, fresh_row, roots)
+                    if state != READY:
+                        skipped[state] += 1
                         continue
                     key, _, message, payload, photo_location = fresh_row
                     old_cancelled = message.loadingCancelled
@@ -530,9 +532,15 @@ class BatchDownload(BasePlugin):
                         raise
                     started += 1
                 except Exception:
-                    failed += 1
-            self._log_count(f"Batch Download enqueue: requested={started} failed={failed}")
-            self._notice(chat, self._t(f"Requested: {started}. Not queued: {len(rows)-started}.",
-                                      f"已请求：{started} 项。未入队：{len(rows)-started} 项。"))
+                    skipped[FAILED] += 1
+            self._log_count(f"Batch Download enqueue: requested={started} failed={skipped[FAILED]}")
+            if started:
+                self._finish_selection(chat, self._t("Added to queue", "已加入队列"))
+            elif wifi_blocked:
+                self._notice(chat, self._t("Wi-Fi required", "需要 Wi-Fi"))
+            elif skipped[FAILED]:
+                self._notice(chat, self._t("Could not queue", "未能加入队列"))
+            else:
+                self._finish_selection(chat, self._empty_notice(skipped))
         except Exception:
             self._log_count("Batch Download: enqueue canceled")

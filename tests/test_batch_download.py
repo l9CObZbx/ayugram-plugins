@@ -128,6 +128,7 @@ class LocalTests(unittest.TestCase):
         plugin._selected_messages = Mock(return_value=rows)
         plugin._candidate = Mock(side_effect=lambda _, row: row)
         plugin._row_state = Mock(side_effect=lambda chat, loader, row, roots: states[row[0]])
+        chat.getActionBar.return_value.isActionModeShowed.return_value = True
         return plugin, chat
 
     def test_all_local_media_displays_bulletin_not_confirmation(self):
@@ -135,28 +136,50 @@ class LocalTests(unittest.TestCase):
         plugin, chat = self.make_clickable([row, row], {"local": PLUGIN.CACHED})
         plugin._wifi.return_value = False
         with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+            bulletin.show_info.side_effect = lambda *_: chat.clearSelectionMode.assert_called_once()
             plugin._click(chat)
-        bulletin.show_info.assert_called_once_with("Selected media is already on this device.", chat)
+        bulletin.show_info.assert_called_once_with("All cached", chat)
         dialog.assert_not_called()
         plugin._wifi.assert_not_called()
+        chat.onBackPressed.assert_not_called()
 
     def test_mixed_unavailable_media_bulletin_does_not_claim_all_cached(self):
         plugin, chat = self.make_clickable([("a", 42), ("b", 43), None, ("c", 44)], {
             "a": PLUGIN.CACHED, "b": PLUGIN.DOWNLOADING, "c": PLUGIN.STORAGE})
         with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
             plugin._click(chat)
-        bulletin.show_info.assert_called_once()
-        message = bulletin.show_info.call_args.args[0]
-        for piece in ("1 on device", "1 downloading", "1 ineligible", "1 blocked by storage settings"):
-            self.assertIn(piece, message)
+        bulletin.show_info.assert_called_once_with("Nothing to cache", chat)
         dialog.assert_not_called()
 
     def test_empty_selection_has_no_confirmation(self):
         plugin, chat = self.make_clickable([], {})
         with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
             plugin._click(chat)
-        bulletin.show_info.assert_called_once_with("No media selected.", chat)
+        bulletin.show_info.assert_called_once_with("Nothing to cache", chat)
         dialog.assert_not_called()
+        chat.clearSelectionMode.assert_called_once()
+
+    def test_downloading_and_cached_selection_reads_downloading(self):
+        plugin, chat = self.make_clickable([("local", 42), ("stream", 43)], {
+            "local": PLUGIN.CACHED, "stream": PLUGIN.DOWNLOADING})
+        with patch.object(PLUGIN, "BulletinHelper") as bulletin:
+            plugin._click(chat)
+        bulletin.show_info.assert_called_once_with("Downloading", chat)
+        chat.clearSelectionMode.assert_called_once()
+
+    def test_finished_or_failed_selection_cleanup_still_notifies(self):
+        plugin, chat = self.make_clickable([], {})
+        chat.getActionBar.return_value.isActionModeShowed.return_value = False
+        plugin._notice = Mock()
+        plugin._finish_selection(chat, "Done")
+        chat.clearSelectionMode.assert_not_called()
+        plugin._notice.assert_called_once_with(chat, "Done")
+        chat.getActionBar.return_value.isActionModeShowed.return_value = True
+        chat.clearSelectionMode.side_effect = RuntimeError("client UI error")
+        plugin._notice.reset_mock()
+        plugin._finish_selection(chat, "Done")
+        plugin._notice.assert_called_once_with(chat, "Done")
+        chat.onBackPressed.assert_not_called()
 
     def test_ready_media_still_requires_confirmation(self):
         row = ("a", 42)
@@ -167,6 +190,10 @@ class LocalTests(unittest.TestCase):
         bulletin.show_info.assert_not_called()
         dialog.return_value.show.assert_called_once()
         plugin._queue.assert_not_called()
+        cancel = dialog.return_value.set_negative_button.call_args.args[1]
+        cancel()
+        plugin._queue.assert_not_called()
+        chat.clearSelectionMode.assert_not_called()
         confirm = dialog.return_value.set_positive_button.call_args.args[1]
         confirm()
         plugin._queue.assert_called_once_with(chat, plugin._loader.getInstance.return_value, [row],
@@ -218,12 +245,16 @@ class LocalTests(unittest.TestCase):
         doc, size, loc = object(), object(), object()
         rows = [("v", 22, video, doc, None), ("p", 11, photo, size, loc)]
         plugin._candidate = Mock(side_effect=rows)
-        plugin._queue(object(), loader, rows, object())
+        chat = Mock()
+        chat.getActionBar.return_value.isActionModeShowed.return_value = True
+        plugin._notice.side_effect = lambda *_: chat.clearSelectionMode.assert_called_once()
+        plugin._queue(chat, loader, rows, object())
         self.assertEqual([call.args for call in loader.loadFile.call_args_list],
                          [(doc, video, 1, 0), (loc, photo, None, 1, 0)])
         self.assertTrue(video.putInDownloadsStore)
         self.assertFalse(photo.putInDownloadsStore)
         self.assertFalse(video.loadingCancelled)
+        plugin._notice.assert_called_once_with(chat, "Added to queue")
 
     def test_queue_does_not_bypass_network_gate_or_disabled_state(self):
         plugin, loader = PLUGIN.BatchDownload(), Mock()
@@ -235,8 +266,22 @@ class LocalTests(unittest.TestCase):
         plugin._wifi = Mock(return_value=False)
         plugin._storage_roots = Mock(return_value=())
         plugin._notice, plugin._log_count = Mock(), Mock()
-        plugin._queue(object(), loader, ["unused"], object())
+        chat = Mock()
+        chat.getActionBar.return_value.isActionModeShowed.return_value = True
+        plugin._queue(chat, loader, ["unused"], object())
         loader.loadFile.assert_not_called()
+        plugin._notice.assert_called_once_with(chat, "Wi-Fi required")
+        chat.clearSelectionMode.assert_not_called()
+
+    def test_stale_confirmation_cannot_enqueue_or_exit_chat(self):
+        row = ("a", 42)
+        plugin, chat = self.make_clickable([row], {"a": PLUGIN.READY})
+        chat.getActionBar.return_value.isActionModeShowed.return_value = False
+        loader = Mock()
+        plugin._queue(chat, loader, [row], object())
+        loader.loadFile.assert_not_called()
+        chat.clearSelectionMode.assert_not_called()
+        chat.onBackPressed.assert_not_called()
 
     def test_queue_restores_flags_on_native_exception(self):
         plugin, loader = PLUGIN.BatchDownload(), Mock()
@@ -252,9 +297,14 @@ class LocalTests(unittest.TestCase):
         msg = NS(loadingCancelled=True, putInDownloadsStore=False, isVideo=lambda: False)
         row = ("file", 10, msg, object(), None)
         plugin._candidate = Mock(return_value=row)
-        plugin._queue(object(), loader, [row], object())
+        chat = Mock()
+        chat.getActionBar.return_value.isActionModeShowed.return_value = True
+        plugin._queue(chat, loader, [row], object())
         self.assertTrue(msg.loadingCancelled)
         self.assertFalse(msg.putInDownloadsStore)
+        loader.loadFile.assert_called_once()
+        plugin._notice.assert_called_once_with(chat, "Could not queue")
+        chat.clearSelectionMode.assert_not_called()
 
     def test_native_gallery_preference_and_public_directory_block_queueing(self):
         plugin = PLUGIN.BatchDownload()

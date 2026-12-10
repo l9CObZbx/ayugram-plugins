@@ -3,7 +3,7 @@ import ast
 from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "plugins/media_organizer.plugin"
 TREE = ast.parse(SOURCE.read_text(encoding="utf-8"), str(SOURCE))
@@ -186,6 +186,77 @@ class PacketTest(unittest.TestCase):
         self.assertEqual(single.message, "")
         self.assertEqual(photo.message.messageOwner.message, "one")
         self.assertEqual(single.media.id.file_reference, b"ref")
+
+
+class PickerTest(unittest.TestCase):
+    def setUp(self):
+        self.plugin = Plugin()
+        self.plugin.active = True
+        self.plugin.epoch = object()
+        self.plugin.pickers = []
+        self.plugin._log = Mock()
+        self.plugin._t = lambda en, zh: zh
+        self.plugin._preview = Mock()
+        self.picker = NS(getCurrentAccount=lambda: 4, setDelegate=Mock(), setCurrentAccount=Mock())
+        self.args = {}
+        self.bundle = NS(putBoolean=self.args.__setitem__, putInt=self.args.__setitem__)
+        self.chat = NS(getCurrentAccount=lambda: 4, getParentActivity=object,
+                       presentFragment=Mock(return_value=True))
+        self.plan = ((item(1),),)
+        self.plugin.classes = {"Dialogs": Mock(return_value=self.picker),
+                               "User": NS(getInstance=lambda _: NS(getClientUserId=lambda: 42))}
+        self.mocked = {
+            "Bundle": lambda: self.bundle, "_Chooser": lambda callback: callback,
+            "WeakReference": lambda value: NS(get=lambda: value),
+            "run_on_ui_thread": lambda callback, *_: callback(),
+        }
+
+    def pick(self):
+        with patch.dict(fixture, self.mocked):
+            self.plugin._pick_chat(self.chat, 4, self.plan, self.plugin.epoch)
+
+    def test_open_native_picker_without_java_enum_field(self):
+        self.plugin.classes["Dialogs"] = lambda args: self.picker
+        self.pick()
+        self.assertTrue(self.args["onlySelect"])
+        self.assertEqual(self.args["dialogsType"], 3)
+        self.picker.setCurrentAccount.assert_not_called()
+        self.chat.presentFragment.assert_called_once_with(self.picker)
+        self.plugin._preview.assert_not_called()
+        callback = self.picker.setDelegate.call_args.args[0]
+        targets = NS(size=lambda: 1, get=lambda _: NS(topicId=0, dialogId=-42))
+        with patch.dict(fixture, self.mocked):
+            self.assertFalse(callback(self.picker, targets))
+        self.plugin._preview.assert_called_once_with(
+            self.chat, 4, -42, self.plan, self.plugin.epoch, self.picker)
+
+    def test_constructor_failure_offers_real_saved_messages_confirmation(self):
+        self.plugin.classes["Dialogs"].DIALOGS_TYPE_FORWARD = 3
+        self.plugin.classes["Dialogs"].side_effect = RuntimeError("constructor")
+        builder = Mock()
+        self.plugin._builder = Mock(return_value=builder)
+        self.plugin._shown = Mock()
+        self.pick()
+        self.chat.presentFragment.assert_not_called()
+        self.plugin._preview.assert_not_called()
+        self.assertIn("P2", builder.set_message.call_args.args[0])
+        name, action = builder.set_positive_button.call_args.args
+        self.assertEqual(name, "收藏消息")
+        with patch.dict(fixture, self.mocked):
+            action()
+            self.chat.getCurrentAccount = lambda: 5
+            action()
+        self.plugin._preview.assert_called_once_with(self.chat, 4, 42, self.plan, self.plugin.epoch)
+
+    def test_picker_does_not_present_under_wrong_account(self):
+        self.plugin.classes["Dialogs"] = lambda args: self.picker
+        self.picker.getCurrentAccount = lambda: 5
+        self.plugin._picker_fallback = Mock()
+        self.pick()
+        self.picker.setCurrentAccount.assert_called_once_with(4)
+        self.chat.presentFragment.assert_not_called()
+        self.plugin._picker_fallback.assert_called_once_with(
+            self.chat, 4, self.plan, self.plugin.epoch, "P3")
 
 
 class SendFlowTest(unittest.TestCase):

@@ -1,6 +1,6 @@
 # Android test checklist / 安卓真机测试
 
-Status: **v0.1.3 device retest pending / v0.1.3 真机待复测**. Use your own media in
+Status: **v0.1.4 device retest pending / v0.1.4 真机待复测**. Use your own media in
 Saved Messages and a private test chat. Start with one plugin enabled.
 
 ## Batch Download / 批量缓存
@@ -9,7 +9,7 @@ Saved Messages and a private test chat. Start with one plugin enabled.
    Batch Download. Check that the dialog's count and known total match selection
    and that an album item is not counted twice.
 2. Start one of the videos manually first. Invoke Batch Download again; the
-   running video should not start again. Repeat with only cached items and then with no eligible items; each case should show transient feedback without an OK button.
+   running video should not start again. Repeat with only cached items and then with no eligible items; each case should exit multi-select without leaving the chat, then show a short bulletin. Canceling a real queue confirmation must preserve selection.
 3. Compare native progress and cancellation with tapping a video cover. Keep an
    eye on photo behavior separately: Telegram's Downloads UI can differ by
    media type. No new gallery or Downloads file should be created.
@@ -23,7 +23,7 @@ Saved Messages and a private test chat. Start with one plugin enabled.
 
 1. In an ordinary test chat select standalone media and an album. The default display should keep original album boundaries and show photo/video thumbnails when available. Tap a thumbnail, drag to another position, then try sorting and removing a single item.
 2. Choose a group size and verify every group header and member updates in place. Try manual split/join, 11 compatible items, and a GIF (must be sent alone). Source messages must remain unchanged.
-3. Use Share to open the native chat picker. Try Saved Messages, then an ordinary group where you may send the selected media. Cancel once
+3. Use Share to open the native chat picker. If the build still cannot open it, report the displayed P code and verify the Saved Messages fallback opens a separate send confirmation. Try Saved Messages, then an ordinary group where you may send the selected media. Cancel once
    before confirmation; confirm once and verify actual groups/order in the target.
    A server rejection must not fall back to local downloading or reuploading.
 4. With a second account or a disposable group, check a read-only destination and

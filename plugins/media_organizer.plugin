@@ -3,12 +3,14 @@ __id__ = "media_organizer"
 __name__ = "Media Organizer"
 __description__ = "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 __category__ = ["chats", "tools"]
 
 from dataclasses import dataclass
 
 _MAX_ALBUM = 10
+# Both pinned clients use 3; release optimizers can inline/remove the Java field.
+_FORWARD_PICKER = 3
 _ACTION_ID = 0x61797502
 _JAVA = "org.telegram."
 _TL = _JAVA + "tgnet.TLRPC$"
@@ -181,7 +183,10 @@ class _Chooser(dynamic_proxy(jclass(_JAVA + "ui.DialogsActivity$DialogsActivityD
         super().__init__()
         self.function = function
 
-    def didSelectDialogs(self, fragment, dids, *_):
+    def didSelectDialogs(self, fragment, dids, comment=None, param=False,
+                         notify_or_topics=None, schedule_date=None,
+                         repeat_period=None, topics=None):
+        # Old and new delegates both provide the same fragment and selection.
         return self.function(fragment, dids)
 
     def canSelectStories(self):
@@ -759,8 +764,10 @@ class MediaOrganizer(BasePlugin):
         self._pick_chat(chat, account, plan, epoch)
 
     def _pick_chat(self, chat, account, plan, epoch):
-        if not self.active or epoch is not self.epoch or chat.getParentActivity() is None:
+        if (not self.active or epoch is not self.epoch or chat.getParentActivity() is None
+                or int(chat.getCurrentAccount()) != account):
             return
+        stage = "P1"
         try:
             args = Bundle()
             args.putBoolean("onlySelect", True)
@@ -770,10 +777,16 @@ class MediaOrganizer(BasePlugin):
             args.putBoolean("allowBots", False)
             args.putBoolean("allowGlobalSearch", False)
             args.putBoolean("checkCanWrite", True)
-            args.putInt("dialogsType", int(self.classes["Dialogs"].DIALOGS_TYPE_FORWARD))
+            dialogs = self.classes["Dialogs"]
+            args.putInt("dialogsType", int(getattr(dialogs, "DIALOGS_TYPE_FORWARD", _FORWARD_PICKER)))
             args.putInt("messagesCount", sum(map(len, plan)))
-            picker = self.classes["Dialogs"](args)
-            picker.setCurrentAccount(account)
+            stage = "P2"
+            picker = dialogs(args)
+            stage = "P3"
+            if int(picker.getCurrentAccount()) != account:
+                picker.setCurrentAccount(account)
+            if int(picker.getCurrentAccount()) != account:
+                raise RuntimeError("picker account mismatch")
 
             def selected(fragment, dids):
                 try:
@@ -783,23 +796,54 @@ class MediaOrganizer(BasePlugin):
                         self._alert(fragment, self._t("Choose one chat without a forum topic.", "请选择一个非论坛话题的聊天。"))
                         return False
                     did = int(dids.get(0).dialogId)
-                    # Keep the recipient picker visible while confirming; its native validation runs first.
+                    # The picker remains visible during an explicit send confirmation.
                     run_on_ui_thread(lambda: self._preview(chat, account, did, plan, epoch, fragment))
                     return False
                 except Exception as exc:
                     self._log("recipient rejected", exc)
                     return False
 
+            stage = "P4"
             picker.setDelegate(_Chooser(selected))
-            if chat.presentFragment(picker):
-                self.pickers = [ref for ref in self.pickers if ref.get() is not None]
-                self.pickers.append(WeakReference(picker))
-            else:
-                self._alert(chat, self._t("Could not open the native chat picker.", "无法打开原生聊天选择器。"))
+            stage = "P5"
+            if not chat.presentFragment(picker):
+                raise RuntimeError("native navigation unavailable")
         except Exception as exc:
-            self._log("native chat picker unavailable", exc)
-            self._alert(chat, self._t("Chat picker is unavailable on this build. Saved Messages may still work.",
-                                      "此版本的聊天选择器暂不可用，仍可尝试收藏消息。"))
+            self._log("native picker " + stage, exc)
+            self._picker_fallback(chat, account, plan, epoch, stage)
+            return
+
+        try:
+            self.pickers = [ref for ref in self.pickers if ref.get() is not None]
+            self.pickers.append(WeakReference(picker))
+        except Exception as exc:
+            # Presentation already succeeded; do not show a second picker.
+            self._log("native picker P6", exc)
+
+    def _picker_fallback(self, chat, account, plan, epoch, stage):
+        if (not self.active or epoch is not self.epoch or not plan
+                or chat.getParentActivity() is None or int(chat.getCurrentAccount()) != account):
+            return
+        try:
+            builder = self._builder(chat)
+            builder.set_title(self._t("Chat picker unavailable", "无法打开聊天选择器"))
+            builder.set_message(self._t(f"Nothing sent · {stage}", f"尚未发送 · {stage}"))
+            builder.set_negative_button(self._t("Cancel", "取消"), None)
+
+            def saved(*_):
+                if not self.active or epoch is not self.epoch or int(chat.getCurrentAccount()) != account:
+                    return
+                try:
+                    own = int(self.classes["User"].getInstance(account).getClientUserId())
+                    if own > 0:
+                        run_on_ui_thread(lambda: self._preview(chat, account, own, plan, epoch), 80)
+                except Exception as exc:
+                    self._log("saved messages preview unavailable", exc)
+
+            builder.set_positive_button(self._t("Saved Messages", "收藏消息"), saved)
+            self._shown(builder)
+        except Exception as exc:
+            self._log("native picker fallback unavailable", exc)
 
     def _target(self, controller, account, did, plan):
         if not did or self.classes["DialogsType"].isEncryptedDialog(did):

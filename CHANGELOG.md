@@ -1,5 +1,11 @@
 # Changelog / 更新日志
 
+## 0.1.4 — Native selection and share compatibility / 多选和分享兼容性
+
+- Batch Download clears native chat selection after a handled cache action and uses short, accurate bulletins. Canceling a new batch preserves selection.
+- Media Organizer can open the native picker on builds without the Java forward-mode constant. If the picker cannot open, Saved Messages is available as an explicit fallback with send confirmation.
+- 缓存操作完成后退出多选，取消则保留。媒体整理兼容更多客户端的聊天选择器；打开失败时可先确认再发到收藏消息。Android 真机待复测。
+
 ## 0.1.3 — Cache and organizer UX / 缓存和媒体整理体验
 
 - Batch Download uses an offline-cache icon and transient feedback when there is nothing to queue.
