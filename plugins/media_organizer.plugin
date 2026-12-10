@@ -3,7 +3,7 @@ __id__ = "media_organizer"
 __name__ = "Media Organizer"
 __description__ = "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __category__ = ["chats", "tools"]
 
 from dataclasses import dataclass
@@ -75,11 +75,37 @@ from android.view import DragEvent, View
 from android.widget import LinearLayout, ScrollView, TextView
 from android_utils import OnClickListener, OnLongClickListener, run_on_ui_thread
 from base_plugin import BasePlugin, MethodHook
-from hook_utils import get_method, get_private_field
+import hook_utils
 from java import cast, dynamic_proxy, jclass
 from java.lang import Long
 from java.lang.ref import WeakReference
 from ui.alert import AlertDialogBuilder
+
+
+def _selection_method():
+    owner = _JAVA + "ui.ChatActivity"
+    name = "updateSelectedMessageReactions"
+    # Some AyuGram builds ship hook_utils without the newer SDK helper.
+    lookup = getattr(hook_utils, "get_method", None)
+    if callable(lookup):
+        method = lookup(owner, name)
+        if method is not None:
+            return method
+    # Chaquopy exposes the Java Class via getClass() on a class proxy.
+    for method in jclass(owner).getClass().getDeclaredMethods():
+        if str(method.getName()) == name and len(method.getParameterTypes()) == 0:
+            method.setAccessible(True)
+            return method
+    return None
+
+
+def _selection_field(chat, name):
+    lookup = getattr(hook_utils, "get_private_field", None)
+    if callable(lookup):
+        return lookup(chat, name)
+    field = jclass(_JAVA + "ui.ChatActivity").getClass().getDeclaredField(name)
+    field.setAccessible(True)
+    return field.get(chat)
 
 
 class _Hook(MethodHook):
@@ -159,7 +185,7 @@ class MediaOrganizer(BasePlugin):
                 "Files": _JAVA + "messenger.FileLoader",
             }.items()}
             # In both source trees the selection state is finalized before this method returns.
-            method = get_method(_JAVA + "ui.ChatActivity", "updateSelectedMessageReactions")
+            method = _selection_method()
             if method is None:
                 raise RuntimeError("selection API absent")
             self._unhook = self.hook_method(method, _Hook(self))
@@ -236,11 +262,11 @@ class MediaOrganizer(BasePlugin):
 
     def _ordinary(self, chat):
         return (chat.getChatMode() == 0 and chat.getCurrentEncryptedChat() is None
-                and int(get_private_field(chat, "reportType")) < 0
+                and int(_selection_field(chat, "reportType")) < 0
                 and not self.classes["DialogsType"].isEncryptedDialog(int(chat.getDialogId())))
 
     def _selection_maps(self, chat):
-        maps = get_private_field(chat, "selectedMessagesIds")
+        maps = _selection_field(chat, "selectedMessagesIds")
         if maps is None or len(maps) != 2:
             raise RuntimeError("selection API changed")
         return maps

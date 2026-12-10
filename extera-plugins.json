@@ -8,14 +8,14 @@
       "name": "Batch Download",
       "description": "Queue selected chat media in the native cache / 批量缓存选中的聊天媒体",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "category": [
         "media",
         "chats",
         "tools"
       ],
       "file": "plugins/batch_download.plugin",
-      "sha256": "3d58b62ae5569b100711fd6c3ebb3e0c06ab383bba1a2acfc44affda409a8261",
+      "sha256": "0f56abdaddf08c012b4d921182af4e946b7c2456218ab5424e67e43b72809536",
       "size": 21069
     },
     {
@@ -23,14 +23,14 @@
       "name": "Media Organizer",
       "description": "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "category": [
         "chats",
         "tools"
       ],
       "file": "plugins/media_organizer.plugin",
-      "sha256": "5228eba5aa43746ebaffb5a56b8316e180c574a341e22fb6c9d811dae767ab71",
-      "size": 37818
+      "sha256": "2d2c5ce4fa5f239ae2f80e37a0e6b00074396a897bbcfe878c2a69ce8f1ec5f2",
+      "size": 38674
     }
   ]
 }
