@@ -78,24 +78,37 @@ class LocalTests(unittest.TestCase):
         controller.getChat.return_value = None
         self.assertFalse(PLUGIN.BatchDownload._peer_allowed(controller, migrated))
 
-    def test_cached_and_active_native_entries(self):
+    def test_only_complete_private_native_file_is_cached(self):
         plugin, loader = PLUGIN.BatchDownload(), Mock()
-        plugin._cache_allowed = Mock(return_value=True)
-        loader.isLoadingFile.return_value = True
-        message = NS(mediaExists=False, attachPathExists=False)
-        row = ("native_key", 42, message, object(), None)
-        self.assertEqual(plugin._row_state(None, loader, row, ()), PLUGIN.DOWNLOADING)
-        loader.getPathToAttach.assert_not_called()
+        plugin._cache_directories = Mock(return_value={"/app/cache"})
+        roots, key = ("/app/cache",), "2_15.mp4"
+        file = loader.getPathToAttach.return_value
         loader.isLoadingFile.return_value = False
-        message.mediaExists = True
-        self.assertEqual(plugin._row_state(None, loader, row, ()), PLUGIN.CACHED)
-        message.mediaExists = False
-        loader.getPathToAttach.return_value.isFile.return_value = True
-        self.assertEqual(plugin._row_state(None, loader, row, ()), PLUGIN.CACHED)
-        loader.getPathToAttach.return_value.isFile.return_value = False
-        self.assertEqual(plugin._row_state(None, loader, row, ()), PLUGIN.READY)
-        plugin._cache_allowed.return_value = False
-        loader.getPathToAttach.reset_mock()
+        for path, length, expected, exists, state in (
+                (key, 42, 42, True, PLUGIN.CACHED),
+                (key, 10, 42, True, PLUGIN.READY),
+                (key, 43, 42, True, PLUGIN.READY),
+                (key, 0, 0, True, PLUGIN.READY),
+                (key, 42, 42, False, PLUGIN.READY),
+                (key + ".temp", 42, 42, True, PLUGIN.READY),
+                ("temp/" + key, 42, 42, True, PLUGIN.READY),
+                ("/app/cache-public/" + key, 42, 42, True, PLUGIN.STORAGE)):
+            for flag in (False, True):
+                with self.subTest(path=path, length=length, expected=expected, flags=flag):
+                    message = NS(mediaExists=flag, attachPathExists=flag)
+                    row = (key, expected, message, object(), None)
+                    file.getCanonicalPath.return_value = path if path.startswith("/") else "/app/cache/" + path
+                    file.isFile.return_value, file.length.return_value = exists, length
+                    self.assertEqual(plugin._row_state(None, loader, row, roots), state)
+
+    def test_active_and_storage_block_do_not_probe_file(self):
+        plugin, loader = PLUGIN.BatchDownload(), Mock()
+        plugin._cache_directories = Mock(return_value=False)
+        row = ("2_15.mp4", 42, NS(mediaExists=True, attachPathExists=True), object(), None)
+        loader.isLoadingFile.return_value = True
+        self.assertEqual(plugin._row_state(None, loader, row, ()), PLUGIN.DOWNLOADING)
+        plugin._cache_directories.assert_not_called()
+        loader.isLoadingFile.return_value = False
         self.assertEqual(plugin._row_state(None, loader, row, ()), PLUGIN.STORAGE)
         loader.getPathToAttach.assert_not_called()
 
@@ -220,6 +233,9 @@ class LocalTests(unittest.TestCase):
         msg.messageOwner.ayuNoforwards = True
         self.assertIsNone(plugin._candidate(None, msg))
         msg.messageOwner.ayuNoforwards = False
+        msg.messageOwner.ayuDeleted = True
+        self.assertIsNone(plugin._candidate(None, msg))
+        msg.messageOwner.ayuDeleted = False
         document.extended_media = object()
         self.assertIsNone(plugin._candidate(None, msg))
         document.extended_media = None
@@ -262,6 +278,7 @@ class LocalTests(unittest.TestCase):
         plugin._storage_roots.return_value = ("/app/cache", "/app/files")
         native_loader = plugin._loader.getInstance.return_value
         native_loader.isLoadingFile.return_value = False
+        native_loader.getPathToAttach.return_value.getCanonicalPath.return_value = "/app/files/videos/private-filename.mp4"
         native_loader.getPathToAttach.return_value.isFile.return_value = False
         return plugin, chat
 
@@ -274,6 +291,23 @@ class LocalTests(unittest.TestCase):
                 dialog.return_value.show.assert_called_once()
                 dialog.return_value.set_message.assert_called_once_with("1 media · 2.0 KiB")
                 bulletin.show_info.assert_not_called()
+
+    def test_partially_cached_video_with_both_flags_reaches_native_queue(self):
+        plugin, chat = self.fresh_video_for_click(None)
+        message, = plugin._selected_messages.return_value
+        message.mediaExists = message.attachPathExists = True
+        message.loadingCancelled, message.putInDownloadsStore = True, False
+        message.isVideo = lambda: True
+        loader = plugin._loader.getInstance.return_value
+        file = loader.getPathToAttach.return_value
+        file.isFile.return_value, file.length.return_value = True, 512
+        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+            plugin._click(chat)
+            loader.loadFile.assert_not_called()
+            dialog.return_value.set_positive_button.call_args.args[1]()
+        loader.loadFile.assert_called_once_with(message.messageOwner.media.document, message,
+                                               plugin._loader.PRIORITY_NORMAL, 0)
+        bulletin.show_info.assert_called_once_with("Added to queue", chat)
 
     def test_real_extended_media_list_and_legacy_scalar_are_rejected(self):
         for wrapper in (NS(isEmpty=lambda: False), object()):
@@ -313,7 +347,6 @@ class LocalTests(unittest.TestCase):
         plugin._wifi = Mock(return_value=True)
         plugin._row_state = Mock(return_value=PLUGIN.READY)
         plugin._storage_roots = Mock(return_value=())
-        plugin._cache_allowed = Mock(return_value=True)
         plugin._notice = Mock()
         plugin._log_count = Mock()
         video = NS(loadingCancelled=True, putInDownloadsStore=False, isVideo=lambda: True)
@@ -367,7 +400,6 @@ class LocalTests(unittest.TestCase):
         plugin._wifi = Mock(return_value=True)
         plugin._row_state = Mock(return_value=PLUGIN.READY)
         plugin._storage_roots = Mock(return_value=())
-        plugin._cache_allowed = Mock(return_value=True)
         plugin._notice, plugin._log_count = Mock(), Mock()
         loader.loadFile.side_effect = RuntimeError("unexpected Android overload")
         msg = NS(loadingCancelled=True, putInDownloadsStore=False, isVideo=lambda: False)
@@ -398,19 +430,19 @@ class LocalTests(unittest.TestCase):
         chat = NS(getCurrentAccount=lambda: 2)
         row = ("image.jpg", 33, object(), object(), object())
         plugin._gallery.needSave.return_value = False
-        self.assertTrue(plugin._cache_allowed(chat, row, roots))
+        self.assertTrue(plugin._cache_directories(chat, row, roots))
         plugin._gallery.needSave.assert_called_once_with(
             9, plugin._loader.getFileMetadataFromParent.return_value, row[2], 2)
         plugin._gallery.needSave.return_value = True
-        self.assertFalse(plugin._cache_allowed(chat, row, roots))
+        self.assertFalse(plugin._cache_directories(chat, row, roots))
         plugin._gallery.needSave.return_value = False
         dirs[2] = "/app/files-public/media"
-        self.assertFalse(plugin._cache_allowed(chat, row, roots))
+        self.assertFalse(plugin._cache_directories(chat, row, roots))
         doc = NS(isDocument=lambda: True)
         document_row = ("ordinary.pdf", 33, doc, object(), None)
-        self.assertTrue(plugin._cache_allowed(chat, document_row, roots))
+        self.assertTrue(plugin._cache_directories(chat, document_row, roots))
         dirs[5] = "/public/files"
-        self.assertFalse(plugin._cache_allowed(chat, document_row, roots))
+        self.assertFalse(plugin._cache_directories(chat, document_row, roots))
 
 
 if __name__ == "__main__":

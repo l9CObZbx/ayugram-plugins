@@ -3,7 +3,7 @@ __id__ = "media_organizer"
 __name__ = "Media Organizer"
 __description__ = "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.5"
+__version__ = "0.1.6"
 __category__ = ["chats", "tools"]
 
 from dataclasses import dataclass
@@ -14,6 +14,29 @@ _FORWARD_PICKER = 3
 _ACTION_ID = 0x61797502
 _JAVA = "org.telegram."
 _TL = _JAVA + "tgnet.TLRPC$"
+
+
+_SELECTION_REASONS = {
+    "native": ("The client disallows forwarding the selected copy.", "客户端不允许转发所选副本。"),
+    "policy": ("The copy or its chat has a content or access restriction.", "副本或其所在聊天存在内容或访问限制。"),
+    "scope": ("Could not verify the copy's account or chat.", "无法确认副本所属的账号或聊天。"),
+    "peer": ("Sharing settings for the copy's chat are unavailable.", "无法核实副本所在聊天的共享设置。"),
+    "media": ("The media type is unsupported or its attachment ID is missing.", "媒体类型不支持，或缺少附件标识。"),
+    "api": ("The client could not read the selection.", "客户端无法读取选中项。"),
+}
+
+
+@dataclass(frozen=True)
+class _Reference:
+    id: int
+    access_hash: int
+    file_reference: bytes
+
+    @classmethod
+    def snapshot(cls, obj):
+        # Java byte[] elements can be signed and the host may mutate the array.
+        return cls(int(obj.id), int(obj.access_hash),
+                   bytes(int(value) & 255 for value in (obj.file_reference or ())))
 
 
 @dataclass
@@ -28,6 +51,7 @@ class _Entry:
     duration: int
     date: int
     source_group: int = 0
+    selection: object = None
 
 
 def _plan(entries, limit):
@@ -100,14 +124,13 @@ def _message_blocked(owner, media):
         if not callable(size) or int(size()) != 0:
             return True
     return bool(owner.noforwards or getattr(owner, "ayuNoforwards", False)
-                or getattr(owner, "ayuDeleted", False) or owner.ttl or owner.ttl_period
-                or media.ttl_seconds
+                or getattr(owner, "ayuDeleted", False) or getattr(owner, "deleted", False)
+                or owner.ttl or owner.ttl_period or media.ttl_seconds
                 or getattr(owner, "ephemeral_receiver_bot_id", 0))
 
 
 def _same_source_media(a, b):
     return (a.key == b.key and a.kind == b.kind and int(a.reference.id) == int(b.reference.id)
-            and int(a.reference.access_hash) == int(b.reference.access_hash)
             and bool(getattr(a.media, "spoiler", False)) == bool(getattr(b.media, "spoiler", False)))
 
 
@@ -129,7 +152,9 @@ def _server_failure(text):
         return "reference"
     if tag.startswith(("FLOOD_WAIT", "SLOWMODE_WAIT")):
         return "rate"
-    if tag.startswith(("CHAT_SEND_", "CHAT_WRITE_", "CHAT_FORWARDS_", "USER_BANNED", "USER_IS_BLOCKED", "PEER_ID_INVALID")):
+    if tag == "PEER_ID_INVALID":
+        return "destination"
+    if tag.startswith(("CHAT_SEND_", "CHAT_WRITE_", "CHAT_FORWARDS_", "USER_BANNED", "USER_IS_BLOCKED")):
         return "rights"
     if tag in ("MEDIA_INVALID", "MEDIA_EMPTY", "MULTI_MEDIA_TOO_LONG", "GROUPED_MEDIA_INVALID", "DOCUMENT_INVALID", "PHOTO_INVALID"):
         return "format"
@@ -235,6 +260,7 @@ class MediaOrganizer(BasePlugin):
         self.dialogs = []
         self.pickers = []
         self.busy = False
+        self._selection = None
         self.epoch = object()
         try:
             self.classes = {name: jclass(path) for name, path in {
@@ -284,6 +310,7 @@ class MediaOrganizer(BasePlugin):
                 self._log("manual unhook unavailable", exc)
         self.active = False
         self.epoch = object()
+        self._selection = None
         self.busy = False
         views, dialogs, pickers = self.views, self.dialogs, self.pickers
         self.views, self.dialogs, self.pickers = [], [], []
@@ -343,7 +370,9 @@ class MediaOrganizer(BasePlugin):
         return action.getActionMode() if action is not None else None
 
     def _ordinary(self, chat):
-        return (chat.getChatMode() == 0 and chat.getCurrentEncryptedChat() is None
+        mode = int(chat.getChatMode())
+        return ((mode == 0 or mode == getattr(chat, "MODE_SAVED", None))
+                and chat.getCurrentEncryptedChat() is None
                 and not _is_report_screen(chat)
                 and not self.classes["DialogsType"].isEncryptedDialog(int(chat.getDialogId())))
 
@@ -357,6 +386,8 @@ class MediaOrganizer(BasePlugin):
         if not self.active:
             return
         try:
+            if self._selection is not None and self._selection[0].get() == chat:
+                self._selection = None
             menu = self._menu(chat)
             if menu is None:
                 return
@@ -395,69 +426,123 @@ class MediaOrganizer(BasePlugin):
         account = int(chat.getCurrentAccount())
         return account, self.classes["Controllers"].getInstance(account)
 
-    def _source_allowed(self, chat, controller, message, owner, media):
-        if not self._ordinary(chat) or not message.canForwardMessage() or message.isSecretMedia():
-            return False
-        if (not isinstance(owner, self.classes["TLMessage"]) or int(message.getId()) <= 0
-                or message.scheduled or _message_blocked(owner, media)
+    def _copy_channel_id(self, message, key):
+        """0 for the account-wide namespace, a channel ID, or None if ambiguous."""
+        source, msg_id = key
+        owner = message.messageOwner
+        if not 0 < msg_id <= 0x7fffffff or int(owner.id) != msg_id:
+            return None
+        peer = owner.peer_id
+        if peer is None:
+            return None
+        channel_id = int(peer.channel_id)
+        if channel_id:
+            return channel_id if source == -channel_id else None
+        if source < 0:
+            return 0 if int(peer.chat_id) == -source else None
+        if source > 0:
+            if int(peer.user_id) == source:
+                return 0
+            # Incoming private messages can use the account itself as peer_id.
+            own = int(self.classes["User"].getInstance(int(message.currentAccount)).getClientUserId())
+            if int(peer.user_id) == own and int(getattr(getattr(owner, "from_id", None), "user_id", 0)) == source:
+                return 0
+        return None
+
+    def _source_rejection(self, chat, controller, message, owner, media):
+        if not self._ordinary(chat):
+            return "scope"
+        if not message.canForwardMessage():
+            return "native"
+        if not isinstance(owner, self.classes["TLMessage"]) or int(message.getId()) <= 0:
+            return "scope"
+        if (getattr(message, "deleted", False) or getattr(message, "isRestrictedMessage", False)
+                or message.scheduled or message.isSecretMedia() or _message_blocked(owner, media)
                 or message.needDrawBluredPreview()):
-            return False
+            return "policy"
         source = int(message.getDialogId())
         if not source or self.classes["DialogsType"].isEncryptedDialog(source):
-            return False
+            return "scope"
         account = int(chat.getCurrentAccount())
         if int(message.currentAccount) != account:
-            return False
+            return "scope"
         self_id = int(self.classes["User"].getInstance(account).getClientUserId())
-        for did in {i for i in (source, int(chat.getDialogId())) if i > 0 and i != self_id}:
+        saved_topic = int(chat.getChatMode()) != 0  # _ordinary admitted only MODE_SAVED.
+        if saved_topic and (source != self_id or int(owner.peer_id.user_id) != self_id):
+            return "scope"
+        displayed = int(chat.getDialogId())
+        if not saved_topic and source != displayed:
+            # Only the old basic group in a verified migration can share this view.
+            if source >= 0 or displayed >= 0 or int(owner.peer_id.chat_id) != -source:
+                return "scope"
+            old_group = controller.getChat(Long(-source))
+            migration = getattr(old_group, "migrated_to", None)
+            if migration is None or int(migration.channel_id) != -displayed:
+                return "scope"
+        dialogs = {source} if saved_topic else {source, displayed}
+        for did in {i for i in dialogs if i > 0 and i != self_id}:
             peer_user = controller.getUser(Long(did))
             full = controller.getUserFull(did)
-            if peer_user is None or full is None or peer_user.restricted or peer_user.deleted:
-                return False
+            if peer_user is None or full is None:
+                return "peer"
+            if peer_user.restricted or peer_user.deleted:
+                return "policy"
             if (getattr(full, "noforwards_peer_enabled", False)
                     or getattr(full, "noforwards_my_enabled", False)
                     or getattr(full, "ayuNoforwards", False)):
-                return False
+                return "policy"
             peer_guard = getattr(controller, "isPeerNoForwards", None)
             if peer_guard is not None and peer_guard(did):
-                return False
+                return "policy"
         # Check both the actual source (including a migrated selection) and the displayed chat.
-        shown = chat.getCurrentChat()
+        shown = None if saved_topic else chat.getCurrentChat()
         if shown is not None and (_chat_protected(shown) or controller.isChatNoForwards(shown)):
-            return False
-        peers = {did for did in (source, int(chat.getDialogId())) if did < 0}
+            return "policy"
+        peers = {did for did in dialogs if did < 0}
         for did in peers:
             origin = controller.getChat(Long(-did))
-            if origin is None or origin.min or _chat_protected(origin) or controller.isChatNoForwards(origin):
-                return False
+            if origin is None or origin.min:
+                return "peer"
+            if _chat_protected(origin) or controller.isChatNoForwards(origin):
+                return "policy"
             if origin.migrated_to is not None:
                 migrated = controller.getChat(Long(int(origin.migrated_to.channel_id)))
-                if migrated is None or migrated.min or _chat_protected(migrated):
-                    return False
-        return True
+                if migrated is None or migrated.min:
+                    return "peer"
+                if _chat_protected(migrated) or controller.isChatNoForwards(migrated):
+                    return "policy"
+        return None
 
-    def _entry(self, chat, controller, message):
+    def _entry(self, chat, controller, message, reasons=None):
+        def skip(reason):
+            if reasons is not None:
+                reasons.add(reason)
+            return None
+
         owner = message.messageOwner
         if owner is None or owner.media is None:
-            return None
+            return skip("media")
         media = owner.media
         if isinstance(media, self.classes["Photo"]):
             kind, reference = "photo", media.photo
         elif isinstance(media, self.classes["Document"]):
             if message.isSticker() or message.isAnimatedSticker() or message.isRoundVideo() or message.isVoice():
-                return None
+                return skip("media")
             kind = ("gif" if message.isGif() else "video" if message.isVideo() else
                     "music" if message.isMusic() else "file")
             reference = media.document
         else:
-            return None
-        if not self._source_allowed(chat, controller, message, owner, media):
-            return None
-        # Do not fall back to local files, or try to refresh a stale reference automatically.
-        if (reference is None or not int(reference.id) or not int(reference.access_hash)
-                or reference.file_reference is None or len(reference.file_reference) == 0):
-            return None
+            return skip("media")
+        reason = self._source_rejection(chat, controller, message, owner, media)
+        if reason:
+            return skip(reason)
+        if reference is None or not int(reference.id):
+            return skip("media")
         key = (int(message.getDialogId()), int(message.getId()))
+        reference = _Reference.snapshot(reference)
+        if not reference.access_hash or not reference.file_reference:
+            if self._copy_channel_id(message, key) is None:
+                return skip("scope")
         labels = {"photo": ("Photo", "图片"), "video": ("Video", "视频"), "file": ("File", "文件"), "music": ("Audio", "音频"), "gif": ("GIF", "动图")}
         name = (str(message.getDocumentName() or "") if kind != "photo" else "") or self._t(*labels[kind])
         return _Entry(message, media, reference, key, kind, name[:250], max(0, int(message.getSize())),
@@ -467,14 +552,18 @@ class MediaOrganizer(BasePlugin):
     def _open(self, chat):
         if not self._ordinary(chat) or not chat.getActionBar().isActionModeShowed():
             return
+        self._selection = None
         account, controller = self._scope(chat)
+        maps = self._selection_maps(chat)
         seen, entries, skipped = set(), [], 0
-        for selection in self._selection_maps(chat):
+        reasons = set()
+        for selection in maps:
             for i in range(int(selection.size())):
                 # AyuGram's addToSelectedMessages already adds the group's selected children.
                 try:
-                    entry = self._entry(chat, controller, selection.valueAt(i))
+                    entry = self._entry(chat, controller, selection.valueAt(i), reasons)
                 except Exception as exc:
+                    reasons.add("api")
                     self._log("skipped incompatible selection entry", exc)
                     entry = None
                 if entry is None:
@@ -482,11 +571,40 @@ class MediaOrganizer(BasePlugin):
                 elif entry.key not in seen:
                     seen.add(entry.key)
                     entries.append(entry)
+        for reason in sorted(reasons):
+            self._log("selection skipped: " + reason)
         if not entries:
-            self._alert(chat, self._t("No eligible media. Protected, expired and unsupported items are excluded.",
-                                      "没有可整理的媒体。受保护、过期和不支持的内容会被排除。"))
+            message = self._t("No eligible media.", "没有可整理的媒体。")
+            details = [self._t(*_SELECTION_REASONS[reason]) for reason in sorted(reasons)]
+            self._alert(chat, "\n".join([message, *details]))
             return
+        try:
+            self._selection = (WeakReference(chat), account, int(chat.getDialogId()), self._selection_keys(maps))
+            for entry in entries:
+                entry.selection = self._selection
+        except Exception as exc:
+            self._log("selection cleanup unavailable", exc)
         self._editor(chat, account, _original_order(entries), skipped)
+
+    @staticmethod
+    def _selection_keys(maps):
+        return tuple(tuple(int(bucket.keyAt(i)) for i in range(int(bucket.size()))) for bucket in maps)
+
+    def _clear_sent_selection(self, chat, account, selection):
+        try:
+            if selection is None or selection is not self._selection:
+                return
+            ref, original_account, dialog, keys = selection
+            if (ref.get() != chat or chat.getParentActivity() is None
+                    or original_account != account or int(chat.getCurrentAccount()) != account
+                    or int(self.classes["User"].selectedAccount) != account or int(chat.getDialogId()) != dialog):
+                return
+            bar = chat.getActionBar()
+            if bar is not None and bar.isActionModeShowed() and self._selection_keys(self._selection_maps(chat)) == keys:
+                self._selection = None
+                chat.clearSelectionMode()
+        except Exception as exc:
+            self._log("selection cleanup unavailable", exc)
 
     def _dp(self, n):
         return int(self.classes["A"].dp(float(n)))
@@ -501,6 +619,21 @@ class MediaOrganizer(BasePlugin):
         if dialog is not None:
             self.dialogs.append(WeakReference(dialog))
         return dialog
+
+    def _success_notice(self, fragment, message):
+        try:
+            from ui.bulletin import BulletinHelper
+            BulletinHelper.show_info(message, fragment)
+            return
+        except Exception:
+            pass
+        try:
+            context = fragment.getParentActivity()
+            if context is not None:
+                toast = jclass("android.widget.Toast")
+                toast.makeText(context, message, toast.LENGTH_SHORT).show()
+        except Exception as exc:
+            self._log("success notice unavailable", exc)
 
     def _alert(self, fragment, message):
         if not self.active or fragment is None or fragment.getParentActivity() is None:
@@ -542,7 +675,7 @@ class MediaOrganizer(BasePlugin):
         cap = 640 if preview else 320
         icon = int(jclass("android.R$drawable").ic_menu_gallery)
         if not getattr(entry.media, "spoiler", False):
-            ref = entry.reference
+            ref = entry.media.photo if entry.kind == "photo" else entry.media.document
             sizes = ref.sizes if entry.kind == "photo" else ref.thumbs
             if sizes is not None:
                 # Use the largest small thumbnail already offered by the server, including
@@ -962,8 +1095,9 @@ class MediaOrganizer(BasePlugin):
             req.multi_media.add(item)
         return req
 
-    def _refresh_origin_chunk(self, chat, context, account, controller, connection, flags, entries, epoch, done):
-        # Re-fetch only the requested group's original messages, never media bytes.
+    def _refresh_copy_chunk(self, chat, context, account, controller, connection, flags, entries, epoch, done):
+        # Fetch the selected copy in its own message namespace. Forward headers and
+        # getRealId() may describe another post and are never lookup inputs.
         refreshed = []
 
         def active():
@@ -971,62 +1105,102 @@ class MediaOrganizer(BasePlugin):
                     and int(context.getCurrentAccount()) == account)
 
         def next_entry():
+            stage = "copy_route"
             try:
                 if not active():
-                    done(None)
+                    done(None, "account")
                     return
                 if len(refreshed) == len(entries):
-                    changed = any(tuple(a.reference.file_reference) != tuple(b.reference.file_reference)
-                                  for a, b in zip(entries, refreshed))
-                    done(tuple(refreshed) if changed else None)
+                    if any((a.reference.access_hash, a.reference.file_reference) !=
+                           (b.reference.access_hash, b.reference.file_reference)
+                           for a, b in zip(entries, refreshed)):
+                        done(tuple(refreshed))
+                    else:
+                        done(None, "copy_unchanged")
                     return
                 old = entries[len(refreshed)]
                 source, msg_id = old.key
+                owner = old.message.messageOwner
                 current = self._entry(chat, controller, old.message)
-                if (msg_id <= 0 or int(old.message.getRealId()) != msg_id
-                        or current is None or not _same_source_media(current, old)):
-                    done(None)
+                if current is None or not _same_source_media(current, old):
+                    done(None, "source")
                     return
-                channel_id = int(old.message.getChannelId())
+                channel_id = self._copy_channel_id(old.message, old.key)
+                if channel_id is None:
+                    done(None, stage)
+                    return
+                peer = owner.peer_id
                 if channel_id:
-                    if source != -channel_id:
-                        done(None)
-                        return
                     req = jclass(_TL + "TL_channels_getMessages")()
                     req.channel = controller.getInputChannel(channel_id)
-                    if (req.channel is None or isinstance(req.channel, jclass(_TL + "TL_inputChannelEmpty"))):
-                        done(None)
+                    if req.channel is None or isinstance(req.channel, jclass(_TL + "TL_inputChannelEmpty")):
+                        done(None, stage)
                         return
                 else:
                     req = jclass(_TL + "TL_messages_getMessages")()
-                # Pinned Java binding uses an ArrayList<Integer>.
-                req.id.add(jclass("java.lang.Integer")(msg_id))
+                # Java bindings vary. Inspect the declared vector before filling
+                # it so an erased ArrayList cannot accept the wrong wire type.
+                stage = "copy_api"
+                vector = req.getClass().getField("id").getGenericType()
+                element = str(vector.getActualTypeArguments()[0].getTypeName())
+                if element == "java.lang.Integer":
+                    input_id = jclass(element)(msg_id)
+                elif element == _TL + "InputMessage":
+                    input_id = jclass(_TL + "TL_inputMessageID")()
+                    input_id.id = msg_id
+                else:
+                    done(None, stage)
+                    return
+                req.id.add(input_id)
 
                 def complete(response, error):
                     def validate():
+                        stage = "copy_api"
                         try:
-                            if not active() or error is not None or response is None:
-                                raise ValueError("origin request rejected")
+                            if not active():
+                                done(None, "account")
+                                return
+                            if error is not None or response is None:
+                                done(None, "copy_read")
+                                return
                             result = cast(jclass(_TL + "messages_Messages"), response)
+                            stage = "copy_missing"
                             if int(result.messages.size()) != 1:
                                 raise ValueError("origin missing")
                             owner = result.messages.get(0)
-                            if int(owner.id) != msg_id or not isinstance(owner, self.classes["TLMessage"]):
-                                raise ValueError("origin identity changed")
+                            if not isinstance(owner, self.classes["TLMessage"]):
+                                done(None, stage)
+                                return
+                            stage = "copy_identity"
+                            if int(owner.id) != msg_id or any(
+                                    int(getattr(owner.peer_id, field)) != int(getattr(peer, field))
+                                    for field in ("user_id", "chat_id", "channel_id")):
+                                done(None, stage)
+                                return
+                            stage = "copy_policy"
                             if source < 0:
                                 peers = result.chats
                                 matches = [p for p in (peers.get(j) for j in range(int(peers.size())))
                                            if int(p.id) == -source]
-                                if (len(matches) != 1 or matches[0].min or _chat_protected(matches[0])
-                                        or getattr(matches[0], "migrated_to", None) is not None):
-                                    raise ValueError("origin group unavailable")
+                                if len(matches) != 1 or matches[0].min or _chat_protected(matches[0]):
+                                    raise ValueError("copy group unavailable")
+                                migration = getattr(matches[0], "migrated_to", None)
+                                if migration is not None and int(migration.channel_id) != -int(chat.getDialogId()):
+                                    raise ValueError("copy group migration changed")
                             message = jclass(_JAVA + "messenger.MessageObject")(account, owner, False, False)
                             entry = self._entry(chat, controller, message)
-                            if entry is None or not _same_source_media(entry, old):
+                            if entry is None:
+                                done(None, stage)
+                                return
+                            stage = "copy_identity"
+                            if not _same_source_media(entry, old):
                                 raise ValueError("refreshed item changed")
+                            if not entry.reference.access_hash or not entry.reference.file_reference:
+                                done(None, "copy_unchanged")
+                                return
                         except Exception as exc:
-                            self._log("origin refresh validation failed", exc)
-                            done(None)
+                            self._log(stage, exc)
+                            done(None, stage)
                             return
                         refreshed.append(entry)
                         next_entry()
@@ -1034,8 +1208,8 @@ class MediaOrganizer(BasePlugin):
 
                 connection.sendRequest(req, _Reply(complete), flags)
             except Exception as exc:
-                self._log("origin refresh unavailable", exc)
-                done(None)
+                self._log(stage, exc)
+                done(None, stage)
         next_entry()
 
     def _send_confirmed(self, chat, context, account, did, plan, epoch):
@@ -1048,7 +1222,14 @@ class MediaOrganizer(BasePlugin):
             "source": ("A source item changed or is no longer eligible.", "原消息已变更，或不再允许整理。"),
             "destination": ("The target is unavailable or does not allow this media type.", "目标聊天不可用，或不允许发送这种媒体。"),
             "request": ("This client could not submit the request. Check the target before retrying.", "当前客户端未能提交请求。重试前请先查看目标聊天。"),
-            "reference": ("The media reference could not be refreshed. Reopen the original chat and try again.", "媒体引用未能刷新。请重新打开原聊天再试。"),
+            "reference": ("Telegram rejected the media reference.", "Telegram 拒绝了媒体引用。"),
+            "copy_route": ("Cannot identify the selected copy for lookup.", "无法确认所选副本的查询位置。"),
+            "copy_api": ("The copy lookup API is unavailable on this build.", "此版本无法调用副本查询接口。"),
+            "copy_read": ("Telegram did not return the copy lookup result.", "Telegram 未返回副本查询结果。"),
+            "copy_missing": ("The selected message was missing from the response.", "查询结果中缺少所选消息。"),
+            "copy_policy": ("Could not verify that the returned copy is eligible.", "无法确认返回的副本允许整理。"),
+            "copy_identity": ("The returned copy or its media changed.", "返回的副本或媒体已变更。"),
+            "copy_unchanged": ("The copy supplied no usable new reference.", "副本没有提供可用的新引用。"),
             "rights": ("Telegram rejected the send due to chat permissions.", "Telegram 根据聊天权限拒绝发送。"),
             "format": ("Telegram refused the media or grouping. Try sending the items individually.", "Telegram 不接受该媒体或分组。可以试着拆成单条。"),
             "rate": ("Telegram is limiting the send rate. Try again later.", "Telegram 正在限制发送频率，请稍后重试。"),
@@ -1067,7 +1248,11 @@ class MediaOrganizer(BasePlugin):
                 result = self._t(f"Telegram accepted {n} groups.", f"Telegram 已接受 {n} 组。")
             if state["local_refresh"]:
                 result += self._t(" Reopen the target if the messages are missing.", "如果没显示，请重新打开目标聊天。")
-            self._alert(context, result)
+            if reason is None:
+                self._clear_sent_selection(chat, account, plan[0][0].selection)
+                self._success_notice(context, result)
+            else:
+                self._alert(context, result)
 
         try:
             controller = self.classes["Controllers"].getInstance(account)
@@ -1094,8 +1279,7 @@ class MediaOrganizer(BasePlugin):
                 refreshed = []
                 for entry in plan[i]:
                     latest = self._entry(chat, controller, entry.message)
-                    if (latest is None or latest.key != entry.key or latest.kind != entry.kind
-                            or int(latest.reference.id) != int(entry.reference.id)):
+                    if latest is None or not _same_source_media(latest, entry):
                         finish(stage)
                         return
                     refreshed.append(latest)
@@ -1108,6 +1292,22 @@ class MediaOrganizer(BasePlugin):
                         finish("source")
                         return
                     refreshed = fresh_entries
+
+                def refresh_copy(ids):
+                    def retry(latest, failure=None):
+                        if not self.active or epoch is not self.epoch:
+                            return
+                        if latest is None:
+                            finish(failure or "reference")
+                        else:
+                            step(i, latest, ids)
+                    self._refresh_copy_chunk(chat, context, account, controller, connection,
+                                             flags, refreshed, epoch, retry)
+
+                if fresh_entries is None and any(not e.reference.access_hash or not e.reference.file_reference
+                                                 for e in refreshed):
+                    refresh_copy(None)
+                    return
                 req = (self._request(peer, refreshed) if random_ids is None
                        else self._request(peer, refreshed, random_ids))
 
@@ -1141,15 +1341,7 @@ class MediaOrganizer(BasePlugin):
                                     finish("reference")
                                     return
 
-                                def retry(latest):
-                                    if not self.active or epoch is not self.epoch:
-                                        return
-                                    if latest is None:
-                                        finish("reference")
-                                    else:
-                                        step(i, latest, ids)
-                                self._refresh_origin_chunk(chat, context, account, controller, connection,
-                                                           flags, refreshed, epoch, retry)
+                                refresh_copy(ids)
                             else:
                                 finish(reason)
                             return

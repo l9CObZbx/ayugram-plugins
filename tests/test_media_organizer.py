@@ -1,5 +1,6 @@
 """Run planner, authorization predicates and packet construction without Android."""
 import ast
+import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
@@ -106,7 +107,7 @@ class AuthorizationsTest(unittest.TestCase):
             getUserFull=lambda did: self.full,
             isChatNoForwards=lambda chat: False,
         )
-        self.chat = NS(getDialogId=lambda: -42, getCurrentChat=lambda: self.source, getCurrentAccount=lambda: 1)
+        self.chat = NS(getChatMode=lambda: 0, getDialogId=lambda: -42, getCurrentChat=lambda: self.source, getCurrentAccount=lambda: 1)
         self.message = NS(currentAccount=1, canForwardMessage=lambda: True, isSecretMedia=lambda: False,
                           getId=lambda: 12, getDialogId=lambda: -42, scheduled=False,
                           needDrawBluredPreview=lambda: False)
@@ -114,7 +115,7 @@ class AuthorizationsTest(unittest.TestCase):
         self.media = NS(ttl_seconds=0)
 
     def allowed(self):
-        return self.p._source_allowed(self.chat, self.controller, self.message, self.owner, self.media)
+        return self.p._source_rejection(self.chat, self.controller, self.message, self.owner, self.media) is None
 
     def test_raw_and_ayu_flags_fail_closed_even_with_permissive_controller(self):
         self.assertTrue(self.allowed())
@@ -158,6 +159,65 @@ class AuthorizationsTest(unittest.TestCase):
         self.full = None
         self.assertFalse(self.allowed())
 
+    def test_private_copy_namespace_and_unrelated_display(self):
+        self.message.messageOwner = self.owner
+        self.owner.id = 12
+        self.owner.peer_id = NS(user_id=7, channel_id=0, chat_id=0)
+        self.owner.from_id = NS(user_id=18)
+        self.assertEqual(self.p._copy_channel_id(self.message, (18, 12)), 0)
+        self.assertIsNone(self.p._copy_channel_id(self.message, (19, 12)))
+        self.owner.peer_id = NS(user_id=0, channel_id=0, chat_id=42)
+        self.chat.getDialogId = lambda: -43
+        self.assertEqual(self.p._source_rejection(self.chat, self.controller, self.message, self.owner, self.media),
+                         "scope")
+
+    def test_forwarded_group_copy_with_empty_reference_reaches_editor(self):
+        class Photo:
+            pass
+
+        p = self.p
+        p.classes["Photo"] = Photo
+        media = self.owner.media = Photo()
+        media.ttl_seconds = 0
+        media.photo = NS(id=31, access_hash=71, file_reference=None)
+        self.owner.id = 12
+        self.owner.peer_id = NS(channel_id=42, chat_id=0, user_id=0)
+        self.owner.fwd_from = NS(channel_post=88, from_id=NS(channel_id=900))
+        self.owner.date = 100
+        self.message.messageOwner = self.owner
+        self.message.getSize = lambda: 72
+        self.chat.getActionBar = lambda: NS(isActionModeShowed=lambda: True)
+        p._scope = lambda chat: (1, self.controller)
+        p._selection_maps = lambda _: [NS(size=lambda: 1, keyAt=lambda _: 12, valueAt=lambda _: self.message)]
+        p._editor, p._alert, p._log = Mock(), Mock(), Mock()
+        p._t = lambda en, zh: zh
+        self.controller.getChat = Mock(side_effect=lambda ident: self.source if ident == 42 else None)
+        with patch.dict(fixture, {"WeakReference": lambda chat: NS(get=lambda: chat)}):
+            p._open(self.chat)
+        entry, = p._editor.call_args.args[2]
+        self.assertEqual((entry.key, entry.reference.file_reference), ((-42, 12), b""))
+        self.assertEqual(entry.selection[1:], (1, -42, ((12,),)))
+        self.controller.getChat.assert_called_once_with(42)
+        self.assertEqual(self.owner.fwd_from.channel_post, 88)
+        p._alert.assert_not_called()
+
+        p._editor.reset_mock()
+        self.message.canForwardMessage = lambda: False
+        p._open(self.chat)
+        p._editor.assert_not_called()
+        self.assertIn("客户端不允许转发所选副本", p._alert.call_args.args[1])
+        self.message.canForwardMessage = lambda: True
+        self.owner.noforwards = True
+        p._open(self.chat)
+        p._editor.assert_not_called()
+        self.assertIn("内容或访问限制", p._alert.call_args.args[1])
+        self.owner.noforwards = False
+        self.controller.getChat.return_value = None
+        self.controller.getChat.side_effect = None
+        p._open(self.chat)
+        p._editor.assert_not_called()
+        self.assertIn("无法核实副本所在聊天", p._alert.call_args.args[1])
+
 
 class PacketTest(unittest.TestCase):
     def test_build_only_reference_requests_and_preserve_album_order(self):
@@ -191,6 +251,24 @@ class PacketTest(unittest.TestCase):
         self.assertEqual(single.message, "")
         self.assertEqual(photo.message.messageOwner.message, "one")
         self.assertEqual(single.media.id.file_reference, b"ref")
+
+
+class ThumbnailTest(unittest.TestCase):
+    def test_snapshot_still_uses_native_attachment_for_thumbnail(self):
+        plugin, ctx, location = Plugin(), Mock(), Mock()
+        plugin._dp = int
+        plugin.classes = {"Thumb": Mock(), "Location": location}
+        size = NS(w=96, h=80)
+        sizes = NS(size=lambda: 1, get=lambda _: size)
+        attachment = NS(sizes=sizes, thumbs=sizes, id=7, access_hash=77, file_reference=[-2])
+        snapshot = fixture["_Reference"].snapshot(attachment)
+        self.assertEqual(snapshot.file_reference, bytes([254]))
+        for kind, field, resolver in (("photo", "photo", location.getForPhoto),
+                                      ("video", "document", location.getForDocument)):
+            entry = item(1, kind, media=NS(**{field: attachment}), reference=snapshot)
+            with patch.dict(fixture, {"jclass": lambda _: NS(ic_menu_gallery=1)}):
+                plugin._thumbnail(ctx, 4, entry)
+            resolver.assert_called_once_with(size, attachment)
 
 
 class PickerTest(unittest.TestCase):
@@ -264,16 +342,70 @@ class PickerTest(unittest.TestCase):
             self.chat, 4, self.plan, self.plugin.epoch, "P3")
 
 
+class SendFeedbackTest(unittest.TestCase):
+    def test_preview_has_one_explicit_send_action_and_cancel_never_sends(self):
+        p = Plugin()
+        p.epoch, p.active, p.busy = object(), True, False
+        p._t = lambda en, zh: zh
+        p._target = lambda *_: ("test", object())
+        builder = Mock()
+        p._builder, p._shown, p._send_confirmed = Mock(return_value=builder), Mock(), Mock()
+        p.classes = {"Controllers": NS(getInstance=lambda _: object())}
+        chat = NS(getParentActivity=object, getCurrentAccount=lambda: 1)
+        plan = ((item(1),),)
+        with patch.dict(fixture, {"run_on_ui_thread": lambda fn, *_: fn()}):
+            p._preview(chat, 1, 7, plan, p.epoch)
+            p._shown.assert_called_once_with(builder)
+            builder.set_negative_button.assert_called_once_with("取消", None)
+            p._send_confirmed.assert_not_called()
+            builder.set_positive_button.assert_called_once()
+            builder.set_positive_button.call_args.args[1]()
+        p._send_confirmed.assert_called_once_with(chat, chat, 1, 7, plan, p.epoch)
+
+    def test_cleanup_requires_original_attached_chat_and_selection(self):
+        for change in ("account", "switched", "dialog", "detached", "closed", "keys", "reselected"):
+            with self.subTest(change=change):
+                p, chat = Plugin(), Mock()
+                p.classes = {"User": NS(selectedAccount=2 if change == "switched" else 1)}
+                chat.getCurrentAccount.return_value = 2 if change == "account" else 1
+                chat.getDialogId.return_value = 43 if change == "dialog" else 42
+                chat.getParentActivity.return_value = None if change == "detached" else object()
+                chat.getActionBar.return_value.isActionModeShowed.return_value = change != "closed"
+                stamp = p._selection = (NS(get=lambda: chat), 1, 42, ((5,),))
+                p._selection_maps = lambda _: [NS(size=lambda: 1, keyAt=lambda _: 6 if change == "keys" else 5)]
+                if change == "reselected":
+                    p.active, p._menu = True, lambda _: None
+                    p._after_selection(chat)
+                p._clear_sent_selection(chat, 1, stamp)
+                chat.clearSelectionMode.assert_not_called()
+                chat.onBackPressed.assert_not_called()
+
+    def test_success_uses_bulletin_or_short_toast(self):
+        p = Plugin()
+        fragment, bulletin, toast = Mock(), Mock(), Mock()
+        with patch.dict(sys.modules, {"ui.bulletin": NS(BulletinHelper=bulletin)}), patch.dict(
+                fixture, {"jclass": Mock(return_value=toast)}):
+            p._success_notice(fragment, "done")
+            bulletin.show_info.assert_called_once_with("done", fragment)
+            toast.makeText.assert_not_called()
+        with patch.dict(sys.modules, {"ui.bulletin": None}), patch.dict(
+                fixture, {"jclass": Mock(return_value=toast)}):
+            p._success_notice(fragment, "done")
+        toast.makeText.assert_called_once_with(fragment.getParentActivity(), "done", toast.LENGTH_SHORT)
+        toast.makeText.return_value.show.assert_called_once()
+
+
 class SendFlowTest(unittest.TestCase):
-    def send(self, results, refresh=False):
+    def send(self, results, refresh=False, first_reference=b"old", cleanup_error=False):
         plugin = Plugin()
         plugin.epoch = object()
         plugin.active, plugin.busy = True, False
         plugin._t = lambda en, zh: zh
         answers, requests = [], []
-        plugin._alert = lambda _, message: answers.append(message)
+        plugin._alert = Mock(side_effect=lambda _, message: answers.append(message))
+        plugin._success_notice = Mock(side_effect=lambda _, message: answers.append(message))
         plugin._log = lambda *args: None
-        entries = tuple((item(i, reference=NS(id=i, access_hash=77, file_reference=b"old")),) for i in (1, 2))
+        entries = tuple((item(i, reference=NS(id=i, access_hash=77, file_reference=first_reference if i == 1 else b"old")),) for i in (1, 2))
         by_message = {entry.key: entry for chunk in entries for entry in chunk}
         for chunk in entries:
             chunk[0].message = chunk[0].key
@@ -297,7 +429,7 @@ class SendFlowTest(unittest.TestCase):
         def make_packet(_, entries, ids=None):
             return NS(random_id=(ids[0] if ids else 100 + entries[0].key[1]), entries=entries)
         plugin._request = make_packet
-        plugin._refresh_origin_chunk = Mock()
+        plugin._refresh_copy_chunk = Mock()
         if refresh:
             from dataclasses import replace
 
@@ -305,14 +437,36 @@ class SendFlowTest(unittest.TestCase):
                 *_, group, epoch, done = args
                 done(tuple(replace(entry, reference=NS(id=entry.reference.id, access_hash=77, file_reference=b"new"))
                            for entry in group))
-            plugin._refresh_origin_chunk.side_effect = load_fresh
-        chat = NS(getCurrentAccount=lambda: 1)
+            plugin._refresh_copy_chunk.side_effect = load_fresh
+        chat = NS(getCurrentAccount=lambda: 1, getParentActivity=object, getDialogId=lambda: 42,
+                  getActionBar=lambda: NS(isActionModeShowed=lambda: True), clearSelectionMode=Mock())
+        plugin.classes["User"] = NS(selectedAccount=1)
+        plugin._selection_maps = lambda _: [NS(size=lambda: 2, keyAt=lambda i: i + 1)]
+        plugin._selection = (NS(get=lambda: chat), 1, 42, ((1, 2),))
+        for chunk in entries:
+            chunk[0].selection = plugin._selection
+        if cleanup_error:
+            chat.clearSelectionMode.side_effect = RuntimeError()
         mocked = {"_Reply": lambda call: call, "run_on_ui_thread": lambda call: call(),
                   "cast": lambda cls, value: value, "jclass": lambda _: type(None)}
         with patch.dict(fixture, mocked):
             plugin._send_confirmed(chat, chat, 1, 123, entries, plugin.epoch)
         self.assertFalse(plugin.busy)
-        return answers, requests, plugin._refresh_origin_chunk
+        if "已接受" in answers[0]:
+            chat.clearSelectionMode.assert_called_once_with()
+            plugin._success_notice.assert_called_once()
+            plugin._alert.assert_not_called()
+        else:
+            chat.clearSelectionMode.assert_not_called()
+            plugin._alert.assert_called_once()
+            plugin._success_notice.assert_not_called()
+        return answers, requests, plugin._refresh_copy_chunk
+
+    def test_cleanup_error_keeps_success_and_partial_send_preserves_selection(self):
+        answers, _, _ = self.send([(object(), None), (object(), None)], cleanup_error=True)
+        self.assertIn("已接受 2 组", answers[0])
+        answers, _, _ = self.send([(object(), None), (None, NS(text="TIMEOUT", code=500))])
+        self.assertIn("1/2", answers[0])
 
     def test_refresh_failure_does_not_report_zero_or_abort_accepted_groups(self):
         answers, requests, _ = self.send([(object(), None), (object(), None)])
@@ -338,6 +492,14 @@ class SendFlowTest(unittest.TestCase):
         refresh.assert_called_once()
         self.assertIn("已接受 2 组", answers[0])
 
+    def test_empty_reference_is_resolved_before_submission(self):
+        answers, requests, refresh = self.send([(object(), None), (object(), None)],
+                                               refresh=True, first_reference=b"")
+        refresh.assert_called_once()
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0].entries[0].reference.file_reference, b"new")
+        self.assertIn("已接受 2 组", answers[0])
+
     def test_repeated_expiry_is_not_retried_again(self):
         expired = NS(text="FILEREF_EXPIRED", code=400)
         answers, requests, refresh = self.send([(None, expired), (None, expired)], refresh=True)
@@ -354,61 +516,127 @@ class SendFlowTest(unittest.TestCase):
                 refresh.assert_not_called()
 
 
-class OriginRefreshTest(unittest.TestCase):
-    def refresh(self, group_flags, returned_media_id=10):
-        from dataclasses import replace
-
+class CopyRefreshTest(unittest.TestCase):
+    # Only synthetic, self-owned media. Run the real selection and refresh checks.
+    def refresh(self, source=7, channel=False, saved_topic=False, element="java.lang.Integer",
+                protected=False, changed=False, error=False, missing=False, local_id=12,
+                migrated=False, unchanged=False, fresh_flags=None):
         class Vec(list):
-            add = list.append
-            size = list.__len__
-            get = list.__getitem__
+            add, size, get = list.append, list.__len__, list.__getitem__
 
-        def packet():
-            return NS(id=Vec())
-
-        class EmptyChannel:
+        class Photo:
             pass
+
+        def request(api):
+            field = NS(getGenericType=lambda: NS(getActualTypeArguments=lambda: [NS(getTypeName=lambda: element)]))
+            return NS(api=api, id=Vec(), getClass=lambda: NS(getField=lambda _: field))
 
         plugin = Plugin()
         epoch = plugin.epoch = object()
-        plugin.active = True
-        plugin._log = Mock()
-        plugin.classes = {"TLMessage": NS}
-        chat = NS(getCurrentAccount=lambda: 4)
-        original = NS(getRealId=lambda: 7, getChannelId=lambda: 42)
-        older = item(7, key=(-42, 7), message=original,
-                     reference=NS(id=10, access_hash=77, file_reference=b"old"))
-        response = NS(messages=Vec([NS(id=7)]), chats=Vec([NS(id=42, min=False, **group_flags)]))
-        newer = replace(older, reference=NS(id=returned_media_id, access_hash=77, file_reference=b"new"))
-        plugin._entry = lambda chat, controller, message: older if message is original else newer
+        plugin.active, plugin._log = True, Mock()
+        plugin._t = lambda en, zh: en
+        user = NS(getClientUserId=lambda: 7)
+        plugin.classes = {"Photo": Photo, "Document": type("Doc", (), {}), "TLMessage": NS,
+                          "User": NS(getInstance=lambda _: user),
+                          "DialogsType": NS(isEncryptedDialog=lambda _: False)}
+        peer = NS(channel_id=-source if channel else 0, user_id=max(0, source),
+                  chat_id=-source if source < 0 and not channel else 0)
+        raw = bytearray([1, 254])
+        def owner(fresh):
+            media = Photo()
+            media.ttl_seconds = 0
+            media.photo = NS(id=11 if fresh and changed else 10,
+                             access_hash=77 if unchanged or not fresh else 88,
+                             file_reference=raw if unchanged or not fresh else bytes(raw))
+            value = NS(id=12, peer_id=peer, fwd_from=NS(channel_post=99, saved_from_msg_id=98),
+                       noforwards=protected and fresh, ttl=0, ttl_period=0, date=100, media=media)
+            if fresh and fresh_flags:
+                for field, setting in fresh_flags.items():
+                    setattr(value, field, setting)
+            return value
+
+        def wrap(raw_owner, selected=False):
+            return NS(messageOwner=raw_owner, getId=lambda: local_id if selected else raw_owner.id,
+                      getDialogId=lambda: source, currentAccount=4, getRealId=Mock(return_value=99),
+                      getChannelId=Mock(return_value=123), scheduled=False, getSize=lambda: 12,
+                      needDrawBluredPreview=lambda: False, canForwardMessage=lambda: True, isSecretMedia=lambda: False)
+
+        group = NS(id=-source, min=False, noforwards=False, migrated_to=NS(channel_id=91) if migrated else None)
+        destination_group = NS(id=91, min=False, noforwards=False, migrated_to=None)
+        chat = NS(MODE_SAVED=8, getChatMode=lambda: 8 if saved_topic else 0,
+                  getCurrentAccount=lambda: 4, getDialogId=lambda: -91 if saved_topic or migrated else source,
+                  getCurrentChat=lambda: None if source > 0 else destination_group if migrated else group,
+                  getCurrentEncryptedChat=lambda: None, isReport=lambda: False)
+        controller = NS(getChat=lambda ident: {-source: group, 91: destination_group}.get(ident), isChatNoForwards=lambda _: False,
+                        getInputChannel=Mock(return_value=object()))
+        selected = wrap(owner(False), True)
+        original = plugin._entry(chat, controller, selected)
+        self.assertIsNotNone(original)
+        # Native byte arrays can be modified after selection/submission.
+        if not unchanged:
+            raw[0] = 42
+        fresh = owner(True)
+        result = NS(messages=Vec([] if missing else [fresh]), chats=Vec([group]) if source < 0 else Vec())
         requests, results = [], []
-        channel = object()
-        controller = NS(getInputChannel=lambda ident: channel if ident == 42 else None)
 
         def send(req, callback, flags):
             requests.append(req)
-            callback(response, None)
+            if error:
+                callback(None, object())
+            else:
+                callback(result, None)
 
-        classes = {"TL_channels_getMessages": packet, "TL_inputChannelEmpty": EmptyChannel,
-                   "messages_Messages": NS, "Integer": int, "MessageObject": lambda *args: object()}
+        classes = {"TL_channels_getMessages": lambda: request("channels"), "TL_inputChannelEmpty": type(None),
+                   "TL_messages_getMessages": lambda: request("messages"), "TL_inputMessageID": NS,
+                   "messages_Messages": NS, "Integer": int, "MessageObject": lambda account, obj, *_: wrap(obj)}
         mocked = {"jclass": lambda path: classes[path.rsplit("$", 1)[-1].rsplit(".", 1)[-1]],
                   "cast": lambda cls, value: value, "_Reply": lambda callback: callback,
                   "run_on_ui_thread": lambda callback: callback()}
         with patch.dict(fixture, mocked):
-            plugin._refresh_origin_chunk(chat, chat, 4, controller, NS(sendRequest=send),
-                                         1, (older,), epoch, results.append)
-        self.assertIs(requests[0].channel, channel)
-        self.assertEqual(requests[0].id, [7])
-        self.assertEqual(older.reference.file_reference, b"old")
-        return results
+            plugin._refresh_copy_chunk(chat, chat, 4, controller, NS(sendRequest=send),
+                                       1, (original,), epoch, lambda *args: results.append(args))
+        selected.getRealId.assert_not_called()
+        selected.getChannelId.assert_not_called()
+        if not channel:
+            controller.getInputChannel.assert_not_called()
+        self.assertEqual(original.reference.file_reference, bytes([1, 254]))
+        self.assertEqual(len(results), 1)
+        return requests, results[0]
 
-    def test_get_messages_refetches_same_channel_source_without_mutating_original(self):
-        results = self.refresh({"noforwards": False})
-        self.assertEqual(results[0][0].reference.file_reference, b"new")
+    def test_forwarded_copy_in_saved_and_saved_topic(self):
+        for topic in (False, True):
+            with self.subTest(topic=topic):
+                requests, (entries,) = self.refresh(saved_topic=topic)
+                self.assertEqual([(r.api, r.id) for r in requests], [("messages", [12])])
+                self.assertEqual(entries[0].reference.access_hash, 88)
+                self.assertEqual(entries[0].reference.file_reference, bytes([42, 254]))
 
-    def test_rejects_fresh_protection_and_changed_media(self):
-        self.assertEqual(self.refresh({"noforwards": True}), [None])
-        self.assertEqual(self.refresh({"noforwards": False}, returned_media_id=11), [None])
+    def test_channel_and_pre_migration_message_namespaces(self):
+        for channel in (True, False):
+            requests, (entries,) = self.refresh(source=-42, channel=channel, migrated=not channel,
+                                               element=fixture["_TL"] + "InputMessage")
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(requests[0].api, "channels" if channel else "messages")
+            self.assertEqual(requests[0].id[0].id, 12)
+            self.assertEqual(entries[0].key, (-42, 12))
+
+    def test_failures_have_distinct_stages_and_no_fallback(self):
+        for options, stage, reads in (
+                (dict(protected=True), "copy_policy", 1),
+                (dict(fresh_flags={"ayuDeleted": True}), "copy_policy", 1),
+                (dict(fresh_flags={"ttl": 1}), "copy_policy", 1),
+                (dict(changed=True), "copy_identity", 1),
+                (dict(fresh_flags={"peer_id": NS(user_id=88, chat_id=0, channel_id=0)}), "copy_identity", 1),
+                (dict(fresh_flags={"media": NS(extended_media=object())}), "copy_policy", 1),
+                (dict(unchanged=True), "copy_unchanged", 1),
+                (dict(missing=True), "copy_missing", 1),
+                (dict(error=True), "copy_read", 1),
+                (dict(local_id=87), "copy_route", 0),
+                (dict(element="unsupported"), "copy_api", 0)):
+            with self.subTest(options=options):
+                requests, result = self.refresh(**options)
+                self.assertEqual(len(requests), reads)
+                self.assertEqual(result, (None, stage))
 
 
 if __name__ == "__main__":

@@ -1,11 +1,11 @@
 # Android test checklist / 安卓真机测试
 
-Status: **v0.1.5 device retest pending / v0.1.5 真机待复测**. Use your own media in
+Status: **v0.1.6 device retest pending / v0.1.6 真机待复测**. Use your own media in
 Saved Messages and a private test chat. Start with one plugin enabled.
 
 ## Batch Download / 批量缓存
 
-1. On Wi-Fi start with one own, fresh, uncached video whose cover shows the native download button; the cache preview should offer to queue it. Then select two small videos, a photo, a document, and an album. Invoke
+1. On Wi-Fi start with one own, fresh, uncached video whose cover shows the native download button; the cache preview should offer to queue it. Play part of an uncached video first and verify it still offers the queue rather than reporting all cached. Then select two small videos, a photo, a document, and an album. Invoke
    Batch Download. Check that the dialog's count and known total match selection
    and that an album item is not counted twice.
 2. Start one of the videos manually first. Invoke Batch Download again; the
@@ -41,3 +41,5 @@ step number, and a sanitized error. No private conversation content is required.
 先只启用「批量缓存」，拿收藏消息中的自有视频试下载、断网和拖到中段播放。
 然后试「媒体整理」：选 3 张自己的图片，拖动第 3 张到最前面，把每组数量设成 2；
 确认预览是「2 + 1」，第一次点取消，第二次确认发送到收藏消息。最后再尝试普通群。
+
+For an ordinary forwarded copy of your own media, select the copy in its current chat and verify the editor can show it if Telegram still permits forwarding. After a full successful send, verify the notice is transient and the original selection is cleared; cancel and failed/partially successful sends must preserve selection.

@@ -17,7 +17,7 @@ __id__ = "ayu_batch_download"
 __name__ = "Batch Download"
 __description__ = "Queue selected chat media in the native cache / 批量缓存选中的聊天媒体"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.5"
+__version__ = "0.1.6"
 __category__ = ["media", "chats", "tools"]
 
 ITEM = 0x61797501
@@ -309,7 +309,9 @@ class BatchDownload(BasePlugin):
         owner = message.messageOwner
         if owner is None or int(message.getId()) <= 0:
             return rejection(reasons, "unavailable_message")
-        if (has_copy_protection(owner) or int(owner.ttl) != 0 or message.isRestrictedMessage
+        if (has_copy_protection(owner) or getattr(owner, "ayuDeleted", False) or getattr(owner, "deleted", False)
+                or getattr(message, "deleted", False) or getattr(owner, "ephemeral_receiver_bot_id", 0)
+                or int(owner.ttl) != 0 or getattr(owner, "ttl_period", 0) or message.isRestrictedMessage
                 or message.isSecretMedia() or message.isSponsored()
                 or message.isSending() or message.isEditing() or message.isSendError()
                 or message.isAnyKindOfSticker()):
@@ -351,25 +353,22 @@ class BatchDownload(BasePlugin):
             return rejection(reasons, "invalid_native_key")
         return (key, max(0, int(payload.size)), message, payload, photo_location)
 
-    @staticmethod
-    def _transfer_state(loader, row):
-        key, _, message, payload, _ = row
+    def _row_state(self, chat, loader, row, roots, reasons=None):
+        key, expected, _, payload, _ = row
         if loader.isLoadingFile(key):
             return DOWNLOADING
-        # Native flags also account for local files attached to outgoing messages.
-        if message.mediaExists or message.attachPathExists:
-            return CACHED
-        return READY
-
-    def _row_state(self, chat, loader, row, roots, reasons=None):
-        state = self._transfer_state(loader, row)
-        if state != READY:
-            return state
-        # Resolve native paths only after verifying the target directories.
-        if not self._cache_allowed(chat, row, roots, reasons):
+        directories = self._cache_directories(chat, row, roots, reasons)
+        if not directories:
             return STORAGE
-        payload = row[3]
-        if loader.getPathToAttach(payload, None, False, False).isFile():
+        # Use the native attachment destination, never a stream, thumbnail or
+        # outgoing attachPath. MessageObject's existence flags can be stale.
+        target = loader.getPathToAttach(payload, None, False, False)
+        path = str(target.getCanonicalPath())
+        if not under_root(path, roots):
+            return rejection(reasons, "attachment_path_not_private", STORAGE)
+        parent, _, filename = path.rpartition("/")
+        if (parent in directories and filename == key and expected > 0
+                and target.isFile() and int(target.length()) == expected):
             return CACHED
         return READY
 
@@ -394,7 +393,7 @@ class BatchDownload(BasePlugin):
         return tuple(str(directory.getCanonicalPath()).rstrip("/")
                      for directory in (*internal, *external) if directory is not None)
 
-    def _cache_allowed(self, chat, row, roots, reasons=None):
+    def _cache_directories(self, chat, row, roots, reasons=None):
         """Mirror native destination predicates without changing loader flags/settings."""
         key, _, message, payload, location = row
         account = chat.getCurrentAccount()
@@ -425,10 +424,11 @@ class BatchDownload(BasePlugin):
         possible = [self._loader.checkDirectory(media_kind)]
         if not photo and message.isDocument() and self._loader.getDocumentFileName(payload):
             possible.append(self._loader.checkDirectory(self._loader.MEDIA_DIR_FILES))
-        if not all(directory is None or under_root(str(directory.getCanonicalPath()), roots)
-                   for directory in possible):
+        directories = {str(directory.getCanonicalPath()) for directory in [cache, *possible]
+                       if directory is not None}
+        if not all(under_root(path, roots) for path in directories):
             return rejection(reasons, "media_path_not_private", False)
-        return True
+        return directories
 
     def _notice(self, chat, body):
         if BulletinHelper is not None:

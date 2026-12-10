@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## 0.1.6 — Verified cache completion and forwarded copies / 完整缓存与转发副本
+
+- Batch Download checks native activity state and the expected length of the final private attachment instead of treating Android existence flags or partial files as proof of completion.
+- Media Organizer can preview eligible copies with empty file references and refreshes the selected copy in its own chat, never the original forwarded post. It now explains why an item is excluded.
+- Full send success uses a transient notice and clears the original selection when it has not changed. Cancel, failure and partial success preserve selection.
+- 修复未完整缓存的视频被误判。整理以当前聊天的可转发副本为准；成功后轻提示并退出原多选，取消、失败或部分成功不退出。真机待复测。
+
 ## 0.1.5 — Cache eligibility and reference refresh / 缓存判定和引用刷新
 
 - Batch Download accepts the empty extended-media list used by newer client builds for ordinary videos. Cache destination and media protection checks are unchanged; diagnostics expose only aggregate skip reasons.
