@@ -59,10 +59,33 @@ pointed at a tag. Do not publish a positive runtime claim without a device run.
   cancel, and offline behavior need separate checks on the phone.
 - Organizer sends new messages using server-side media references, without
   forward attribution. It deliberately excludes unsupported or unverified
-  destinations (including forum topics, slow mode, recipients requiring a fee,
+  destinations (including unresolved or closed topics, slow mode, recipients requiring a fee,
   and secret chats). A stale reference or service rejection stops remaining
   groups without downloading or reuploading. Earlier accepted groups are not
   reverted; inspect the target before manually repeating a send.
 - Channel or per-message restrictions are checked before use. When comparing
   AyuGram and exteraGram, do not use the AyuForward setting as evidence that
   restricted media are eligible.
+
+## v0.1.7 source checks / 固定源码依据
+
+- The [native forward picker](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java)
+  returns one `MessagesStorage.TopicKey` per selection. Both pins return the
+  chosen forum root ID via the topic screen’s call to `DialogsActivity.didSelectResult`. Use the selected account's `TopicsController.findTopic`, recheck the group
+  and media rights before each request, and stop when fee information is unavailable.
+- The [exteraGram send helper](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java)
+  omits the root reply for General (ID 1). Replying to a specific topic root
+  sets the reply message ID, without a separate top ID. The newer requests use
+  `reply_to`; the [AyuGram TL schema](https://github.com/AyuGram/AyuGram4A/blob/7013145676d36d82ee13c02a89f72097b7490dcd/TMessagesProj/src/main/java/org/telegram/tgnet/TLRPC.java)
+  uses `reply_to_msg_id`. Both serialize the field under request flag 1.
+- The [video cover](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java)
+  uses `MessageObject.getDocument()` for its video attachment and can display
+  playback controls during streaming. The [native loader](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java)
+  resolves final paths through the file database. A renamed private final file
+  can match the document even when its basename differs from the queue key.
+  Temporary files and in-memory existence flags cannot establish completion.
+  Batch Download checks exact positive length and a private final directory.
+  Document downloads require both the loader key and DownloadController's active
+  list to report “Downloading”. Without both, FileLoader handles promotion or reuse.
+- 旧版客户端无法核实发送费用时，仅收藏消息可用。论坛群未选话题不会默认发到 General。
+  批量缓存仅接受可核实的私有完整文件；公共文件或无法确认的缓存位置不作为完成证据。

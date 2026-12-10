@@ -1,5 +1,14 @@
 # Changelog / 更新日志
 
+## 0.1.7 — Android test preview / 安卓待测
+
+- Media Organizer carries the native forum selection into the send confirmation,
+  each regrouped request and its reference retry. General requires explicit selection.
+- Batch Download checks the cover's document and complete private file before queue
+  activity. Tap to enqueue with a short count/size notice. Wi-Fi checks still apply.
+- 媒体整理支持明确选择的 General 和具体话题。批量缓存优先核实原生完整文件，
+  按实际入队数量和大小轻提示。仅源码与模拟验证，真机待复测。
+
 ## 0.1.6 — Verified cache completion and forwarded copies / 完整缓存与转发副本
 
 - Batch Download checks native activity state and the expected length of the final private attachment instead of treating Android existence flags or partial files as proof of completion.

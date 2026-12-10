@@ -7,8 +7,8 @@ API key, telemetry, or third-party Python requirements.
 
 | Plugin | What it does |
 | --- | --- |
-| [Batch Download](plugins/batch_download.plugin) | Select media from a chat to request native caching, with an offline-cache icon, non-blocking empty-state feedback, a queue summary, and an optional Wi-Fi guard. |
-| [Media Organizer](plugins/media_organizer.plugin) | Start with the original album boundaries, preview thumbnails, and reorder or regroup before choosing a permitted destination in the native chat picker. Original messages stay untouched. |
+| [Batch Download](plugins/batch_download.plugin) | Select media from a chat to request native caching, with an offline-cache icon, non-blocking empty-state feedback, an immediate count/size bulletin, and an optional Wi-Fi guard. |
+| [Media Organizer](plugins/media_organizer.plugin) | Start with the original album boundaries, preview thumbnails, and reorder or regroup before choosing a permitted chat or explicit forum topic in the native picker. Original messages stay untouched. |
 
 **Compatibility:** use a plugin-capable AyuGram **Full** build, not Lite. The
 2026-11-04 Full release is based on exteraGram 13.1.1. Source review and Python
@@ -33,6 +33,8 @@ or Telegram.
 4. To update manually, install a newer version with the same plugin ID. Disable
    or uninstall a plugin under **Plugins** to stop its hooks. This does not
    undo downloads or messages that the user previously confirmed.
+
+With Wi-Fi-only off, tapping Batch Download can use cellular data for the entire selection.
 
 ## Catalog
 

@@ -81,6 +81,7 @@ class LocalTests(unittest.TestCase):
     def test_only_complete_private_native_file_is_cached(self):
         plugin, loader = PLUGIN.BatchDownload(), Mock()
         plugin._cache_directories = Mock(return_value={"/app/cache"})
+        plugin._private_write_allowed = Mock(return_value=True)
         roots, key = ("/app/cache",), "2_15.mp4"
         file = loader.getPathToAttach.return_value
         loader.isLoadingFile.return_value = False
@@ -95,7 +96,7 @@ class LocalTests(unittest.TestCase):
                 ("/app/cache-public/" + key, 42, 42, True, PLUGIN.STORAGE)):
             for flag in (False, True):
                 with self.subTest(path=path, length=length, expected=expected, flags=flag):
-                    message = NS(mediaExists=flag, attachPathExists=flag)
+                    message = NS(messageOwner=NS(), mediaExists=flag, attachPathExists=flag)
                     row = (key, expected, message, object(), None)
                     file.getCanonicalPath.return_value = path if path.startswith("/") else "/app/cache/" + path
                     file.isFile.return_value, file.length.return_value = exists, length
@@ -106,9 +107,6 @@ class LocalTests(unittest.TestCase):
         plugin._cache_directories = Mock(return_value=False)
         row = ("2_15.mp4", 42, NS(mediaExists=True, attachPathExists=True), object(), None)
         loader.isLoadingFile.return_value = True
-        self.assertEqual(plugin._row_state(None, loader, row, ()), PLUGIN.DOWNLOADING)
-        plugin._cache_directories.assert_not_called()
-        loader.isLoadingFile.return_value = False
         self.assertEqual(plugin._row_state(None, loader, row, ()), PLUGIN.STORAGE)
         loader.getPathToAttach.assert_not_called()
 
@@ -148,7 +146,7 @@ class LocalTests(unittest.TestCase):
         row = ("local", 42)
         plugin, chat = self.make_clickable([row, row], {"local": PLUGIN.CACHED})
         plugin._wifi.return_value = False
-        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder", create=True) as dialog:
             bulletin.show_info.side_effect = lambda *_: chat.clearSelectionMode.assert_called_once()
             plugin._click(chat)
         bulletin.show_info.assert_called_once_with("All cached", chat)
@@ -159,14 +157,14 @@ class LocalTests(unittest.TestCase):
     def test_mixed_unavailable_media_bulletin_does_not_claim_all_cached(self):
         plugin, chat = self.make_clickable([("a", 42), ("b", 43), None, ("c", 44)], {
             "a": PLUGIN.CACHED, "b": PLUGIN.DOWNLOADING, "c": PLUGIN.STORAGE})
-        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder", create=True) as dialog:
             plugin._click(chat)
         bulletin.show_info.assert_called_once_with("Nothing to cache", chat)
         dialog.assert_not_called()
 
     def test_empty_selection_has_no_confirmation(self):
         plugin, chat = self.make_clickable([], {})
-        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder", create=True) as dialog:
             plugin._click(chat)
         bulletin.show_info.assert_called_once_with("Nothing to cache", chat)
         dialog.assert_not_called()
@@ -194,24 +192,6 @@ class LocalTests(unittest.TestCase):
         plugin._notice.assert_called_once_with(chat, "Done")
         chat.onBackPressed.assert_not_called()
 
-    def test_ready_media_still_requires_confirmation(self):
-        row = ("a", 42)
-        plugin, chat = self.make_clickable([row], {"a": PLUGIN.READY})
-        plugin._queue = Mock()
-        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
-            plugin._click(chat)
-        bulletin.show_info.assert_not_called()
-        dialog.return_value.show.assert_called_once()
-        plugin._queue.assert_not_called()
-        cancel = dialog.return_value.set_negative_button.call_args.args[1]
-        cancel()
-        plugin._queue.assert_not_called()
-        chat.clearSelectionMode.assert_not_called()
-        confirm = dialog.return_value.set_positive_button.call_args.args[1]
-        confirm()
-        plugin._queue.assert_called_once_with(chat, plugin._loader.getInstance.return_value, [row],
-                                              chat.getParentActivity.return_value)
-
     def test_candidate_never_unwraps_or_queues_special_media(self):
         plugin = PLUGIN.BatchDownload()
         class Photo:
@@ -227,8 +207,10 @@ class LocalTests(unittest.TestCase):
         msg = NS(messageOwner=NS(noforwards=False, ttl=0, media=document),
                  isRestrictedMessage=False, type=1, getId=lambda: 12, getChatId=lambda: 0,
                  isSecretMedia=lambda: False, isSponsored=lambda: False,
+                 shouldEncryptPhotoOrVideo=lambda: False, needDrawBluredPreview=lambda: False,
                  isSending=lambda: False, isEditing=lambda: False,
                  isSendError=lambda: False, isAnyKindOfSticker=lambda: False)
+        msg.getDocument = lambda: document.document
         self.assertEqual(plugin._candidate(None, msg)[:2], ("2_15.mp4", 1024))
         msg.messageOwner.ayuNoforwards = True
         self.assertIsNone(plugin._candidate(None, msg))
@@ -260,9 +242,13 @@ class LocalTests(unittest.TestCase):
                      isRestrictedMessage=False, mediaExists=False, attachPathExists=False,
                      type=1, getId=lambda: 42, getChatId=lambda: 0,
                      isSecretMedia=lambda: False, isSponsored=lambda: False,
+                 shouldEncryptPhotoOrVideo=lambda: False, needDrawBluredPreview=lambda: False,
                      isSending=lambda: False, isEditing=lambda: False,
                      isSendError=lambda: False, isAnyKindOfSticker=lambda: False,
                      isDocument=lambda: False)
+        message.isVideo = lambda: True
+        message.getDocument = lambda: media.document
+        message.putInDownloadsStore, message.loadingCancelled = False, True
         plugin, chat = self.make_clickable([message], {})
         del plugin._candidate
         del plugin._row_state
@@ -282,15 +268,15 @@ class LocalTests(unittest.TestCase):
         native_loader.getPathToAttach.return_value.isFile.return_value = False
         return plugin, chat
 
-    def test_fresh_video_with_native_list_or_legacy_null_reaches_confirmation(self):
+    def test_fresh_video_with_native_list_or_legacy_null_queues_immediately(self):
         for wrapper in (None, NS(isEmpty=lambda: True)):
             with self.subTest(wrapper=wrapper):
                 plugin, chat = self.fresh_video_for_click(wrapper)
-                with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+                with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder", create=True) as dialog:
                     plugin._click(chat)
-                dialog.return_value.show.assert_called_once()
-                dialog.return_value.set_message.assert_called_once_with("1 media · 2.0 KiB")
-                bulletin.show_info.assert_not_called()
+                dialog.assert_not_called()
+                plugin._loader.getInstance.return_value.loadFile.assert_called_once()
+                bulletin.show_info.assert_called_once_with("Queued 1 · 2.0 KiB", chat)
 
     def test_partially_cached_video_with_both_flags_reaches_native_queue(self):
         plugin, chat = self.fresh_video_for_click(None)
@@ -301,39 +287,85 @@ class LocalTests(unittest.TestCase):
         loader = plugin._loader.getInstance.return_value
         file = loader.getPathToAttach.return_value
         file.isFile.return_value, file.length.return_value = True, 512
-        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder", create=True) as dialog:
             plugin._click(chat)
-            loader.loadFile.assert_not_called()
-            dialog.return_value.set_positive_button.call_args.args[1]()
+            dialog.assert_not_called()
         loader.loadFile.assert_called_once_with(message.messageOwner.media.document, message,
                                                plugin._loader.PRIORITY_NORMAL, 0)
-        bulletin.show_info.assert_called_once_with("Added to queue", chat)
+        bulletin.show_info.assert_called_once_with("Queued 1 · 2.0 KiB", chat)
+
+    def test_video_cover_quality_and_renamed_complete_file_win_over_loading(self):
+        plugin, chat = self.fresh_video_for_click(None)
+        msg, = plugin._selected_messages.return_value
+        quality = NS(size=4096, key=None)
+        msg.getDocument = lambda: quality
+        loader = plugin._loader.getInstance.return_value
+        loader.isLoadingFile.return_value = True
+        file = loader.getPathToAttach.return_value
+        file.getCanonicalPath.return_value = "/app/files/videos/clip (1).mp4"
+        file.isFile.return_value, file.length.return_value = True, 4096
+        with patch.object(PLUGIN, "BulletinHelper") as bulletin:
+            plugin._click(chat)
+        loader.getPathToAttach.assert_called_once_with(quality, None, False, True)
+        loader.isLoadingFile.assert_not_called()
+        loader.loadFile.assert_not_called()
+        bulletin.show_info.assert_called_once_with("All cached", chat)
+
+    def test_complete_private_cache_only_path_before_wifi_and_gallery_gates(self):
+        plugin, chat = self.fresh_video_for_click(None)
+        plugin._wifi.return_value = False
+        plugin._gallery.needSave.return_value = True
+        loader = plugin._loader.getInstance.return_value
+        regular = loader.getPathToAttach.return_value
+        cached = NS(getCanonicalPath=lambda: "/app/cache/private-filename.mp4",
+                    isFile=lambda: True, length=lambda: 2048)
+        loader.getPathToAttach.side_effect = lambda _, ext, force, db: cached if force else regular
+        with patch.object(PLUGIN, "BulletinHelper") as bulletin:
+            plugin._click(chat)
+        bulletin.show_info.assert_called_once_with("All cached", chat)
+        plugin._wifi.assert_not_called()
+        loader.loadFile.assert_not_called()
+
+    def test_partial_stream_is_promoted_only_if_not_already_in_downloads(self):
+        for registered in (False, True):
+            plugin, chat = self.fresh_video_for_click(None)
+            msg, = plugin._selected_messages.return_value
+            loader = plugin._loader.getInstance.return_value
+            loader.isLoadingFile.return_value = True
+            file = loader.getPathToAttach.return_value
+            file.getCanonicalPath.return_value = "/app/cache/2_15.temp"
+            file.isFile.return_value, file.length.return_value = True, 2048
+            downloads = NS(downloadingFiles=[msg] if registered else [])
+            with patch.object(PLUGIN, "jclass", return_value=NS(getInstance=lambda _: downloads)), patch.object(PLUGIN, "BulletinHelper") as bulletin:
+                plugin._click(chat)
+            self.assertEqual(loader.loadFile.call_count, int(not registered))
+            bulletin.show_info.assert_called_once_with("Downloading" if registered else "Queued 1 · 2.0 KiB", chat)
 
     def test_real_extended_media_list_and_legacy_scalar_are_rejected(self):
         for wrapper in (NS(isEmpty=lambda: False), object()):
             with self.subTest(wrapper=wrapper):
                 plugin, chat = self.fresh_video_for_click(wrapper)
-                with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+                with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder", create=True) as dialog:
                     plugin._click(chat)
                 dialog.assert_not_called()
                 bulletin.show_info.assert_called_once_with("Nothing to cache", chat)
                 plugin._log_count.assert_any_call("Batch Download checks: wrapped_or_expiring_media=1")
 
-    def test_gallery_block_has_count_only_diagnostic_and_never_attempts_native_path(self):
+    def test_gallery_block_has_count_only_diagnostic_and_never_queues(self):
         plugin, chat = self.fresh_video_for_click(NS(isEmpty=lambda: True))
         plugin._gallery.needSave.return_value = True
-        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder", create=True) as dialog:
             plugin._click(chat)
         dialog.assert_not_called()
         bulletin.show_info.assert_called_once_with("Nothing to cache", chat)
-        plugin._loader.getInstance.return_value.getPathToAttach.assert_not_called()
+        plugin._loader.getInstance.return_value.loadFile.assert_not_called()
         plugin._log_count.assert_any_call("Batch Download checks: gallery_write_enabled=1")
         self.assertNotIn("private-filename", str(plugin._log_count.mock_calls))
 
     def test_bridge_exception_logs_stage_but_not_exception_text(self):
         plugin, chat = self.fresh_video_for_click(NS(isEmpty=lambda: True))
         plugin._loader.getAttachFileName.side_effect = TypeError("private-filename.mp4")
-        with patch.object(PLUGIN, "BulletinHelper"), patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+        with patch.object(PLUGIN, "BulletinHelper"), patch.object(PLUGIN, "AlertDialogBuilder", create=True) as dialog:
             plugin._click(chat)
         dialog.assert_not_called()
         plugin._log_count.assert_any_call("Batch Download checks: candidate_api=1")
@@ -363,7 +395,7 @@ class LocalTests(unittest.TestCase):
         self.assertTrue(video.putInDownloadsStore)
         self.assertFalse(photo.putInDownloadsStore)
         self.assertFalse(video.loadingCancelled)
-        plugin._notice.assert_called_once_with(chat, "Added to queue")
+        plugin._notice.assert_called_once_with(chat, "Queued 2 · 33 B")
 
     def test_queue_does_not_bypass_network_gate_or_disabled_state(self):
         plugin, loader = PLUGIN.BatchDownload(), Mock()
@@ -431,10 +463,11 @@ class LocalTests(unittest.TestCase):
         row = ("image.jpg", 33, object(), object(), object())
         plugin._gallery.needSave.return_value = False
         self.assertTrue(plugin._cache_directories(chat, row, roots))
+        self.assertTrue(plugin._private_write_allowed(chat, row, None))
         plugin._gallery.needSave.assert_called_once_with(
             9, plugin._loader.getFileMetadataFromParent.return_value, row[2], 2)
         plugin._gallery.needSave.return_value = True
-        self.assertFalse(plugin._cache_directories(chat, row, roots))
+        self.assertFalse(plugin._private_write_allowed(chat, row, None))
         plugin._gallery.needSave.return_value = False
         dirs[2] = "/app/files-public/media"
         self.assertFalse(plugin._cache_directories(chat, row, roots))

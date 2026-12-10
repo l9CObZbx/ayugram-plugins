@@ -311,7 +311,7 @@ class PickerTest(unittest.TestCase):
         with patch.dict(fixture, self.mocked):
             self.assertFalse(callback(self.picker, targets))
         self.plugin._preview.assert_called_once_with(
-            self.chat, 4, -42, self.plan, self.plugin.epoch, self.picker)
+            self.chat, 4, -42, self.plan, self.plugin.epoch, self.picker, 0)
 
     def test_constructor_failure_offers_real_saved_messages_confirmation(self):
         self.plugin.classes["Dialogs"].DIALOGS_TYPE_FORWARD = 3
@@ -360,7 +360,7 @@ class SendFeedbackTest(unittest.TestCase):
             p._send_confirmed.assert_not_called()
             builder.set_positive_button.assert_called_once()
             builder.set_positive_button.call_args.args[1]()
-        p._send_confirmed.assert_called_once_with(chat, chat, 1, 7, plan, p.epoch)
+        p._send_confirmed.assert_called_once_with(chat, chat, 1, 7, plan, p.epoch, 0)
 
     def test_cleanup_requires_original_attached_chat_and_selection(self):
         for change in ("account", "switched", "dialog", "detached", "closed", "keys", "reselected"):

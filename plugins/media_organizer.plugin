@@ -3,7 +3,7 @@ __id__ = "media_organizer"
 __name__ = "Media Organizer"
 __description__ = "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.6"
+__version__ = "0.1.7"
 __category__ = ["chats", "tools"]
 
 from dataclasses import dataclass
@@ -226,6 +226,10 @@ class _Drop(dynamic_proxy(jclass("android.view.View$OnDragListener"))):
         return self.function(view, event)
 
 
+class _DestinationError(ValueError):
+    pass
+
+
 class _Chooser(dynamic_proxy(jclass(_JAVA + "ui.DialogsActivity$DialogsActivityDelegate"))):
     def __init__(self, function):
         super().__init__()
@@ -234,8 +238,11 @@ class _Chooser(dynamic_proxy(jclass(_JAVA + "ui.DialogsActivity$DialogsActivityD
     def didSelectDialogs(self, fragment, dids, comment=None, param=False,
                          notify_or_topics=None, schedule_date=None,
                          repeat_period=None, topics=None):
-        # Old and new delegates both provide the same fragment and selection.
-        return self.function(fragment, dids)
+        # The older delegate ends with TopicsFragment in the fifth position.
+        context = topics if schedule_date is not None else notify_or_topics
+        options = bool(comment or schedule_date or repeat_period or
+                       (schedule_date is not None and not notify_or_topics))
+        return self.function(fragment, dids, context, options)
 
     def canSelectStories(self):
         return False
@@ -928,7 +935,7 @@ class MediaOrganizer(BasePlugin):
             args = Bundle()
             args.putBoolean("onlySelect", True)
             args.putBoolean("allowSwitchAccount", False)
-            args.putBoolean("canSelectTopics", False)
+            args.putBoolean("canSelectTopics", True)
             args.putBoolean("allowChannels", False)
             args.putBoolean("allowBots", False)
             args.putBoolean("allowGlobalSearch", False)
@@ -944,19 +951,26 @@ class MediaOrganizer(BasePlugin):
             if int(picker.getCurrentAccount()) != account:
                 raise RuntimeError("picker account mismatch")
 
-            def selected(fragment, dids):
+            def selected(fragment, dids, topics=None, options=False):
                 try:
                     if not self.active or epoch is not self.epoch or int(fragment.getCurrentAccount()) != account:
                         return False
-                    if dids is None or int(dids.size()) != 1 or int(dids.get(0).topicId) != 0:
-                        self._alert(fragment, self._t("Choose one chat without a forum topic.", "请选择一个非论坛话题的聊天。"))
+                    if options:
+                        self._alert(fragment, self._t("Choose a destination without a comment, schedule or silent send.",
+                                                      "请选择目标，不要添加留言、定时或静音发送选项。"))
                         return False
-                    did = int(dids.get(0).dialogId)
+                    if dids is None or int(dids.size()) != 1:
+                        self._alert(fragment, self._t("Choose one destination.", "请选择一个目标。"))
+                        return False
+                    key = dids.get(0)
+                    did, topic = int(key.dialogId), int(key.topicId)
+                    context = topics if topics is not None else fragment
                     # The picker remains visible during an explicit send confirmation.
-                    run_on_ui_thread(lambda: self._preview(chat, account, did, plan, epoch, fragment))
+                    run_on_ui_thread(lambda: self._preview(chat, account, did, plan, epoch, context, topic))
                     return False
                 except Exception as exc:
                     self._log("recipient rejected", exc)
+                    self._alert(fragment, self._t("Cannot read the selected destination or topic.", "无法读取所选聊天或话题编号。"))
                     return False
 
             stage = "P4"
@@ -1001,13 +1015,21 @@ class MediaOrganizer(BasePlugin):
         except Exception as exc:
             self._log("native picker fallback unavailable", exc)
 
-    def _target(self, controller, account, did, plan):
+    def _target(self, controller, account, did, plan, topic=0):
+        def reject(en, zh):
+            raise _DestinationError(self._t(en, zh))
+
         if not did or self.classes["DialogsType"].isEncryptedDialog(did):
-            raise ValueError("invalid destination")
+            reject("Secret or invalid destination.", "目标是秘密聊天或无效聊天。")
         own = int(self.classes["User"].getInstance(account).getClientUserId())
         paid = getattr(controller, "getSendPaidMessagesStars", None)
-        if paid is not None and int(paid(did)) > 0:
-            raise ValueError("paid destination")
+        if did != own:
+            if paid is None:
+                reject("Cannot verify the sending fee on this build.", "此版本无法核实发送费用。")
+            if int(paid(did)) != 0:
+                reject("This destination charges for messages.", "目标聊天发送消息需要付费。")
+        if did > 0 and topic:
+            reject("Private chat topic routing is unsupported.", "暂不支持私聊话题。")
         if did == own:
             name = self._t("Saved Messages", "收藏消息")
         elif did > 0:
@@ -1016,28 +1038,45 @@ class MediaOrganizer(BasePlugin):
             if (user is None or full is None or user.min or user.deleted or user.restricted or user.bot or full.blocked
                     or getattr(user, "contact_require_premium", False)
                     or getattr(user, "bot_forum_view", False)):
-                raise ValueError("destination unavailable")
+                reject("Private chat details or sending rights are unavailable.", "无法核实私聊资料或发送权限。")
             name = " ".join(filter(None, (str(user.first_name or ""), str(user.last_name or ""))))
         else:
             group = controller.getChat(Long(-did))
             tools = self.classes["Chats"]
             if (group is None or group.min or group.restricted or group.migrated_to is not None
-                    or tools.isNotInChat(group) or tools.isForum(group)
-                    or (tools.isChannel(group) and not group.megagroup)
-                    or bool(group.slowmode_enabled)
-                    or int(getattr(group, "send_paid_messages_stars", 0)) > 0):
-                raise ValueError("group unavailable")
+                    or tools.isNotInChat(group) or tools.isKickedFromChat(group) or not tools.canWriteToChat(group)
+                    or (tools.isChannel(group) and not group.megagroup)):
+                reject("Group membership or posting rights unavailable.", "无法核实群成员身份或发言权限。")
+            if group.slowmode_enabled:
+                reject("Slow mode is enabled.", "目标群已开启慢速模式。")
+            if int(group.send_paid_messages_stars) != 0:
+                reject("This group charges for messages.", "目标群发送消息需要付费。")
+            community = getattr(tools, "isCommunity", None)
+            if getattr(group, "monoforum", False) or (community is not None and community(group)):
+                reject("Unsupported destination type.", "暂不支持此类目标。")
+            if bool(tools.isForum(group)) != bool(topic) or not 0 <= topic <= 2147483647:
+                reject("Select a topic explicitly inside this forum.", "请进入目标话题群并明确选择话题。")
             permissions = {"photo": "canSendPhoto", "video": "canSendVideo",
                            "file": "canSendDocument", "music": "canSendMusic", "gif": "canSendStickers"}
             if any(not getattr(tools, permissions[kind])(group) for kind in {e.kind for chunk in plan for e in chunk}):
-                raise ValueError("media permission")
-            name = str(group.title or "")
+                reject("The group disallows a selected media type.", "目标群不允许发送所选媒体类型。")
+            name = str(group.title or "")[:120]
+            if topic:
+                found = controller.getTopicsController().findTopic(-did, topic)
+                if (found is None or int(found.id) != topic or not found.title or found.isShort
+                        or isinstance(found, jclass(_TL + "TL_forumTopicDeleted"))):
+                    reject("Topic details unavailable. Reopen the topic list.", "无法核实话题资料，请重新打开话题列表。")
+                if found.closed or found.hidden:
+                    reject("The topic is closed or hidden.", "所选话题已关闭或隐藏。")
+                label = self._t("General", "常规") if topic == 1 else self._t("Topic", "话题")
+                name += f" / {label} #{topic} · {str(found.title)[:50]}"
+
         peer = controller.getInputPeer(did)
         if not name or peer is None or isinstance(peer, self.classes["InputPeerEmpty"]):
-            raise ValueError("peer unavailable")
+            reject("Cannot resolve the target peer.", "无法解析目标聊天。")
         return name[:200], peer
 
-    def _preview(self, chat, account, did, plan, epoch, picker=None):
+    def _preview(self, chat, account, did, plan, epoch, picker=None, topic=0):
         context = picker if picker is not None else chat
         if not self.active or epoch is not self.epoch or self.busy or context.getParentActivity() is None:
             return
@@ -1045,7 +1084,7 @@ class MediaOrganizer(BasePlugin):
             if int(chat.getCurrentAccount()) != account or int(context.getCurrentAccount()) != account:
                 raise ValueError("account changed")
             controller = self.classes["Controllers"].getInstance(account)
-            target, _ = self._target(controller, account, did, plan)
+            target, _ = self._target(controller, account, did, plan, topic)
             builder = self._builder(context)
             builder.set_title(self._t("Review before sending", "发送前确认"))
             count = sum(map(len, plan))
@@ -1053,12 +1092,14 @@ class MediaOrganizer(BasePlugin):
                                         f"将 {count} 项（{len(plan)} 组）发送到「{target}」？"))
             builder.set_negative_button(self._t("Cancel", "取消"), None)
             builder.set_positive_button(self._t("Send", "确认发送"), lambda *_: run_on_ui_thread(
-                lambda: self._send_confirmed(chat, context, account, did, plan, epoch), 80))
+                lambda: self._send_confirmed(chat, context, account, did, plan, epoch, topic), 80))
             self._shown(builder)
+        except _DestinationError as exc:
+            self._alert(context, str(exc))
         except Exception as exc:
             self._log("target preflight rejected", exc)
-            self._alert(context, self._t("This destination could not be verified. Pick Saved Messages or another ordinary writable chat without fees, topics or slow mode.",
-                                        "无法确认目标聊天可发送。请选择收藏消息，或无付费、话题和慢速模式的可发言聊天。"))
+            self._alert(context, self._t("Cannot read native destination permissions or topic metadata on this build.",
+                                        "此版本无法读取原生目标权限或话题资料。"))
 
     def _input(self, entry):
         prefix = "Photo" if entry.kind == "photo" else "Doc"
@@ -1212,7 +1253,7 @@ class MediaOrganizer(BasePlugin):
                 done(None, stage)
         next_entry()
 
-    def _send_confirmed(self, chat, context, account, did, plan, epoch):
+    def _send_confirmed(self, chat, context, account, did, plan, epoch, topic=0):
         if not self.active or epoch is not self.epoch or self.busy:
             return
         self.busy = True
@@ -1221,6 +1262,7 @@ class MediaOrganizer(BasePlugin):
             "account": ("The active account changed.", "当前账号已切换。"),
             "source": ("A source item changed or is no longer eligible.", "原消息已变更，或不再允许整理。"),
             "destination": ("The target is unavailable or does not allow this media type.", "目标聊天不可用，或不允许发送这种媒体。"),
+            "routing": ("Cannot encode the selected topic on this build.", "此版本无法编码所选话题。"),
             "request": ("This client could not submit the request. Check the target before retrying.", "当前客户端未能提交请求。重试前请先查看目标聊天。"),
             "reference": ("Telegram rejected the media reference.", "Telegram 拒绝了媒体引用。"),
             "copy_route": ("Cannot identify the selected copy for lookup.", "无法确认所选副本的查询位置。"),
@@ -1284,7 +1326,7 @@ class MediaOrganizer(BasePlugin):
                         return
                     refreshed.append(latest)
                 stage = "destination"
-                _, peer = self._target(controller, account, did, plan)
+                _, peer = self._target(controller, account, did, plan, topic)
                 stage = "request"
                 if fresh_entries is not None:
                     if len(fresh_entries) != len(refreshed) or any(
@@ -1310,6 +1352,20 @@ class MediaOrganizer(BasePlugin):
                     return
                 req = (self._request(peer, refreshed) if random_ids is None
                        else self._request(peer, refreshed, random_ids))
+
+                # A root send in General (explicit TopicKey 1) has no reply header.
+                if topic > 1:
+                    stage = "routing"
+                    if hasattr(req, "reply_to"):
+                        reply = jclass(_TL + "TL_inputReplyToMessage")()
+                        reply.reply_to_msg_id = topic
+                        req.reply_to = reply
+                    elif hasattr(req, "reply_to_msg_id"):
+                        req.reply_to_msg_id = topic
+                    else:
+                        raise ValueError("topic request schema unavailable")
+                    req.flags |= 1
+                    stage = "request"
 
                 def complete(response, error):
                     reason = None
@@ -1351,6 +1407,9 @@ class MediaOrganizer(BasePlugin):
                     run_on_ui_thread(continue_ui)
 
                 connection.sendRequest(req, _Reply(complete), flags)
+            except _DestinationError as exc:
+                reasons["destination"] = (str(exc), str(exc))
+                finish("destination")
             except Exception as exc:
                 self._log("send failed at " + stage, exc)
                 finish(stage)

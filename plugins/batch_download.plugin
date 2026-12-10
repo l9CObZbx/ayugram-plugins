@@ -5,7 +5,6 @@ from android_utils import OnClickListener, run_on_ui_thread
 from base_plugin import BasePlugin, MethodHook
 import hook_utils
 from java import jclass, jlong
-from ui.alert import AlertDialogBuilder
 from ui.settings import Switch
 
 try:
@@ -17,7 +16,7 @@ __id__ = "ayu_batch_download"
 __name__ = "Batch Download"
 __description__ = "Queue selected chat media in the native cache / 批量缓存选中的聊天媒体"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.6"
+__version__ = "0.1.7"
 __category__ = ["media", "chats", "tools"]
 
 ITEM = 0x61797501
@@ -234,8 +233,10 @@ class BatchDownload(BasePlugin):
 
     def _screen_allowed(self, chat):
         source = chat.getCurrentChat()
+        native_guard = getattr(chat, "isPeerNoForwards", None)
         return (
-            self._active and int(chat.getChatMode()) == 0
+            (native_guard is None or not native_guard())
+            and self._active and int(chat.getChatMode()) == 0
             and int(chat.getCurrentAccount()) == int(self._user_config.selectedAccount)
             and not is_report_screen(chat)
             and chat.getCurrentEncryptedChat() is None
@@ -312,7 +313,8 @@ class BatchDownload(BasePlugin):
         if (has_copy_protection(owner) or getattr(owner, "ayuDeleted", False) or getattr(owner, "deleted", False)
                 or getattr(message, "deleted", False) or getattr(owner, "ephemeral_receiver_bot_id", 0)
                 or int(owner.ttl) != 0 or getattr(owner, "ttl_period", 0) or message.isRestrictedMessage
-                or message.isSecretMedia() or message.isSponsored()
+                or message.isSecretMedia() or message.shouldEncryptPhotoOrVideo() or message.needDrawBluredPreview()
+                or message.isSponsored()
                 or message.isSending() or message.isEditing() or message.isSendError()
                 or message.isAnyKindOfSticker()):
             return rejection(reasons, "protected_or_special")
@@ -342,7 +344,10 @@ class BatchDownload(BasePlugin):
             photo_location = location
         elif isinstance(media, self._document) and message.type in (
                 self._message.TYPE_VIDEO, self._message.TYPE_FILE, self._message.TYPE_GIF):
-            payload = media.document
+            if media.document is None or media.document.key is not None:
+                return rejection(reasons, "encrypted_or_missing_document")
+            # The cover uses getDocument(), which can select a different video quality.
+            payload = message.getDocument() if message.type == self._message.TYPE_VIDEO else media.document
             if payload is None or payload.key is not None:
                 return rejection(reasons, "encrypted_or_missing_document")
             photo_location = None
@@ -354,23 +359,50 @@ class BatchDownload(BasePlugin):
         return (key, max(0, int(payload.size)), message, payload, photo_location)
 
     def _row_state(self, chat, loader, row, roots, reasons=None):
-        key, expected, _, payload, _ = row
-        if loader.isLoadingFile(key):
-            return DOWNLOADING
+        key, expected, message, payload, location = row
         directories = self._cache_directories(chat, row, roots, reasons)
         if not directories:
             return STORAGE
-        # Use the native attachment destination, never a stream, thumbnail or
-        # outgoing attachPath. MessageObject's existence flags can be stale.
-        target = loader.getPathToAttach(payload, None, False, False)
+        # The native resolver consults the file-path database, including names
+        # chosen at completion to avoid collisions. Require the final file itself.
+        target = loader.getPathToAttach(payload, None, False, True)
         path = str(target.getCanonicalPath())
         if not under_root(path, roots):
             return rejection(reasons, "attachment_path_not_private", STORAGE)
         parent, _, filename = path.rpartition("/")
-        if (parent in directories and filename == key and expected > 0
+        partial = (".temp", ".enc", ".pt", ".preload", ".part", ".tmp")
+        if (expected > 0 and parent in directories and not filename.lower().endswith(partial)
+                and (filename == key or not getattr(payload, "localPath", None))
                 and target.isFile() and int(target.length()) == expected):
             return CACHED
-        return READY
+        # A cover may have loaded the same document into MEDIA_DIR_CACHE.
+        # forceCache resolves that native final key without consulting the DB.
+        if location is None and expected > 0 and not key.lower().endswith(partial):
+            cached = loader.getPathToAttach(payload, None, True, True)
+            folder, _, name = str(cached.getCanonicalPath()).rpartition("/")
+            if (folder in directories and name == key and cached.isFile()
+                    and int(cached.length()) == expected):
+                return CACHED
+        # The cover also recognizes a message's own attachPath. Only accept
+        # the native key in a verified private final directory for that case.
+        attached = getattr(message.messageOwner, "attachPath", None)
+        if attached and expected > 0:
+            file = jclass("java.io.File")(attached)
+            folder, _, name = str(file.getCanonicalPath()).rpartition("/")
+            if (folder in directories and name == key and not name.lower().endswith(partial)
+                    and file.isFile() and int(file.length()) == expected):
+                return CACHED
+        if loader.isLoadingFile(key):
+            if location is not None:
+                return DOWNLOADING
+            # A stream or preload can share the loader key. A manual cover
+            # download is also registered with this account's DownloadController.
+            downloads = jclass(MESSENGER + "DownloadController").getInstance(chat.getCurrentAccount())
+            for active in downloads.downloadingFiles:
+                doc = active.getDocument() if active is not None else None
+                if doc is not None and str(self._loader.getAttachFileName(doc)) == key:
+                    return DOWNLOADING
+        return READY if self._private_write_allowed(chat, row, reasons) else STORAGE
 
     def _wifi(self, context):
         if not self.get_setting(WIFI, False):
@@ -396,6 +428,25 @@ class BatchDownload(BasePlugin):
     def _cache_directories(self, chat, row, roots, reasons=None):
         """Mirror native destination predicates without changing loader flags/settings."""
         key, _, message, payload, location = row
+        photo = location is not None
+        video = not photo and self._message.isVideoDocument(payload)
+        cache = self._loader.checkDirectory(self._loader.MEDIA_DIR_CACHE)
+        if cache is None or not under_root(str(cache.getCanonicalPath()), roots):
+            return rejection(reasons, "cache_path_not_private", False)
+        # FileLoader falls back to cache when a media directory is not configured.
+        media_kind = (self._loader.MEDIA_DIR_IMAGE if photo else
+                      self._loader.MEDIA_DIR_VIDEO if video else self._loader.MEDIA_DIR_DOCUMENT)
+        possible = [self._loader.checkDirectory(media_kind)]
+        if not photo and message.isDocument() and self._loader.getDocumentFileName(payload):
+            possible.append(self._loader.checkDirectory(self._loader.MEDIA_DIR_FILES))
+        directories = {str(directory.getCanonicalPath()) for directory in [cache, *possible]
+                       if directory is not None}
+        if not all(under_root(path, roots) for path in directories):
+            return rejection(reasons, "media_path_not_private", False)
+        return directories
+
+    def _private_write_allowed(self, chat, row, reasons):
+        key, _, message, payload, location = row
         account = chat.getCurrentAccount()
         meta = self._loader.getFileMetadataFromParent(account, message)
         if meta is None:
@@ -415,20 +466,7 @@ class BatchDownload(BasePlugin):
                     flag = self._config.SAVE_TO_GALLERY_FLAG_GROUP
             if self._gallery.needSave(flag, meta, message, account):
                 return rejection(reasons, "gallery_write_enabled", False)
-        cache = self._loader.checkDirectory(self._loader.MEDIA_DIR_CACHE)
-        if cache is None or not under_root(str(cache.getCanonicalPath()), roots):
-            return rejection(reasons, "cache_path_not_private", False)
-        # FileLoader falls back to cache when a media directory is not configured.
-        media_kind = (self._loader.MEDIA_DIR_IMAGE if photo else
-                      self._loader.MEDIA_DIR_VIDEO if video else self._loader.MEDIA_DIR_DOCUMENT)
-        possible = [self._loader.checkDirectory(media_kind)]
-        if not photo and message.isDocument() and self._loader.getDocumentFileName(payload):
-            possible.append(self._loader.checkDirectory(self._loader.MEDIA_DIR_FILES))
-        directories = {str(directory.getCanonicalPath()) for directory in [cache, *possible]
-                       if directory is not None}
-        if not all(under_root(path, roots) for path in directories):
-            return rejection(reasons, "media_path_not_private", False)
-        return directories
+        return True
 
     def _notice(self, chat, body):
         if BulletinHelper is not None:
@@ -477,7 +515,6 @@ class BatchDownload(BasePlugin):
             if context is None:
                 return
             wifi_message = self._t("Connect to Wi-Fi before queuing media.", "连接 Wi-Fi 后再批量缓存。")
-            title = self._t("Batch Download", "批量缓存")
             loader = self._loader.getInstance(chat.getCurrentAccount())
             roots = self._storage_roots(context)
             reasons = Counter()
@@ -489,44 +526,26 @@ class BatchDownload(BasePlugin):
             if reasons:
                 detail = " ".join(f"{reason}={reasons[reason]}" for reason in sorted(reasons))
                 self._log_count("Batch Download checks: " + detail)
-            storage_hint = self._t(
-                "Skipped to avoid public storage. Check Save to Gallery and Telegram's storage location.",
-                "为避免写入公共目录已跳过。请检查「保存到相册」和 Telegram 储存位置。")
             if not rows:
                 self._finish_selection(chat, self._empty_notice(counts))
                 return
             if not self._wifi(context):
                 self._notice(chat, wifi_message)
                 return
-            total, unknown = sum(row[1] for row in rows), sum(not row[1] for row in rows)
-            body = self._t(f"{len(rows)} media · {size_text(total)}", f"{len(rows)} 项媒体 · {size_text(total)}")
-            if unknown:
-                body += self._t(f" + {unknown} unknown sizes", f" + {unknown} 项大小未知")
-            if skipped or failed:
-                body += self._t(f"\nSkipped: {skipped + failed}.", f"\n已跳过：{skipped + failed} 项。")
-            if counts[STORAGE]:
-                body += "\n" + storage_hint
-            dialog = AlertDialogBuilder(context)
-            dialog.set_title(title)
-            dialog.set_message(body)
-            dialog.set_positive_button(self._t("Queue", "加入队列"),
-                                       lambda *_: self._queue(chat, loader, rows, context))
-            dialog.set_negative_button(self._t("Cancel", "取消"), lambda *_: None)
-            dialog.show()
+            self._queue(chat, loader, rows, context)
         except Exception:
-            self._log_count("Batch Download: preview could not be opened")
+            self._log_count("Batch Download: selection could not be queued")
 
     def _queue(self, chat, loader, rows, context):
         if not self._active:
             return
-        started = 0
+        started = total = unknown = 0
         skipped = Counter()
         wifi_blocked = False
         try:
             if not self._screen_allowed(chat) or not self._in_selection_mode(chat):
                 return
-            # Recheck again after the preview, since account configuration and
-            # native upload/download state can change while the dialog is open.
+            # Native state can change between planning and each enqueue.
             roots = self._storage_roots(context)
             for row in rows:
                 if not self._wifi(context):
@@ -562,11 +581,18 @@ class BatchDownload(BasePlugin):
                         message.putInDownloadsStore = old_store
                         raise
                     started += 1
+                    total += fresh_row[1]
+                    unknown += int(not fresh_row[1])
                 except Exception:
                     skipped[FAILED] += 1
             self._log_count(f"Batch Download enqueue: requested={started} failed={skipped[FAILED]}")
             if started:
-                self._finish_selection(chat, self._t("Added to queue", "已加入队列"))
+                body = self._t(f"Queued {started} · {size_text(total)}", f"已入队 {started} 项 · {size_text(total)}")
+                if unknown:
+                    body += self._t(f" + {unknown} unknown sizes", f" + {unknown} 项大小未知")
+                if wifi_blocked:
+                    body += self._t(" · Wi-Fi disconnected", " · Wi-Fi 已断开")
+                self._finish_selection(chat, body)
             elif wifi_blocked:
                 self._notice(chat, self._t("Wi-Fi required", "需要 Wi-Fi"))
             elif skipped[FAILED]:
