@@ -7,7 +7,7 @@
   source match for the November Full APK's entire plugin engine.
 - [AyuGram release channel](https://t.me/s/ayugramreleases): evidence that
   2026-11-04 Full has plugins and is based on exteraGram 13.1.1; Lite lacks plugins.
-- [exteraGram](https://github.com/exteraSquad/exteraGram),
+- [exteraGram source reference](https://github.com/exteraSquad/exteraGram/tree/b4d852f48f2734a0bee1a74a0939be621612262a),
   [SDK documentation](https://plugins.exteragram.app/docs) and
   [SDK builds](https://github.com/exteraSquad/plugins-pysdk-builds). The standalone
   `exteraSquad/plugins-pysdk` URL did not resolve publicly during development.
@@ -17,6 +17,8 @@
 
 The MIT license covers the original standalone scripts in this repository;
 it does not relicense the upstream GPL-licensed clients/skill or any SDK.
+The [GNU license list](https://www.gnu.org/licenses/license-list.html#Expat) identifies
+this form of MIT (Expat) as compatible with the GNU GPL.
 Do not vendor upstream code in this repository without reviewing applicable terms.
 
 ## Local checks

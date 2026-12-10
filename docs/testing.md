@@ -13,9 +13,10 @@ Saved Messages and a private test chat. Start with one plugin enabled.
 3. Compare native progress and cancellation with tapping a video cover. Keep an
    eye on photo behavior separately: Telegram's Downloads UI can differ by
    media type. No new gallery or Downloads file should be created.
-4. Once completion is reported, enable airplane mode and play a disposable video
+4. In a disposable chat with Auto-save to Gallery enabled, verify that Batch Download does not save publicly. Turn it off before the native-cache test if needed.
+5. Once completion is reported, enable airplane mode and play a disposable video
    in its original chat. Verify it plays from the middle as well as the start.
-5. Enable Wi-Fi-only, switch to cellular, and check that a fresh batch is blocked.
+6. Enable Wi-Fi-only, switch to cellular, and check that a fresh batch is blocked.
    Dismiss confirmation, disable the plugin, and verify the action disappears.
 
 ## Media Organizer / 媒体整理

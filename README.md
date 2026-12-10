@@ -44,7 +44,9 @@ For exteraGram builds which fall back to jsDelivr, specifying the explicit
 menu is absent, install manually. Custom Git catalogs on the released AyuGram
 build still require device verification.
 
-Media stays in the selected account's native Telegram cache. The organizer
+Media stays in the selected account's native Telegram cache. If Telegram's
+Save to Gallery settings could send a request to public storage, the plugin
+skips the affected media. The organizer
 does not use AyuForward or download/upload as a workaround. Protected, expired,
 view-once, secret, or other unsupported media must not be processed in a way
 that bypasses native restrictions.

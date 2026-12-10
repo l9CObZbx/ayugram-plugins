@@ -15,8 +15,8 @@
         "tools"
       ],
       "file": "plugins/batch_download.plugin",
-      "sha256": "5dde0075fbbec2e0b4b15853ee93107f612eee658bc904620dae047b6766e3e2",
-      "size": 17201
+      "sha256": "3d58b62ae5569b100711fd6c3ebb3e0c06ab383bba1a2acfc44affda409a8261",
+      "size": 21069
     },
     {
       "id": "media_organizer",
