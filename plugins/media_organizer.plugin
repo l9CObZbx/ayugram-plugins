@@ -3,7 +3,7 @@ __id__ = "media_organizer"
 __name__ = "Media Organizer"
 __description__ = "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 __category__ = ["chats", "tools"]
 
 from dataclasses import dataclass
@@ -106,6 +106,13 @@ def _selection_field(chat, name):
     field = jclass(_JAVA + "ui.ChatActivity").getClass().getDeclaredField(name)
     field.setAccessible(True)
     return field.get(chat)
+
+
+def _is_report_screen(chat):
+    check = getattr(chat, "isReport", None)
+    if callable(check):
+        return bool(check())
+    return int(_selection_field(chat, "reportType")) >= 0
 
 
 class _Hook(MethodHook):
@@ -239,10 +246,14 @@ class MediaOrganizer(BasePlugin):
 
     def _log(self, stage, exc=None):
         # Never record dialog IDs, filenames, captions, routes or server error text.
+        message = "[media_organizer] " + stage + ((" (" + type(exc).__name__ + ")") if exc else "")
         try:
-            self.log("[media_organizer] " + stage + ((" (" + type(exc).__name__ + ")") if exc else ""))
+            self.logger.info(message)
         except Exception:
-            pass
+            try:
+                self.log(message)
+            except Exception:
+                pass
 
     def _t(self, en, zh):
         try:
@@ -262,7 +273,7 @@ class MediaOrganizer(BasePlugin):
 
     def _ordinary(self, chat):
         return (chat.getChatMode() == 0 and chat.getCurrentEncryptedChat() is None
-                and int(_selection_field(chat, "reportType")) < 0
+                and not _is_report_screen(chat)
                 and not self.classes["DialogsType"].isEncryptedDialog(int(chat.getDialogId())))
 
     def _selection_maps(self, chat):

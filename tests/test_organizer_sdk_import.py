@@ -87,6 +87,18 @@ class OrganizerSDKImportTest(unittest.TestCase):
         self.assertFalse(instance.active)
         instance.hook_method.assert_not_called()
 
+    def test_report_mode_supports_both_chat_activity_layouts(self):
+        from types import SimpleNamespace
+        field = Mock(side_effect=lambda chat, name: chat.report)
+        plugin, _ = self.load([], sdk_field=field)
+        self.assertFalse(plugin._is_report_screen(SimpleNamespace(isReport=lambda: False)))
+        self.assertTrue(plugin._is_report_screen(SimpleNamespace(isReport=lambda: True)))
+        field.assert_not_called()
+        self.assertFalse(plugin._is_report_screen(SimpleNamespace(report=-1)))
+        self.assertTrue(plugin._is_report_screen(SimpleNamespace(report=0)))
+        with self.assertRaises(AttributeError):
+            plugin._is_report_screen(SimpleNamespace())
+
     def test_private_field_fallback_resolves_declared_field(self):
         plugin, klass = self.load([])
         field = klass.getDeclaredField.return_value

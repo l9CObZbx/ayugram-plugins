@@ -33,6 +33,18 @@ NS = types.SimpleNamespace
 
 
 class LocalTests(unittest.TestCase):
+    def test_report_mode_supports_both_chat_activity_layouts(self):
+        with patch.object(PLUGIN, "reflected_field") as reflect:
+            self.assertFalse(PLUGIN.is_report_screen(NS(isReport=lambda: False)))
+            self.assertTrue(PLUGIN.is_report_screen(NS(isReport=lambda: True)))
+            reflect.assert_not_called()
+            reflect.return_value = NS(getInt=lambda chat: chat.report)
+            self.assertFalse(PLUGIN.is_report_screen(NS(report=-1)))
+            self.assertTrue(PLUGIN.is_report_screen(NS(report=0)))
+            reflect.return_value = None
+            with self.assertRaises(RuntimeError):
+                PLUGIN.is_report_screen(NS())
+
     def test_octets(self):
         self.assertEqual(PLUGIN.size_text(0), "0 B")
         self.assertEqual(PLUGIN.size_text(1536), "1.5 KiB")
