@@ -1,5 +1,11 @@
 # Changelog / 更新日志
 
+## 0.1.5 — Cache eligibility and reference refresh / 缓存判定和引用刷新
+
+- Batch Download accepts the empty extended-media list used by newer client builds for ordinary videos. Cache destination and media protection checks are unchanged; diagnostics expose only aggregate skip reasons.
+- Media Organizer refreshes original message metadata and retries the rejected group once on an explicit expired/empty/invalid file reference. Revalidates source and destination and retains request IDs, without downloading or reuploading files. No retry for unknown send outcomes.
+- 修复普通视频被误排除。媒体整理遇到明确的引用失效会刷新原消息的引用并重试一组一次；不下载或上传文件。Android 真机待复测。
+
 ## 0.1.4 — Native selection and share compatibility / 多选和分享兼容性
 
 - Batch Download clears native chat selection after a handled cache action and uses short, accurate bulletins. Canceling a new batch preserves selection.

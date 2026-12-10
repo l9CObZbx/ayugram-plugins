@@ -1,11 +1,11 @@
 # Android test checklist / 安卓真机测试
 
-Status: **v0.1.4 device retest pending / v0.1.4 真机待复测**. Use your own media in
+Status: **v0.1.5 device retest pending / v0.1.5 真机待复测**. Use your own media in
 Saved Messages and a private test chat. Start with one plugin enabled.
 
 ## Batch Download / 批量缓存
 
-1. On Wi-Fi select two small videos, a photo, a document, and an album. Invoke
+1. On Wi-Fi start with one own, fresh, uncached video whose cover shows the native download button; the cache preview should offer to queue it. Then select two small videos, a photo, a document, and an album. Invoke
    Batch Download. Check that the dialog's count and known total match selection
    and that an album item is not counted twice.
 2. Start one of the videos manually first. Invoke Batch Download again; the
@@ -25,7 +25,7 @@ Saved Messages and a private test chat. Start with one plugin enabled.
 2. Choose a group size and verify every group header and member updates in place. Try manual split/join, 11 compatible items, and a GIF (must be sent alone). Source messages must remain unchanged.
 3. Use Share to open the native chat picker. If the build still cannot open it, report the displayed P code and verify the Saved Messages fallback opens a separate send confirmation. Try Saved Messages, then an ordinary group where you may send the selected media. Cancel once
    before confirmation; confirm once and verify actual groups/order in the target.
-   A server rejection must not fall back to local downloading or reuploading.
+   Try an older album to exercise expired references. Only explicit file-reference errors allow one refresh/retry of the rejected group. Never download/reupload as a fallback; never retry an unknown send outcome.
 4. With a second account or a disposable group, check a read-only destination and
    protected, TTL, or paid examples that you are authorized to inspect. The action
    must be refused even if AyuGram exposes other forwarding options. Don't use

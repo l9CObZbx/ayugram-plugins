@@ -133,6 +133,11 @@ class AuthorizationsTest(unittest.TestCase):
         self.source.migrated_to = NS(channel_id=43)
         self.assertFalse(self.allowed())
 
+    def test_unknown_or_nonempty_extended_media_is_not_eligible(self):
+        for field, expected in ((None, True), (NS(size=lambda: 0), True), (NS(size=lambda: 1), False), (object(), False)):
+            self.media.extended_media = field
+            self.assertEqual(self.allowed(), expected)
+
     def test_native_guard_account_and_secrets(self):
         self.message.canForwardMessage = lambda: False
         self.assertFalse(self.allowed())
@@ -260,7 +265,7 @@ class PickerTest(unittest.TestCase):
 
 
 class SendFlowTest(unittest.TestCase):
-    def send(self, results):
+    def send(self, results, refresh=False):
         plugin = Plugin()
         plugin.epoch = object()
         plugin.active, plugin.busy = True, False
@@ -268,7 +273,7 @@ class SendFlowTest(unittest.TestCase):
         answers, requests = [], []
         plugin._alert = lambda _, message: answers.append(message)
         plugin._log = lambda *args: None
-        entries = tuple((item(i, reference=NS(id=i)),) for i in (1, 2))
+        entries = tuple((item(i, reference=NS(id=i, access_hash=77, file_reference=b"old")),) for i in (1, 2))
         by_message = {entry.key: entry for chunk in entries for entry in chunk}
         for chunk in entries:
             chunk[0].message = chunk[0].key
@@ -289,27 +294,121 @@ class SendFlowTest(unittest.TestCase):
         }
         plugin._entry = lambda chat, controller, msg: by_message[msg]
         plugin._target = lambda *args: ("target", object())
-        plugin._request = lambda _, entries: tuple(entries)
+        def make_packet(_, entries, ids=None):
+            return NS(random_id=(ids[0] if ids else 100 + entries[0].key[1]), entries=entries)
+        plugin._request = make_packet
+        plugin._refresh_origin_chunk = Mock()
+        if refresh:
+            from dataclasses import replace
+
+            def load_fresh(*args):
+                *_, group, epoch, done = args
+                done(tuple(replace(entry, reference=NS(id=entry.reference.id, access_hash=77, file_reference=b"new"))
+                           for entry in group))
+            plugin._refresh_origin_chunk.side_effect = load_fresh
         chat = NS(getCurrentAccount=lambda: 1)
         mocked = {"_Reply": lambda call: call, "run_on_ui_thread": lambda call: call(),
                   "cast": lambda cls, value: value, "jclass": lambda _: type(None)}
         with patch.dict(fixture, mocked):
             plugin._send_confirmed(chat, chat, 1, 123, entries, plugin.epoch)
         self.assertFalse(plugin.busy)
-        return answers, requests
+        return answers, requests, plugin._refresh_origin_chunk
 
     def test_refresh_failure_does_not_report_zero_or_abort_accepted_groups(self):
-        answers, requests = self.send([(object(), None), (object(), None)])
+        answers, requests, _ = self.send([(object(), None), (object(), None)])
         self.assertEqual(len(requests), 2)
         self.assertIn("已接受 2 组", answers[0])
         self.assertIn("重新打开目标聊天", answers[0])
 
     def test_server_permission_error_stops_remaining_groups(self):
-        answers, requests = self.send([(None, NS(text="CHAT_SEND_PHOTOS_FORBIDDEN"))])
+        answers, requests, _ = self.send([(None, NS(text="CHAT_SEND_PHOTOS_FORBIDDEN"))])
         self.assertEqual(len(requests), 1)
         self.assertIn("0/2", answers[0])
         self.assertIn("聊天权限", answers[0])
         self.assertNotIn("CHAT_SEND_PHOTOS_FORBIDDEN", answers[0])
+
+    def test_valid_reference_rejection_refreshes_only_failed_group_once(self):
+        expired = NS(text="FILE_REFERENCE_0_EXPIRED", code=400)
+        answers, requests, refresh = self.send([(None, expired), (object(), None), (object(), None)], refresh=True)
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[0].random_id, requests[1].random_id)
+        self.assertEqual(requests[1].entries[0].reference.file_reference, b"new")
+        self.assertEqual(requests[0].entries[0].reference.file_reference, b"old")
+        self.assertEqual(requests[2].entries[0].reference.file_reference, b"old")
+        refresh.assert_called_once()
+        self.assertIn("已接受 2 组", answers[0])
+
+    def test_repeated_expiry_is_not_retried_again(self):
+        expired = NS(text="FILEREF_EXPIRED", code=400)
+        answers, requests, refresh = self.send([(None, expired), (None, expired)], refresh=True)
+        self.assertEqual(len(requests), 2)
+        refresh.assert_called_once()
+        self.assertIn("0/2", answers[0])
+
+    def test_no_retry_when_failure_is_ambiguous_or_code_not_explicit(self):
+        for code, message in ((400, "TIMEOUT"), (500, "FILE_REFERENCE_EXPIRED"),
+                              (400, "FILE_REFERENCE_UNEXPECTED")):
+            with self.subTest(code=code, message=message):
+                _, requests, refresh = self.send([(None, NS(text=message, code=code))], refresh=True)
+                self.assertEqual(len(requests), 1)
+                refresh.assert_not_called()
+
+
+class OriginRefreshTest(unittest.TestCase):
+    def refresh(self, group_flags, returned_media_id=10):
+        from dataclasses import replace
+
+        class Vec(list):
+            add = list.append
+            size = list.__len__
+            get = list.__getitem__
+
+        def packet():
+            return NS(id=Vec())
+
+        class EmptyChannel:
+            pass
+
+        plugin = Plugin()
+        epoch = plugin.epoch = object()
+        plugin.active = True
+        plugin._log = Mock()
+        plugin.classes = {"TLMessage": NS}
+        chat = NS(getCurrentAccount=lambda: 4)
+        original = NS(getRealId=lambda: 7, getChannelId=lambda: 42)
+        older = item(7, key=(-42, 7), message=original,
+                     reference=NS(id=10, access_hash=77, file_reference=b"old"))
+        response = NS(messages=Vec([NS(id=7)]), chats=Vec([NS(id=42, min=False, **group_flags)]))
+        newer = replace(older, reference=NS(id=returned_media_id, access_hash=77, file_reference=b"new"))
+        plugin._entry = lambda chat, controller, message: older if message is original else newer
+        requests, results = [], []
+        channel = object()
+        controller = NS(getInputChannel=lambda ident: channel if ident == 42 else None)
+
+        def send(req, callback, flags):
+            requests.append(req)
+            callback(response, None)
+
+        classes = {"TL_channels_getMessages": packet, "TL_inputChannelEmpty": EmptyChannel,
+                   "messages_Messages": NS, "Integer": int, "MessageObject": lambda *args: object()}
+        mocked = {"jclass": lambda path: classes[path.rsplit("$", 1)[-1].rsplit(".", 1)[-1]],
+                  "cast": lambda cls, value: value, "_Reply": lambda callback: callback,
+                  "run_on_ui_thread": lambda callback: callback()}
+        with patch.dict(fixture, mocked):
+            plugin._refresh_origin_chunk(chat, chat, 4, controller, NS(sendRequest=send),
+                                         1, (older,), epoch, results.append)
+        self.assertIs(requests[0].channel, channel)
+        self.assertEqual(requests[0].id, [7])
+        self.assertEqual(older.reference.file_reference, b"old")
+        return results
+
+    def test_get_messages_refetches_same_channel_source_without_mutating_original(self):
+        results = self.refresh({"noforwards": False})
+        self.assertEqual(results[0][0].reference.file_reference, b"new")
+
+    def test_rejects_fresh_protection_and_changed_media(self):
+        self.assertEqual(self.refresh({"noforwards": True}), [None])
+        self.assertEqual(self.refresh({"noforwards": False}, returned_media_id=11), [None])
 
 
 if __name__ == "__main__":

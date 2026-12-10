@@ -17,7 +17,7 @@ __id__ = "ayu_batch_download"
 __name__ = "Batch Download"
 __description__ = "Queue selected chat media in the native cache / 批量缓存选中的聊天媒体"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 __category__ = ["media", "chats", "tools"]
 
 ITEM = 0x61797501
@@ -72,6 +72,22 @@ def has_copy_protection(obj):
     return bool(obj.noforwards or getattr(obj, "ayuNoforwards", False))
 
 
+def has_wrapped_media(media):
+    # Legacy MessageMedia has a nullable single object; newer Telegram layers
+    # initialize the field to an empty ArrayList on every ordinary attachment.
+    extended = getattr(media, "extended_media", None)
+    if extended is None:
+        return False
+    is_empty = getattr(extended, "isEmpty", None)
+    return not (callable(is_empty) and bool(is_empty()))
+
+
+def rejection(reasons, reason, result=None):
+    if reasons is not None:
+        reasons[reason] += 1
+    return result
+
+
 def under_root(path, roots):
     return bool(path) and any(path == root or path.startswith(root + "/") for root in roots)
 
@@ -84,7 +100,7 @@ def size_text(total):
         value /= 1024
 
 
-def collect_plan(messages, candidate, classify):
+def collect_plan(messages, candidate, classify, reasons=None):
     """Candidate validation and a native-key de-duplication pass."""
     rows, seen, counts = [], set(), Counter()
     for message in messages:
@@ -96,13 +112,19 @@ def collect_plan(messages, candidate, classify):
             if row[0] in seen:
                 counts[DUPLICATE] += 1
                 continue
-            state = classify(row)
+            try:
+                state = classify(row)
+            except Exception:
+                counts[FAILED] += 1
+                rejection(reasons, "state_api")
+                continue
             seen.add(row[0])
             counts[state] += 1
             if state == READY:
                 rows.append(row)
         except Exception:
             counts[FAILED] += 1
+            rejection(reasons, "candidate_api")
     return rows, counts
 
 
@@ -283,47 +305,50 @@ class BatchDownload(BasePlugin):
                 self._ui_error = True
                 self._log_count(f"Batch Download: action item could not be displayed ({type(exc).__name__})")
 
-    def _candidate(self, chat, message):
+    def _candidate(self, chat, message, reasons=None):
         owner = message.messageOwner
-        if (owner is None or int(message.getId()) <= 0 or has_copy_protection(owner)
-                or int(owner.ttl) != 0 or message.isRestrictedMessage
+        if owner is None or int(message.getId()) <= 0:
+            return rejection(reasons, "unavailable_message")
+        if (has_copy_protection(owner) or int(owner.ttl) != 0 or message.isRestrictedMessage
                 or message.isSecretMedia() or message.isSponsored()
                 or message.isSending() or message.isEditing() or message.isSendError()
                 or message.isAnyKindOfSticker()):
-            return None
+            return rejection(reasons, "protected_or_special")
         peer_id = int(message.getChatId())
         if peer_id:
             controller = chat.getMessagesController()
             peer = controller.getChat(jlong(peer_id))
             if not self._peer_allowed(controller, peer):
-                return None
+                return rejection(reasons, "protected_or_unknown_peer")
         # MessageObject.getMedia unwraps revealed paid/extended media. The raw
         # owner type keeps those wrappers out of this normal-media path.
         media = owner.media
-        if media is None or int(media.ttl_seconds) != 0 or getattr(media, "extended_media", None) is not None:
-            return None
+        if not isinstance(media, (self._photo, self._document)):
+            return rejection(reasons, "unsupported_raw_media")
+        if int(media.ttl_seconds) != 0 or has_wrapped_media(media):
+            return rejection(reasons, "wrapped_or_expiring_media")
         if isinstance(media, self._photo) and message.type == self._message.TYPE_PHOTO:
             photo = media.photo
             if photo is None:
-                return None
+                return rejection(reasons, "missing_attachment")
             payload = self._loader.getClosestPhotoSizeWithSize(photo.sizes, self._android.getPhotoSize())
             if payload is None:
-                return None
+                return rejection(reasons, "missing_attachment")
             location = self._images.getForPhoto(payload, photo)
             if location is None or location.isEncrypted():
-                return None
+                return rejection(reasons, "encrypted_or_missing_location")
             photo_location = location
         elif isinstance(media, self._document) and message.type in (
                 self._message.TYPE_VIDEO, self._message.TYPE_FILE, self._message.TYPE_GIF):
             payload = media.document
             if payload is None or payload.key is not None:
-                return None
+                return rejection(reasons, "encrypted_or_missing_document")
             photo_location = None
         else:
-            return None
+            return rejection(reasons, "unsupported_message_type")
         key = str(self._loader.getAttachFileName(payload) or "")
         if not key or "-2147483648" in key:
-            return None
+            return rejection(reasons, "invalid_native_key")
         return (key, max(0, int(payload.size)), message, payload, photo_location)
 
     @staticmethod
@@ -336,12 +361,12 @@ class BatchDownload(BasePlugin):
             return CACHED
         return READY
 
-    def _row_state(self, chat, loader, row, roots):
+    def _row_state(self, chat, loader, row, roots, reasons=None):
         state = self._transfer_state(loader, row)
         if state != READY:
             return state
         # Resolve native paths only after verifying the target directories.
-        if not self._cache_allowed(chat, row, roots):
+        if not self._cache_allowed(chat, row, roots, reasons):
             return STORAGE
         payload = row[3]
         if loader.getPathToAttach(payload, None, False, False).isFile():
@@ -369,13 +394,13 @@ class BatchDownload(BasePlugin):
         return tuple(str(directory.getCanonicalPath()).rstrip("/")
                      for directory in (*internal, *external) if directory is not None)
 
-    def _cache_allowed(self, chat, row, roots):
+    def _cache_allowed(self, chat, row, roots, reasons=None):
         """Mirror native destination predicates without changing loader flags/settings."""
         key, _, message, payload, location = row
         account = chat.getCurrentAccount()
         meta = self._loader.getFileMetadataFromParent(account, message)
         if meta is None:
-            return False
+            return rejection(reasons, "unknown_storage_metadata", False)
         photo = location is not None
         video = not photo and self._message.isVideoDocument(payload)
         if photo or video or key.lower().endswith((".jpg", ".mp4")):
@@ -384,24 +409,26 @@ class BatchDownload(BasePlugin):
             else:
                 peer = chat.getMessagesController().getChat(jlong(-int(meta.dialogId)))
                 if peer is None:
-                    return False
+                    return rejection(reasons, "unknown_gallery_peer", False)
                 if self._chat_object.isChannelAndNotMegaGroup(peer):
                     flag = self._config.SAVE_TO_GALLERY_FLAG_CHANNELS
                 else:
                     flag = self._config.SAVE_TO_GALLERY_FLAG_GROUP
             if self._gallery.needSave(flag, meta, message, account):
-                return False
+                return rejection(reasons, "gallery_write_enabled", False)
         cache = self._loader.checkDirectory(self._loader.MEDIA_DIR_CACHE)
         if cache is None or not under_root(str(cache.getCanonicalPath()), roots):
-            return False
+            return rejection(reasons, "cache_path_not_private", False)
         # FileLoader falls back to cache when a media directory is not configured.
         media_kind = (self._loader.MEDIA_DIR_IMAGE if photo else
                       self._loader.MEDIA_DIR_VIDEO if video else self._loader.MEDIA_DIR_DOCUMENT)
         possible = [self._loader.checkDirectory(media_kind)]
         if not photo and message.isDocument() and self._loader.getDocumentFileName(payload):
             possible.append(self._loader.checkDirectory(self._loader.MEDIA_DIR_FILES))
-        return all(directory is None or under_root(str(directory.getCanonicalPath()), roots)
-                   for directory in possible)
+        if not all(directory is None or under_root(str(directory.getCanonicalPath()), roots)
+                   for directory in possible):
+            return rejection(reasons, "media_path_not_private", False)
+        return True
 
     def _notice(self, chat, body):
         if BulletinHelper is not None:
@@ -453,11 +480,15 @@ class BatchDownload(BasePlugin):
             title = self._t("Batch Download", "批量缓存")
             loader = self._loader.getInstance(chat.getCurrentAccount())
             roots = self._storage_roots(context)
+            reasons = Counter()
             rows, counts = collect_plan(
-                self._selected_messages(chat), lambda msg: self._candidate(chat, msg),
-                lambda row: self._row_state(chat, loader, row, roots))
+                self._selected_messages(chat), lambda msg: self._candidate(chat, msg, reasons),
+                lambda row: self._row_state(chat, loader, row, roots, reasons), reasons)
             skipped, failed = sum(counts.values()) - counts[FAILED] - len(rows), counts[FAILED]
             self._log_count(f"Batch Download plan: eligible={len(rows)} skipped={skipped} failed={failed}")
+            if reasons:
+                detail = " ".join(f"{reason}={reasons[reason]}" for reason in sorted(reasons))
+                self._log_count("Batch Download checks: " + detail)
             storage_hint = self._t(
                 "Skipped to avoid public storage. Check Save to Gallery and Telegram's storage location.",
                 "为避免写入公共目录已跳过。请检查「保存到相册」和 Telegram 储存位置。")

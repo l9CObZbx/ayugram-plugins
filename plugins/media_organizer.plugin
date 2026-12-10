@@ -3,7 +3,7 @@ __id__ = "media_organizer"
 __name__ = "Media Organizer"
 __description__ = "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 __category__ = ["chats", "tools"]
 
 from dataclasses import dataclass
@@ -94,15 +94,38 @@ def _chat_protected(chat):
 
 
 def _message_blocked(owner, media):
+    extended = getattr(media, "extended_media", None)
+    if extended is not None:
+        size = getattr(extended, "size", None)
+        if not callable(size) or int(size()) != 0:
+            return True
     return bool(owner.noforwards or getattr(owner, "ayuNoforwards", False)
                 or getattr(owner, "ayuDeleted", False) or owner.ttl or owner.ttl_period
                 or media.ttl_seconds
                 or getattr(owner, "ephemeral_receiver_bot_id", 0))
 
 
+def _same_source_media(a, b):
+    return (a.key == b.key and a.kind == b.kind and int(a.reference.id) == int(b.reference.id)
+            and int(a.reference.access_hash) == int(b.reference.access_hash)
+            and bool(getattr(a.media, "spoiler", False)) == bool(getattr(b.media, "spoiler", False)))
+
+
+def _can_refresh_reference(error):
+    """Retry only after an explicit Telegram rejection, never unknown outcomes."""
+    from re import fullmatch
+
+    try:
+        tag = str(error.text or "").strip().upper()
+        return int(error.code) == 400 and (tag == "FILEREF_EXPIRED" or bool(
+            fullmatch(r"FILE_REFERENCE_(?:[0-9]+_)?(?:EXPIRED|EMPTY|INVALID)", tag)))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def _server_failure(text):
     tag = text.strip().upper()
-    if tag.startswith("FILE_REFERENCE"):
+    if tag == "FILEREF_EXPIRED" or tag.startswith("FILE_REFERENCE_"):
         return "reference"
     if tag.startswith(("FLOOD_WAIT", "SLOWMODE_WAIT")):
         return "rate"
@@ -916,12 +939,14 @@ class MediaOrganizer(BasePlugin):
         media.spoiler = bool(getattr(entry.media, "spoiler", False))
         return media
 
-    def _request(self, peer, chunk):
+    def _request(self, peer, chunk, random_ids=None):
         from secrets import randbelow
+
+        ids = iter(random_ids) if random_ids is not None else None
 
         def append(item, entry):
             item.media = self._input(entry)
-            item.random_id = 1 + randbelow((1 << 63) - 1)
+            item.random_id = next(ids) if ids is not None else 1 + randbelow((1 << 63) - 1)
             item.message = ""
 
         if len(chunk) == 1:
@@ -937,6 +962,82 @@ class MediaOrganizer(BasePlugin):
             req.multi_media.add(item)
         return req
 
+    def _refresh_origin_chunk(self, chat, context, account, controller, connection, flags, entries, epoch, done):
+        # Re-fetch only the requested group's original messages, never media bytes.
+        refreshed = []
+
+        def active():
+            return (self.active and self.epoch is epoch and int(chat.getCurrentAccount()) == account
+                    and int(context.getCurrentAccount()) == account)
+
+        def next_entry():
+            try:
+                if not active():
+                    done(None)
+                    return
+                if len(refreshed) == len(entries):
+                    changed = any(tuple(a.reference.file_reference) != tuple(b.reference.file_reference)
+                                  for a, b in zip(entries, refreshed))
+                    done(tuple(refreshed) if changed else None)
+                    return
+                old = entries[len(refreshed)]
+                source, msg_id = old.key
+                current = self._entry(chat, controller, old.message)
+                if (msg_id <= 0 or int(old.message.getRealId()) != msg_id
+                        or current is None or not _same_source_media(current, old)):
+                    done(None)
+                    return
+                channel_id = int(old.message.getChannelId())
+                if channel_id:
+                    if source != -channel_id:
+                        done(None)
+                        return
+                    req = jclass(_TL + "TL_channels_getMessages")()
+                    req.channel = controller.getInputChannel(channel_id)
+                    if (req.channel is None or isinstance(req.channel, jclass(_TL + "TL_inputChannelEmpty"))):
+                        done(None)
+                        return
+                else:
+                    req = jclass(_TL + "TL_messages_getMessages")()
+                # Pinned Java binding uses an ArrayList<Integer>.
+                req.id.add(jclass("java.lang.Integer")(msg_id))
+
+                def complete(response, error):
+                    def validate():
+                        try:
+                            if not active() or error is not None or response is None:
+                                raise ValueError("origin request rejected")
+                            result = cast(jclass(_TL + "messages_Messages"), response)
+                            if int(result.messages.size()) != 1:
+                                raise ValueError("origin missing")
+                            owner = result.messages.get(0)
+                            if int(owner.id) != msg_id or not isinstance(owner, self.classes["TLMessage"]):
+                                raise ValueError("origin identity changed")
+                            if source < 0:
+                                peers = result.chats
+                                matches = [p for p in (peers.get(j) for j in range(int(peers.size())))
+                                           if int(p.id) == -source]
+                                if (len(matches) != 1 or matches[0].min or _chat_protected(matches[0])
+                                        or getattr(matches[0], "migrated_to", None) is not None):
+                                    raise ValueError("origin group unavailable")
+                            message = jclass(_JAVA + "messenger.MessageObject")(account, owner, False, False)
+                            entry = self._entry(chat, controller, message)
+                            if entry is None or not _same_source_media(entry, old):
+                                raise ValueError("refreshed item changed")
+                        except Exception as exc:
+                            self._log("origin refresh validation failed", exc)
+                            done(None)
+                            return
+                        refreshed.append(entry)
+                        next_entry()
+                    run_on_ui_thread(validate)
+
+                connection.sendRequest(req, _Reply(complete), flags)
+            except Exception as exc:
+                self._log("origin refresh unavailable", exc)
+                done(None)
+        next_entry()
+
     def _send_confirmed(self, chat, context, account, did, plan, epoch):
         if not self.active or epoch is not self.epoch or self.busy:
             return
@@ -947,7 +1048,7 @@ class MediaOrganizer(BasePlugin):
             "source": ("A source item changed or is no longer eligible.", "原消息已变更，或不再允许整理。"),
             "destination": ("The target is unavailable or does not allow this media type.", "目标聊天不可用，或不允许发送这种媒体。"),
             "request": ("This client could not submit the request. Check the target before retrying.", "当前客户端未能提交请求。重试前请先查看目标聊天。"),
-            "reference": ("Telegram rejected an expired reference. Reopen the original chat online and select it again.", "媒体引用已失效。请联网重新打开原聊天，再选一次。"),
+            "reference": ("The media reference could not be refreshed. Reopen the original chat and try again.", "媒体引用未能刷新。请重新打开原聊天再试。"),
             "rights": ("Telegram rejected the send due to chat permissions.", "Telegram 根据聊天权限拒绝发送。"),
             "format": ("Telegram refused the media or grouping. Try sending the items individually.", "Telegram 不接受该媒体或分组。可以试着拆成单条。"),
             "rate": ("Telegram is limiting the send rate. Try again later.", "Telegram 正在限制发送频率，请稍后重试。"),
@@ -972,12 +1073,13 @@ class MediaOrganizer(BasePlugin):
             controller = self.classes["Controllers"].getInstance(account)
             delivery = self.classes["Delivery"]
             connection = delivery.getInstance(account)
+            flags = int(delivery.RequestFlagFailOnServerErrors)
         except Exception as exc:
             self._log("connection setup failed", exc)
             finish("request")
             return
 
-        def step(i):
+        def step(i, fresh_entries=None, random_ids=None):
             if not self.active or epoch is not self.epoch:
                 return
             if i == len(plan):
@@ -1000,7 +1102,14 @@ class MediaOrganizer(BasePlugin):
                 stage = "destination"
                 _, peer = self._target(controller, account, did, plan)
                 stage = "request"
-                req = self._request(peer, refreshed)
+                if fresh_entries is not None:
+                    if len(fresh_entries) != len(refreshed) or any(
+                            not _same_source_media(a, b) for a, b in zip(fresh_entries, refreshed)):
+                        finish("source")
+                        return
+                    refreshed = fresh_entries
+                req = (self._request(peer, refreshed) if random_ids is None
+                       else self._request(peer, refreshed, random_ids))
 
                 def complete(response, error):
                     reason = None
@@ -1022,14 +1131,34 @@ class MediaOrganizer(BasePlugin):
                         if not self.active or epoch is not self.epoch:
                             return
                         if reason is not None:
-                            finish(reason)
+                            if fresh_entries is None and response is None and _can_refresh_reference(error):
+                                # A definite rejection permits one retry of this exact group.
+                                try:
+                                    ids = (int(req.random_id),) if len(refreshed) == 1 else tuple(
+                                        int(req.multi_media.get(j).random_id) for j in range(len(refreshed)))
+                                except Exception as exc:
+                                    self._log("retry IDs unavailable", exc)
+                                    finish("reference")
+                                    return
+
+                                def retry(latest):
+                                    if not self.active or epoch is not self.epoch:
+                                        return
+                                    if latest is None:
+                                        finish("reference")
+                                    else:
+                                        step(i, latest, ids)
+                                self._refresh_origin_chunk(chat, context, account, controller, connection,
+                                                           flags, refreshed, epoch, retry)
+                            else:
+                                finish(reason)
                             return
                         state["confirmed"] += 1
                         state["local_refresh"] |= local_refresh
                         step(i + 1)
                     run_on_ui_thread(continue_ui)
 
-                connection.sendRequest(req, _Reply(complete), int(delivery.RequestFlagFailOnServerErrors))
+                connection.sendRequest(req, _Reply(complete), flags)
             except Exception as exc:
                 self._log("send failed at " + stage, exc)
                 finish(stage)

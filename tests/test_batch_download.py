@@ -126,8 +126,8 @@ class LocalTests(unittest.TestCase):
         plugin._wifi = Mock(return_value=True)
         plugin._t = lambda en, zh: en
         plugin._selected_messages = Mock(return_value=rows)
-        plugin._candidate = Mock(side_effect=lambda _, row: row)
-        plugin._row_state = Mock(side_effect=lambda chat, loader, row, roots: states[row[0]])
+        plugin._candidate = Mock(side_effect=lambda _, row, reasons=None: row)
+        plugin._row_state = Mock(side_effect=lambda chat, loader, row, roots, reasons=None: states[row[0]])
         chat.getActionBar.return_value.isActionModeShowed.return_value = True
         return plugin, chat
 
@@ -228,6 +228,82 @@ class LocalTests(unittest.TestCase):
         document.ttl_seconds = 0
         msg.messageOwner.media = NS(ttl_seconds=0, extended_media=document)
         self.assertIsNone(plugin._candidate(None, msg))
+
+    def fresh_video_for_click(self, extended_media):
+        class Photo:
+            pass
+
+        class Document:
+            pass
+
+        media = Document()
+        media.ttl_seconds = 0
+        media.extended_media = extended_media
+        media.document = NS(key=None, size=2048)
+        message = NS(messageOwner=NS(noforwards=False, ttl=0, media=media),
+                     isRestrictedMessage=False, mediaExists=False, attachPathExists=False,
+                     type=1, getId=lambda: 42, getChatId=lambda: 0,
+                     isSecretMedia=lambda: False, isSponsored=lambda: False,
+                     isSending=lambda: False, isEditing=lambda: False,
+                     isSendError=lambda: False, isAnyKindOfSticker=lambda: False,
+                     isDocument=lambda: False)
+        plugin, chat = self.make_clickable([message], {})
+        del plugin._candidate
+        del plugin._row_state
+        plugin._photo, plugin._document = Photo, Document
+        plugin._message = NS(TYPE_VIDEO=1, TYPE_FILE=2, TYPE_GIF=3, isVideoDocument=lambda _: True)
+        plugin._config = NS(SAVE_TO_GALLERY_FLAG_PEER=9)
+        plugin._gallery = NS(needSave=Mock(return_value=False))
+        plugin._loader.getAttachFileName.return_value = "private-filename.mp4"
+        plugin._loader.getFileMetadataFromParent.return_value = NS(dialogId=19)
+        plugin._loader.MEDIA_DIR_CACHE, plugin._loader.MEDIA_DIR_VIDEO = 1, 2
+        plugin._loader.checkDirectory.side_effect = lambda kind: NS(
+            getCanonicalPath=lambda: "/app/cache" if kind == 1 else "/app/files/videos")
+        plugin._storage_roots.return_value = ("/app/cache", "/app/files")
+        native_loader = plugin._loader.getInstance.return_value
+        native_loader.isLoadingFile.return_value = False
+        native_loader.getPathToAttach.return_value.isFile.return_value = False
+        return plugin, chat
+
+    def test_fresh_video_with_native_list_or_legacy_null_reaches_confirmation(self):
+        for wrapper in (None, NS(isEmpty=lambda: True)):
+            with self.subTest(wrapper=wrapper):
+                plugin, chat = self.fresh_video_for_click(wrapper)
+                with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+                    plugin._click(chat)
+                dialog.return_value.show.assert_called_once()
+                dialog.return_value.set_message.assert_called_once_with("1 media · 2.0 KiB")
+                bulletin.show_info.assert_not_called()
+
+    def test_real_extended_media_list_and_legacy_scalar_are_rejected(self):
+        for wrapper in (NS(isEmpty=lambda: False), object()):
+            with self.subTest(wrapper=wrapper):
+                plugin, chat = self.fresh_video_for_click(wrapper)
+                with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+                    plugin._click(chat)
+                dialog.assert_not_called()
+                bulletin.show_info.assert_called_once_with("Nothing to cache", chat)
+                plugin._log_count.assert_any_call("Batch Download checks: wrapped_or_expiring_media=1")
+
+    def test_gallery_block_has_count_only_diagnostic_and_never_attempts_native_path(self):
+        plugin, chat = self.fresh_video_for_click(NS(isEmpty=lambda: True))
+        plugin._gallery.needSave.return_value = True
+        with patch.object(PLUGIN, "BulletinHelper") as bulletin, patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+            plugin._click(chat)
+        dialog.assert_not_called()
+        bulletin.show_info.assert_called_once_with("Nothing to cache", chat)
+        plugin._loader.getInstance.return_value.getPathToAttach.assert_not_called()
+        plugin._log_count.assert_any_call("Batch Download checks: gallery_write_enabled=1")
+        self.assertNotIn("private-filename", str(plugin._log_count.mock_calls))
+
+    def test_bridge_exception_logs_stage_but_not_exception_text(self):
+        plugin, chat = self.fresh_video_for_click(NS(isEmpty=lambda: True))
+        plugin._loader.getAttachFileName.side_effect = TypeError("private-filename.mp4")
+        with patch.object(PLUGIN, "BulletinHelper"), patch.object(PLUGIN, "AlertDialogBuilder") as dialog:
+            plugin._click(chat)
+        dialog.assert_not_called()
+        plugin._log_count.assert_any_call("Batch Download checks: candidate_api=1")
+        self.assertNotIn("private-filename", str(plugin._log_count.mock_calls))
 
     def test_queue_uses_document_and_photo_native_overloads(self):
         plugin, loader = PLUGIN.BatchDownload(), Mock()
