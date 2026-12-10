@@ -1,0 +1,398 @@
+"""AyuGram action-mode integration; all transfers use Telegram FileLoader."""
+from android_utils import OnClickListener, run_on_ui_thread
+from base_plugin import BasePlugin, MethodHook
+import hook_utils
+from java import jclass, jlong
+from ui.alert import AlertDialogBuilder
+from ui.settings import Switch
+
+__id__ = "ayu_batch_download"
+__name__ = "Batch Download"
+__description__ = "Queue selected chat media in the native cache / 批量缓存选中的聊天媒体"
+__author__ = "ayugram-plugins contributors"
+__version__ = "0.1.0"
+__category__ = ["media", "chats", "tools"]
+
+ITEM = 0x61797501
+WIFI = "wifi_only"
+CHAT = "org.telegram.ui.ChatActivity"
+MESSENGER = "org.telegram.messenger."
+TLRPC = "org.telegram.tgnet.TLRPC$"
+LIMIT = 100
+
+
+def reflected_field(owner, name):
+    lookup = getattr(hook_utils, "get_field", None)
+    if lookup is not None:
+        return lookup(owner, name)
+    field = jclass(owner).getClass().getDeclaredField(name)
+    field.setAccessible(True)
+    return field
+
+
+def reflected_method(owner, name, *types):
+    lookup = getattr(hook_utils, "get_method", None)
+    if lookup is not None:
+        return lookup(owner, name, *types)
+    for method in jclass(owner).getClass().getDeclaredMethods():
+        if str(method.getName()) == name and tuple(
+            str(parameter.getName()) for parameter in method.getParameterTypes()
+        ) == types:
+            method.setAccessible(True)
+            return method
+    return None
+
+
+def has_copy_protection(obj):
+    return bool(obj.noforwards or getattr(obj, "ayuNoforwards", False))
+
+
+def size_text(total):
+    value = float(total)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+
+
+def collect_plan(messages, candidate, available):
+    """Candidate validation and a native-key de-duplication pass."""
+    rows, seen, skipped, failed = [], set(), 0, 0
+    for message in messages:
+        try:
+            row = candidate(message)
+            if row is None or row[0] in seen or not available(row):
+                skipped += 1
+                continue
+            seen.add(row[0])
+            rows.append(row)
+        except Exception:
+            failed += 1
+    return rows, skipped, failed
+
+
+class _After(MethodHook):
+    def __init__(self, owner):
+        self.owner = owner
+
+    def after_hooked_method(self, param):
+        if not param.hasThrowable():
+            self.owner._sync_button(param.thisObject)
+
+
+class BatchDownload(BasePlugin):
+    def create_settings(self):
+        return [Switch(key=WIFI, text=self._t("Wi-Fi only", "仅允许 Wi-Fi"),
+                       default=False,
+                       subtext=self._t("Check when adding downloads; network changes after queuing follow Telegram.",
+                                       "加入队列时检查；入队后切换网络遵循 Telegram 原生行为。"))]
+
+    def _t(self, en, zh):
+        try:
+            return zh if str(jclass("java.util.Locale").getDefault().getLanguage()) == "zh" else en
+        except Exception:
+            return en
+
+    def _log_count(self, message):
+        # Log stage/counts only, not Java exceptions, paths, names, IDs or chat captions.
+        try:
+            self.logger.info(message)
+        except Exception:
+            try:
+                self.log(message)
+            except Exception:
+                pass
+
+    def on_plugin_load(self):
+        self._active = False
+        self._hooks = []
+        self._buttons = []
+        self._ui_error = False
+        try:
+            self._selected = reflected_field(CHAT, "selectedMessagesIds")
+            self._report = reflected_field(CHAT, "reportType")
+            update = reflected_method(CHAT, "updateActionModeTitle")
+            selection = reflected_method(CHAT, "addToSelectedMessages", MESSENGER + "MessageObject", "boolean")
+            if self._selected is None or self._report is None or update is None or selection is None:
+                raise RuntimeError("incompatible action-mode layout")
+            self._loader = jclass(MESSENGER + "FileLoader")
+            self._message = jclass(MESSENGER + "MessageObject")
+            self._photo = jclass(TLRPC + "TL_messageMediaPhoto")
+            self._document = jclass(TLRPC + "TL_messageMediaDocument")
+            self._images = jclass(MESSENGER + "ImageLocation")
+            self._android = jclass(MESSENGER + "AndroidUtilities")
+            self._view = jclass("android.view.View")
+            self._reference = jclass("java.lang.ref.WeakReference")
+
+            for method in (update, selection):
+                hook = self.hook_method(method, _After(self))
+                if hook is None:
+                    raise RuntimeError("action-mode hook could not be installed")
+                self._hooks.append(hook)
+            self._active = True
+            self._log_count("Batch Download enabled")
+        except Exception:
+            for hook in self._hooks:
+                try:
+                    self.unhook_method(hook)
+                except Exception:
+                    pass
+            self._hooks.clear()
+            self._log_count("Batch Download: unsupported action-mode or SDK API")
+
+    def on_plugin_unload(self):
+        self._active = False
+        for hook in getattr(self, "_hooks", ()):
+            try:
+                self.unhook_method(hook)
+            except Exception:
+                pass  # SDK also owns installed-hook cleanup.
+        refs = getattr(self, "_buttons", [])
+        self._buttons = []
+
+        def remove_buttons():
+            for ref in refs:
+                try:
+                    item = ref.get()
+                    if item is not None:
+                        item.setOnClickListener(None)
+                        parent = item.getParent()
+                        if parent is not None:
+                            parent.removeView(item)
+                except Exception:
+                    pass
+
+        run_on_ui_thread(remove_buttons)
+
+    def _screen_allowed(self, chat):
+        source = chat.getCurrentChat()
+        return (
+            self._active and int(chat.getChatMode()) == 0
+            and int(self._report.getInt(chat)) < 0
+            and chat.getCurrentEncryptedChat() is None
+            and (source is None or self._peer_allowed(chat.getMessagesController(), source))
+        )
+
+    @staticmethod
+    def _peer_allowed(controller, peer):
+        if peer is None or has_copy_protection(peer) or controller.isChatNoForwards(peer):
+            return False
+        migrated_to = getattr(peer, "migrated_to", None)
+        if migrated_to is not None:
+            migrated_peer = controller.getChat(jlong(int(migrated_to.channel_id)))
+            if migrated_peer is None or has_copy_protection(migrated_peer):
+                return False
+        return True
+
+    def _selected_messages(self, chat):
+        # Native ChatActivity expands whole-album selections into this array; selected
+        # individual cells also appear here, so don't force-expand unselected siblings.
+        buckets = self._selected.get(chat)
+        result = []
+        for bucket in buckets:
+            for index in range(min(LIMIT - len(result), int(bucket.size()))):
+                message = bucket.valueAt(index)
+                if message is not None:
+                    result.append(message)
+            if len(result) >= LIMIT:
+                break
+        return result
+
+    def _sync_button(self, chat):
+        if not self._active:
+            return
+        try:
+            bar = chat.getActionBar()
+            if bar is None or not bar.isActionModeShowed():
+                return
+            menu = bar.getActionMode()
+            if menu is None:
+                return
+            item = menu.getItem(ITEM)
+            visible = self._screen_allowed(chat) and any(
+                message.type in (self._message.TYPE_PHOTO, self._message.TYPE_VIDEO,
+                                 self._message.TYPE_FILE, self._message.TYPE_GIF)
+                for message in self._selected_messages(chat))
+            if not visible:
+                if item is not None:
+                    item.setVisibility(self._view.GONE)
+                return
+            if item is None:
+                title = self._t("Batch Download", "批量缓存")
+                try:
+                    icon = jclass(MESSENGER + "R$drawable").msg_download
+                except Exception:
+                    icon = jclass("android.R$drawable").stat_sys_download
+                item = menu.addItemWithWidth(ITEM, icon, self._android.dp(44), title)
+                self._buttons = [ref for ref in self._buttons if ref.get() is not None]
+                self._buttons.append(self._reference(item))
+                chat_ref = self._reference(chat)
+
+                def click(_view):
+                    current_chat = chat_ref.get()
+                    if current_chat is not None:
+                        self._click(current_chat)
+
+                item.setOnClickListener(OnClickListener(click))
+            item.setVisibility(self._view.VISIBLE)
+        except Exception:
+            if not self._ui_error:
+                self._ui_error = True
+                self._log_count("Batch Download: action item could not be displayed")
+
+    def _candidate(self, chat, message):
+        owner = message.messageOwner
+        if (owner is None or int(message.getId()) <= 0 or has_copy_protection(owner)
+                or int(owner.ttl) != 0 or message.isSecretMedia() or message.isSponsored()
+                or message.isSending() or message.isEditing() or message.isSendError()
+                or message.isAnyKindOfSticker()):
+            return None
+        peer_id = int(message.getChatId())
+        if peer_id:
+            controller = chat.getMessagesController()
+            peer = controller.getChat(jlong(peer_id))
+            if not self._peer_allowed(controller, peer):
+                return None
+        # MessageObject.getMedia unwraps revealed paid/extended media. The raw
+        # owner type keeps those wrappers out of this normal-media path.
+        media = owner.media
+        if media is None or int(media.ttl_seconds) != 0 or getattr(media, "extended_media", None) is not None:
+            return None
+        if isinstance(media, self._photo) and message.type == self._message.TYPE_PHOTO:
+            photo = media.photo
+            if photo is None:
+                return None
+            payload = self._loader.getClosestPhotoSizeWithSize(photo.sizes, self._android.getPhotoSize())
+            if payload is None:
+                return None
+            location = self._images.getForPhoto(payload, photo)
+            if location is None or location.isEncrypted():
+                return None
+            photo_location = location
+        elif isinstance(media, self._document) and message.type in (
+                self._message.TYPE_VIDEO, self._message.TYPE_FILE, self._message.TYPE_GIF):
+            payload = media.document
+            if payload is None or payload.key is not None:
+                return None
+            photo_location = None
+        else:
+            return None
+        key = str(self._loader.getAttachFileName(payload) or "")
+        if not key or "-2147483648" in key:
+            return None
+        return (key, max(0, int(payload.size)), message, payload, photo_location)
+
+    @staticmethod
+    def _available(loader, row):
+        key, _, message, payload, _ = row
+        if loader.isLoadingFile(key):
+            return False
+        # Don't inspect or copy the local attachPath; native flags and the target file
+        # handle previously completed cache objects, including offscreen messages.
+        if message.mediaExists or message.attachPathExists:
+            return False
+        return not loader.getPathToAttach(payload, None, False, False).isFile()
+
+    def _wifi(self, context):
+        if not self.get_setting(WIFI, False):
+            return True
+        try:
+            manager = context.getSystemService("connectivity")
+            network = manager.getActiveNetwork()
+            if network is None:
+                return False
+            caps = manager.getNetworkCapabilities(network)
+            nc = jclass("android.net.NetworkCapabilities")
+            return bool(caps is not None and caps.hasTransport(nc.TRANSPORT_WIFI))
+        except Exception:
+            return False
+
+    def _notice(self, context, title, body):
+        dialog = AlertDialogBuilder(context)
+        dialog.set_title(title)
+        dialog.set_message(body)
+        dialog.set_positive_button(self._t("OK", "确定"), lambda *_: None)
+        dialog.show()
+
+    def _click(self, chat):
+        if not self._active:
+            return
+        try:
+            if not self._screen_allowed(chat):
+                return
+            context = chat.getParentActivity()
+            if context is None:
+                return
+            wifi_message = self._t("Connect to Wi-Fi before queuing media.", "连接 Wi-Fi 后再批量缓存。")
+            title = self._t("Batch Download", "批量缓存")
+            if not self._wifi(context):
+                self._notice(context, title, wifi_message)
+                return
+            loader = self._loader.getInstance(chat.getCurrentAccount())
+            rows, skipped, failed = collect_plan(
+                self._selected_messages(chat), lambda msg: self._candidate(chat, msg),
+                lambda row: self._available(loader, row))
+            self._log_count(f"Batch Download plan: eligible={len(rows)} skipped={skipped} failed={failed}")
+            if not rows:
+                self._notice(context, title, self._t("No eligible uncached media.", "没有可加入队列的未缓存媒体。"))
+                return
+            total, unknown = sum(row[1] for row in rows), sum(not row[1] for row in rows)
+            body = self._t(f"{len(rows)} media · {size_text(total)}", f"{len(rows)} 项媒体 · {size_text(total)}")
+            if unknown:
+                body += self._t(f" + {unknown} unknown sizes", f" + {unknown} 项大小未知")
+            if skipped or failed:
+                body += self._t(f"\nSkipped: {skipped + failed}.", f"\n已跳过：{skipped + failed} 项。")
+            dialog = AlertDialogBuilder(context)
+            dialog.set_title(title)
+            dialog.set_message(body)
+            dialog.set_positive_button(self._t("Queue", "加入队列"),
+                                       lambda *_: self._queue(chat, loader, rows, context))
+            dialog.set_negative_button(self._t("Cancel", "取消"), lambda *_: None)
+            dialog.show()
+        except Exception:
+            self._log_count("Batch Download: preview could not be opened")
+
+    def _queue(self, chat, loader, rows, context):
+        if not self._active:
+            return
+        started = 0
+        failed = 0
+        try:
+            if not self._screen_allowed(chat):
+                return
+            for row in rows:
+                if not self._wifi(context):
+                    break
+                try:
+                    key, _, message, payload, photo_location = row
+                    fresh_row = self._candidate(chat, message)
+                    if fresh_row is None or fresh_row[0] != key or not self._available(loader, fresh_row):
+                        continue
+                    key, _, message, payload, photo_location = fresh_row
+                    old_cancelled = message.loadingCancelled
+                    old_store = message.putInDownloadsStore
+                    message.loadingCancelled = False
+                    try:
+                        if photo_location is None:
+                            # FileLoader consumes the same flag set by the native
+                            # video/document button to populate DownloadController.
+                            message.putInDownloadsStore = True
+                            priority = (self._loader.PRIORITY_NORMAL if message.isVideo()
+                                        else self._loader.PRIORITY_NORMAL_UP)
+                            loader.loadFile(payload, message, priority, 0)
+                        else:
+                            # Native photo transfer; DownloadController lists documents only.
+                            loader.loadFile(photo_location, message, None, self._loader.PRIORITY_NORMAL, 0)
+                    except Exception:
+                        message.loadingCancelled = old_cancelled
+                        message.putInDownloadsStore = old_store
+                        raise
+                    started += 1
+                except Exception:
+                    failed += 1
+            self._log_count(f"Batch Download enqueue: requested={started} failed={failed}")
+            self._notice(context, self._t("Batch Download", "批量缓存"),
+                         self._t(f"Requested: {started}. Not queued: {len(rows)-started}.",
+                                 f"已请求：{started} 项。未入队：{len(rows)-started} 项。"))
+        except Exception:
+            self._log_count("Batch Download: enqueue canceled")

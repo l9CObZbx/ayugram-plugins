@@ -1,0 +1,162 @@
+"""Run planner, authorization predicates and packet construction without Android."""
+import ast
+from pathlib import Path
+from types import SimpleNamespace as NS
+import unittest
+
+SOURCE = Path(__file__).resolve().parents[1] / "plugins/media_organizer.plugin"
+TREE = ast.parse(SOURCE.read_text(encoding="utf-8"), str(SOURCE))
+NATIVE_ONLY = {"_Hook", "_Drop", "_Chooser", "_Reply"}
+fixture = {"BasePlugin": object, "Long": int, "__name__": __name__}
+# Keep every production method and pure helper. Skip imports/proxy types unavailable on CPython.
+safe = [
+    node for node in TREE.body
+    if (
+        not isinstance(node, (ast.Import, ast.ImportFrom, ast.ClassDef))
+        or (isinstance(node, ast.ImportFrom) and node.module == "dataclasses")
+        or (isinstance(node, ast.ClassDef) and node.name not in NATIVE_ONLY)
+    )
+]
+exec(compile(ast.Module(body=safe, type_ignores=[]), str(SOURCE), "exec"), fixture)
+Entry = fixture["_Entry"]
+Plugin = fixture["MediaOrganizer"]
+plan = fixture["_plan"]
+sort = fixture["_sort"]
+move = fixture["_move"]
+
+
+def item(n, kind="photo", **kw):
+    values = dict(
+        message=None, media=None, reference=None, key=(42, n), kind=kind,
+        name=f"file {n:02d}", size=n, duration=2*n, date=1000+n,
+    )
+    return Entry(**(values | kw))
+
+
+class PlannerTest(unittest.TestCase):
+    def test_album_size_caps_and_no_reordering(self):
+        items = [item(i, "video" if i % 2 else "photo") for i in range(25)]
+        chunks = plan(items, 10)
+        self.assertEqual([len(chunk) for chunk in chunks], [10, 10, 5])
+        self.assertEqual([entry for chunk in chunks for entry in chunk], items)
+
+    def test_group_compatibility_and_single_item(self):
+        items = [item(i, kind) for i, kind in enumerate(("photo", "video", "file", "file", "music", "video"))]
+        self.assertEqual([len(x) for x in plan(items, 10)], [2, 2, 1, 1])
+        self.assertEqual([len(x) for x in plan(items, 1)], [1] * len(items))
+        with self.assertRaises(ValueError):
+            plan(items, 11)
+        self.assertEqual(plan([], 10), ())
+
+    def test_sort_drag_remove(self):
+        items = [item(1, name="Z"), item(2, name="a"), item(3, name="B")]
+        self.assertEqual([i.key[1] for i in sort(items, "name")], [2, 3, 1])
+        for key in ("size", "duration", "date"):
+            self.assertEqual([i.key[1] for i in sort(items, key, True)], [3, 2, 1])
+        self.assertFalse(move(items, 0, -1))
+        self.assertTrue(move(items, 0, 2))
+        self.assertEqual([i.key[1] for i in items], [2, 3, 1])
+        del items[1]
+        self.assertEqual([i.key[1] for i in items], [2, 1])
+
+
+class AuthorizationsTest(unittest.TestCase):
+    def setUp(self):
+        self.p = Plugin()
+        self.p._ordinary = lambda chat: True
+        self.p.classes = {
+            "TLMessage": NS,
+            "DialogsType": NS(isEncryptedDialog=lambda peer: peer == 999),
+            "User": NS(getInstance=lambda account: NS(getClientUserId=lambda: 7)),
+        }
+        self.source = NS(noforwards=False, ayuNoforwards=False, min=False, migrated_to=None)
+        self.full = NS(noforwards_my_enabled=False, noforwards_peer_enabled=False)
+        self.controller = NS(
+            getChat=lambda did: self.source if did == 42 else None,
+            getUser=lambda did: NS(restricted=False, deleted=False),
+            getUserFull=lambda did: self.full,
+            isChatNoForwards=lambda chat: False,
+        )
+        self.chat = NS(getDialogId=lambda: -42, getCurrentChat=lambda: self.source, getCurrentAccount=lambda: 1)
+        self.message = NS(currentAccount=1, canForwardMessage=lambda: True, isSecretMedia=lambda: False,
+                          getId=lambda: 12, getDialogId=lambda: -42, scheduled=False,
+                          needDrawBluredPreview=lambda: False)
+        self.owner = NS(noforwards=False, ayuNoforwards=False, ayuDeleted=False, ttl=0, ttl_period=0)
+        self.media = NS(ttl_seconds=0)
+
+    def allowed(self):
+        return self.p._source_allowed(self.chat, self.controller, self.message, self.owner, self.media)
+
+    def test_raw_and_ayu_flags_fail_closed_even_with_permissive_controller(self):
+        self.assertTrue(self.allowed())
+        for obj, fields in (
+            (self.owner, ("noforwards", "ayuNoforwards", "ayuDeleted", "ttl", "ttl_period")),
+            (self.source, ("noforwards", "ayuNoforwards", "min")),
+            (self.media, ("ttl_seconds",)),
+            (self.message, ("scheduled",)),
+        ):
+            for field in fields:
+                with self.subTest(field=field):
+                    orig = getattr(obj, field)
+                    setattr(obj, field, 1)
+                    self.assertFalse(self.allowed())
+                    setattr(obj, field, orig)
+        self.source.migrated_to = NS(channel_id=43)
+        self.assertFalse(self.allowed())
+
+    def test_native_guard_account_and_secrets(self):
+        self.message.canForwardMessage = lambda: False
+        self.assertFalse(self.allowed())
+        self.message.canForwardMessage = lambda: True
+        self.message.currentAccount = 2
+        self.assertFalse(self.allowed())
+        self.message.currentAccount = 1
+        self.message.getDialogId = lambda: 999
+        self.assertFalse(self.allowed())
+
+    def test_direct_chat_no_forward_snapshot(self):
+        self.chat.getCurrentChat = lambda: None
+        self.chat.getDialogId = lambda: 18
+        self.message.getDialogId = lambda: 18
+        self.assertTrue(self.allowed())
+        self.full.noforwards_peer_enabled = True
+        self.assertFalse(self.allowed())
+        self.full = None
+        self.assertFalse(self.allowed())
+
+
+class PacketTest(unittest.TestCase):
+    def test_build_only_reference_requests_and_preserve_album_order(self):
+        class Vec(list):
+            def add(self, value):
+                self.append(value)
+
+            def size(self):
+                return len(self)
+
+        p = Plugin()
+        p.classes = {k: NS for k in ("InputPhoto", "InputDocument", "PhotoMedia", "DocMedia")}
+        p.classes.update({
+            "One": lambda: NS(flags=0),
+            "Many": lambda: NS(flags=0, multi_media=Vec()),
+            "Single": lambda: NS(flags=0),
+        })
+        photo = item(1, "photo", reference=NS(id=12, access_hash=2, file_reference=b"ref"), media=NS(spoiler=True),
+                     message=NS(messageOwner=NS(message="one", entities=Vec([object()]))))
+        video = item(2, "video", reference=NS(id=23, access_hash=3, file_reference=b"ref2"), media=NS(spoiler=False),
+                     message=NS(messageOwner=NS(message="two", entities=Vec())))
+        req = p._request("destination", (photo, video))
+        self.assertEqual([m.media.id.id for m in req.multi_media], [12, 23])
+        self.assertTrue(req.multi_media[0].media.spoiler)
+        self.assertEqual(req.multi_media[0].flags, 1)
+        self.assertNotEqual(req.multi_media[0].random_id, req.multi_media[1].random_id)
+        self.assertFalse(hasattr(req, "allow_paid_stars"))
+        self.assertFalse(hasattr(req.multi_media[0].media, "file"))
+        single = p._request("destination", (photo,))
+        self.assertEqual(single.flags, 8)
+        self.assertEqual(single.message, "one")
+        self.assertEqual(single.media.id.file_reference, b"ref")
+
+
+if __name__ == "__main__":
+    unittest.main()

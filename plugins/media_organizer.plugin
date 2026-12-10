@@ -1,0 +1,792 @@
+"""AyuGram native selection → local plan → confirmed reference-only sends."""
+__id__ = "media_organizer"
+__name__ = "Media Organizer"
+__description__ = "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。"
+__author__ = "ayugram-plugins contributors"
+__version__ = "0.1.0"
+__category__ = ["chats", "tools"]
+
+from dataclasses import dataclass
+
+_MAX_ALBUM = 10
+_ACTION_ID = 0x61797502
+_JAVA = "org.telegram."
+_TL = _JAVA + "tgnet.TLRPC$"
+
+
+@dataclass
+class _Entry:
+    message: object
+    media: object
+    reference: object
+    key: tuple
+    kind: str
+    name: str
+    size: int
+    duration: int
+    date: int
+
+
+def _plan(entries, limit):
+    """Split contiguous compatible items, never changing the displayed order."""
+    if not 1 <= limit <= _MAX_ALBUM:
+        raise ValueError("invalid album size")
+    result = []
+    for entry in entries:
+        family = "visual" if entry.kind in ("photo", "video") else entry.kind
+        if not result or result[-1][0] != family or len(result[-1][1]) == limit:
+            result.append((family, []))
+        result[-1][1].append(entry)
+    return tuple(tuple(chunk) for _, chunk in result)
+
+
+def _sort(entries, field, desc=False):
+    if field not in ("name", "size", "duration", "date"):
+        raise ValueError("invalid sort field")
+    return sorted(entries, key=lambda item: item.name.casefold() if field == "name" else getattr(item, field), reverse=desc)
+
+
+def _move(entries, start, end):
+    if not (0 <= start < len(entries) and 0 <= end < len(entries)):
+        return False
+    entries.insert(end, entries.pop(start))
+    return True
+
+
+def _chat_protected(chat):
+    # AyuGram can preserve an original server flag in ayuNoforwards.
+    return bool(chat.noforwards or getattr(chat, "ayuNoforwards", False)
+                or getattr(chat, "restricted", False)
+                or getattr(chat, "left", False) or getattr(chat, "kicked", False)
+                or getattr(chat, "deactivated", False))
+
+
+def _message_blocked(owner, media):
+    return bool(owner.noforwards or getattr(owner, "ayuNoforwards", False)
+                or getattr(owner, "ayuDeleted", False) or owner.ttl or owner.ttl_period
+                or media.ttl_seconds
+                or getattr(owner, "ephemeral_receiver_bot_id", 0))
+
+
+from android.content import ClipData
+from android.content.res import Resources
+from android.os import Build, Bundle
+from android.view import DragEvent, View
+from android.widget import LinearLayout, ScrollView, TextView
+from android_utils import OnClickListener, OnLongClickListener, run_on_ui_thread
+from base_plugin import BasePlugin, MethodHook
+from hook_utils import get_method, get_private_field
+from java import cast, dynamic_proxy, jclass
+from java.lang import Long
+from java.lang.ref import WeakReference
+from ui.alert import AlertDialogBuilder
+
+
+class _Hook(MethodHook):
+    def __init__(self, plugin):
+        super().__init__()
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        self.plugin._after_selection(param.thisObject)
+
+
+class _Drop(dynamic_proxy(jclass("android.view.View$OnDragListener"))):
+    def __init__(self, function):
+        super().__init__()
+        self.function = function
+
+    def onDrag(self, view, event):
+        return self.function(view, event)
+
+
+class _Chooser(dynamic_proxy(jclass(_JAVA + "ui.DialogsActivity$DialogsActivityDelegate"))):
+    def __init__(self, function):
+        super().__init__()
+        self.function = function
+
+    def didSelectDialogs(self, fragment, dids, *_):
+        return self.function(fragment, dids)
+
+    def canSelectStories(self):
+        return False
+
+    def didSelectStories(self, fragment):
+        return False
+
+
+class _Reply(dynamic_proxy(jclass(_JAVA + "tgnet.RequestDelegate"))):
+    def __init__(self, function):
+        super().__init__()
+        self.function = function
+
+    def run(self, response, error):
+        self.function(response, error)
+
+
+class MediaOrganizer(BasePlugin):
+    def on_plugin_load(self):
+        self.active = False
+        self.views = []
+        self.dialogs = []
+        self.pickers = []
+        self.busy = False
+        self.epoch = object()
+        try:
+            self.classes = {name: jclass(path) for name, path in {
+                "A": _JAVA + "messenger.AndroidUtilities",
+                "Dialogs": _JAVA + "ui.DialogsActivity",
+                "Controllers": _JAVA + "messenger.MessagesController",
+                "Chats": _JAVA + "messenger.ChatObject",
+                "Delivery": _JAVA + "tgnet.ConnectionsManager",
+                "DialogsType": _JAVA + "messenger.DialogObject",
+                "User": _JAVA + "messenger.UserConfig",
+                "Theme": _JAVA + "ui.ActionBar.Theme",
+                "Mark": _JAVA + "messenger.R$drawable",
+                "TLMessage": _TL + "TL_message",
+                "Photo": _TL + "TL_messageMediaPhoto",
+                "Document": _TL + "TL_messageMediaDocument",
+                "InputPeerEmpty": _TL + "TL_inputPeerEmpty",
+                "InputPhoto": _TL + "TL_inputPhoto",
+                "InputDocument": _TL + "TL_inputDocument",
+                "PhotoMedia": _TL + "TL_inputMediaPhoto",
+                "DocMedia": _TL + "TL_inputMediaDocument",
+                "Single": _TL + "TL_inputSingleMedia",
+                "One": _TL + "TL_messages_sendMedia",
+                "Many": _TL + "TL_messages_sendMultiMedia",
+                "Thumb": _JAVA + "ui.Components.BackupImageView",
+                "Location": _JAVA + "messenger.ImageLocation",
+                "Files": _JAVA + "messenger.FileLoader",
+            }.items()}
+            # In both source trees the selection state is finalized before this method returns.
+            method = get_method(_JAVA + "ui.ChatActivity", "updateSelectedMessageReactions")
+            if method is None:
+                raise RuntimeError("selection API absent")
+            self._unhook = self.hook_method(method, _Hook(self))
+            if self._unhook is None:
+                raise RuntimeError("hook installation failed")
+            self.active = True
+            self._log("enabled; selection hook installed")
+        except Exception as exc:
+            self._log("unsupported client surface", exc)
+
+    def on_plugin_unload(self):
+        token = getattr(self, "_unhook", None)
+        self._unhook = None
+        if token is not None:
+            try:
+                self.unhook_method(token)
+            except Exception as exc:
+                self._log("manual unhook unavailable", exc)
+        self.active = False
+        self.epoch = object()
+        self.busy = False
+        views, dialogs, pickers = self.views, self.dialogs, self.pickers
+        self.views, self.dialogs, self.pickers = [], [], []
+
+        def cleanup():
+            for ref in views:
+                try:
+                    view = ref.get()
+                    if view is not None:
+                        view.setOnClickListener(None)
+                        view.setVisibility(View.GONE)
+                        if view.getParent() is not None:
+                            view.getParent().removeView(view)
+                except Exception:
+                    pass
+            for ref in dialogs:
+                try:
+                    dialog = ref.get()
+                    if dialog is not None and dialog.isShowing():
+                        dialog.dismiss()
+                except Exception:
+                    pass
+            for ref in pickers:
+                try:
+                    picker = ref.get()
+                    if picker is not None:
+                        picker.setDelegate(None)
+                except Exception:
+                    pass
+        run_on_ui_thread(cleanup)
+
+    def _log(self, stage, exc=None):
+        # Never record dialog IDs, filenames, captions, routes or server error text.
+        try:
+            self.log("[media_organizer] " + stage + ((" (" + type(exc).__name__ + ")") if exc else ""))
+        except Exception:
+            pass
+
+    def _t(self, en, zh):
+        try:
+            loc = jclass(_JAVA + "messenger.LocaleController").getInstance().getCurrentLocale()
+            return zh if str(loc.getLanguage()) == "zh" else en
+        except Exception:
+            pass
+        try:
+            loc = Resources.getSystem().getConfiguration().locale
+            return zh if str(loc.getLanguage()) == "zh" else en
+        except Exception:
+            return en
+
+    def _menu(self, chat):
+        action = chat.getActionBar()
+        return action.getActionMode() if action is not None else None
+
+    def _ordinary(self, chat):
+        return (chat.getChatMode() == 0 and chat.getCurrentEncryptedChat() is None
+                and int(get_private_field(chat, "reportType")) < 0
+                and not self.classes["DialogsType"].isEncryptedDialog(int(chat.getDialogId())))
+
+    def _selection_maps(self, chat):
+        maps = get_private_field(chat, "selectedMessagesIds")
+        if maps is None or len(maps) != 2:
+            raise RuntimeError("selection API changed")
+        return maps
+
+    def _after_selection(self, chat):
+        if not self.active:
+            return
+        try:
+            menu = self._menu(chat)
+            if menu is None:
+                return
+            view = menu.getItem(_ACTION_ID)
+            show = self._ordinary(chat) and any(int(m.size()) > 0 for m in self._selection_maps(chat))
+            if view is None and show:
+                view = menu.addItem(_ACTION_ID, int(self.classes["Mark"].msg_forward))
+                view.setContentDescription(self._t("Organize media", "整理媒体"))
+                ref = WeakReference(chat)
+                epoch = self.epoch
+                view.setOnClickListener(OnClickListener(lambda _: self._open_if_current(ref.get(), epoch)))
+                self.views = [r for r in self.views if r.get() is not None]
+                self.views.append(WeakReference(view))
+            if view is not None:
+                view.setVisibility(View.VISIBLE if show else View.GONE)
+        except Exception as exc:
+            self._log("selection unavailable", exc)
+
+    def _open_if_current(self, chat, epoch):
+        if not self.active or epoch is not self.epoch or chat is None:
+            return
+        if self.busy:
+            self._alert(chat, self._t("A previous send is still running.", "上一次发送尚未完成。"))
+            return
+        try:
+            self._open(chat)
+        except Exception as exc:
+            self._log("selection rejected", exc)
+            self._alert(chat, self._t("The selected media cannot be read on this build.", "此客户端版本无法读取选中的媒体。"))
+
+    def _scope(self, chat):
+        account = int(chat.getCurrentAccount())
+        return account, self.classes["Controllers"].getInstance(account)
+
+    def _source_allowed(self, chat, controller, message, owner, media):
+        if not self._ordinary(chat) or not message.canForwardMessage() or message.isSecretMedia():
+            return False
+        if (not isinstance(owner, self.classes["TLMessage"]) or int(message.getId()) <= 0
+                or message.scheduled or _message_blocked(owner, media)
+                or message.needDrawBluredPreview()):
+            return False
+        source = int(message.getDialogId())
+        if not source or self.classes["DialogsType"].isEncryptedDialog(source):
+            return False
+        account = int(chat.getCurrentAccount())
+        if int(message.currentAccount) != account:
+            return False
+        self_id = int(self.classes["User"].getInstance(account).getClientUserId())
+        for did in {i for i in (source, int(chat.getDialogId())) if i > 0 and i != self_id}:
+            peer_user = controller.getUser(Long(did))
+            full = controller.getUserFull(did)
+            if peer_user is None or full is None or peer_user.restricted or peer_user.deleted:
+                return False
+            if (getattr(full, "noforwards_peer_enabled", False)
+                    or getattr(full, "noforwards_my_enabled", False)
+                    or getattr(full, "ayuNoforwards", False)):
+                return False
+            peer_guard = getattr(controller, "isPeerNoForwards", None)
+            if peer_guard is not None and peer_guard(did):
+                return False
+        # Check both the actual source (including a migrated selection) and the displayed chat.
+        shown = chat.getCurrentChat()
+        if shown is not None and (_chat_protected(shown) or controller.isChatNoForwards(shown)):
+            return False
+        peers = {did for did in (source, int(chat.getDialogId())) if did < 0}
+        for did in peers:
+            origin = controller.getChat(Long(-did))
+            if origin is None or origin.min or _chat_protected(origin) or controller.isChatNoForwards(origin):
+                return False
+            if origin.migrated_to is not None:
+                migrated = controller.getChat(Long(int(origin.migrated_to.channel_id)))
+                if migrated is None or migrated.min or _chat_protected(migrated):
+                    return False
+        return True
+
+    def _entry(self, chat, controller, message):
+        owner = message.messageOwner
+        if owner is None or owner.media is None:
+            return None
+        media = owner.media
+        if isinstance(media, self.classes["Photo"]):
+            kind, reference = "photo", media.photo
+        elif isinstance(media, self.classes["Document"]):
+            if message.isSticker() or message.isAnimatedSticker() or message.isRoundVideo() or message.isVoice() or message.isGif():
+                return None
+            kind = "video" if message.isVideo() else ("music" if message.isMusic() else "file")
+            reference = media.document
+        else:
+            return None
+        if not self._source_allowed(chat, controller, message, owner, media):
+            return None
+        # Do not fall back to local files, or try to refresh a stale reference automatically.
+        if (reference is None or not int(reference.id) or not int(reference.access_hash)
+                or reference.file_reference is None or len(reference.file_reference) == 0):
+            return None
+        key = (int(message.getDialogId()), int(message.getId()))
+        labels = {"photo": ("Photo", "图片"), "video": ("Video", "视频"), "file": ("File", "文件"), "music": ("Audio", "音频")}
+        name = (str(message.getDocumentName() or "") if kind != "photo" else "") or self._t(*labels[kind])
+        return _Entry(message, media, reference, key, kind, name[:250], max(0, int(message.getSize())),
+                      max(0, int(message.getDuration())) if kind == "video" else 0, int(owner.date))
+
+    def _open(self, chat):
+        if not self._ordinary(chat) or not chat.getActionBar().isActionModeShowed():
+            return
+        account, controller = self._scope(chat)
+        seen, entries, skipped = set(), [], 0
+        for selection in self._selection_maps(chat):
+            for i in range(int(selection.size())):
+                # AyuGram's addToSelectedMessages already adds the group's selected children.
+                try:
+                    entry = self._entry(chat, controller, selection.valueAt(i))
+                except Exception as exc:
+                    self._log("skipped incompatible selection entry", exc)
+                    entry = None
+                if entry is None:
+                    skipped += 1
+                elif entry.key not in seen:
+                    seen.add(entry.key)
+                    entries.append(entry)
+        if not entries:
+            self._alert(chat, self._t("No eligible media. Protected, expired and unsupported items are excluded.",
+                                      "没有可整理的媒体。受保护、过期和不支持的内容会被排除。"))
+            return
+        entries.sort(key=lambda entry: (entry.date, entry.key))
+        self._editor(chat, account, entries, skipped)
+
+    def _dp(self, n):
+        return int(self.classes["A"].dp(float(n)))
+
+    def _builder(self, fragment):
+        return AlertDialogBuilder(fragment.getParentActivity(), resources_provider=fragment.getResourceProvider())
+
+    def _shown(self, builder):
+        self.dialogs = [ref for ref in self.dialogs if ref.get() is not None and ref.get().isShowing()]
+        builder.show()
+        dialog = builder.get_dialog()
+        if dialog is not None:
+            self.dialogs.append(WeakReference(dialog))
+        return dialog
+
+    def _alert(self, fragment, message):
+        if not self.active or fragment is None or fragment.getParentActivity() is None:
+            return
+        builder = self._builder(fragment)
+        builder.set_title(self._t("Media Organizer", "媒体整理"))
+        builder.set_message(message)
+        builder.set_positive_button(self._t("OK", "确定"), None)
+        self._shown(builder)
+
+    def _label(self, ctx, fragment, text, size=14, button=False):
+        view = TextView(ctx)
+        view.setText(text)
+        view.setTextSize(float(size))
+        theme = self.classes["Theme"]
+        key = theme.key_dialogTextBlue2 if button else theme.key_dialogTextBlack
+        view.setTextColor(theme.getColor(key, fragment.getResourceProvider()))
+        if button:
+            view.setPadding(self._dp(8), self._dp(10), self._dp(8), self._dp(10))
+            view.setGravity(17)
+        return view
+
+    def _button(self, wrapper, fragment, label, call, weighted=False):
+        view = self._label(wrapper.getContext(), fragment, label, button=True)
+        view.setOnClickListener(OnClickListener(lambda _: call()))
+        if weighted:
+            wrapper.addView(view, LinearLayout.LayoutParams(0, -2, 1.0))
+        else:
+            wrapper.addView(view)
+        return view
+
+    def _thumbnail(self, ctx, account, entry):
+        # Only a native small thumbnail is requested; never the selected full-size media.
+        view = self.classes["Thumb"](ctx)
+        view.getImageReceiver().setCurrentAccount(account)
+        thumb = None
+        if not getattr(entry.media, "spoiler", False):
+            ref = entry.reference
+            sizes = ref.sizes if entry.kind == "photo" else ref.thumbs
+            size = self.classes["Files"].getClosestPhotoSizeWithSize(sizes, 55, True)
+            if size is not None and max(int(size.w), int(size.h)) <= 160:
+                if entry.kind == "photo":
+                    thumb = self.classes["Location"].getForPhoto(size, ref)
+                else:
+                    thumb = self.classes["Location"].getForDocument(size, ref)
+        if thumb is not None:
+            view.setImage(thumb, "48_48", "jpg", ctx.getDrawable(int(self.classes["Mark"].msg_forward)), entry.message)
+        else:
+            view.setImageResource(int(self.classes["Mark"].msg_forward))
+        return view
+
+    def _editor(self, chat, account, entries, skipped):
+        ctx = chat.getParentActivity()
+        if ctx is None:
+            return
+        state = {"limit": 10, "drag": None}
+        epoch = self.epoch
+        wrap = LinearLayout(ctx)
+        wrap.setOrientation(1)
+        wrap.setPadding(self._dp(12), 0, self._dp(12), 0)
+        toolbar = LinearLayout(ctx)
+        wrap.addView(toolbar)
+        info = self._label(ctx, chat, "")
+        info.setPadding(self._dp(5), self._dp(3), self._dp(5), self._dp(8))
+        wrap.addView(info)
+        scroll = ScrollView(ctx)
+        screen_dp = int(ctx.getResources().getConfiguration().screenHeightDp)
+        wrap.addView(scroll, LinearLayout.LayoutParams(-1, self._dp(max(140, min(330, screen_dp - 340)))))
+        listing = LinearLayout(ctx)
+        listing.setOrientation(1)
+        scroll.addView(listing)
+
+        def render():
+            if not self.active or self.epoch is not epoch:
+                return
+            chunks = _plan(entries, state["limit"])
+            groups = " + ".join(str(len(chunk)) for chunk in chunks) or "0"
+            status = self._t(f"{len(entries)} items • grouping: {groups}", f"{len(entries)} 项 · 分组：{groups}")
+            if skipped:
+                status += self._t(f" • {skipped} excluded", f" · 已排除 {skipped} 项")
+            info.setText(status)
+            listing.removeAllViews()
+            for i, entry in enumerate(entries):
+                item = LinearLayout(ctx)
+                item.setGravity(16)
+                item.setPadding(self._dp(4), self._dp(5), 0, self._dp(5))
+                listing.addView(item)
+                try:
+                    thumb = self._thumbnail(ctx, account, entry)
+                except Exception:
+                    thumb = self._label(ctx, chat, "▪")
+                item.addView(thumb, LinearLayout.LayoutParams(self._dp(42), self._dp(42)))
+                from datetime import datetime
+                stamp = datetime.fromtimestamp(entry.date).strftime("%Y-%m-%d %H:%M")
+                amount = f"{entry.size / 1048576:.2f} MiB" if entry.size else self._t("Unknown size", "大小未知")
+                duration = f" · {entry.duration // 60}:{entry.duration % 60:02d}" if entry.duration else ""
+                label = self._label(ctx, chat, f"{i + 1}. {entry.name}\n{amount}{duration}\n{stamp}", 12)
+                label.setMaxLines(3)
+                label.setPadding(self._dp(8), 0, 0, 0)
+                item.addView(label, LinearLayout.LayoutParams(0, -2, 1.0))
+                self._button(item, chat, "↑", lambda index=i: shift(index, index - 1)).setContentDescription(self._t("Move up", "上移"))
+                self._button(item, chat, "↓", lambda index=i: shift(index, index + 1)).setContentDescription(self._t("Move down", "下移"))
+                self._button(item, chat, "×", lambda index=i: remove(index)).setContentDescription(self._t("Remove", "移除"))
+                label.setOnLongClickListener(OnLongClickListener(lambda view, index=i: start_drag(view, index)))
+                item.setOnDragListener(_Drop(lambda view, event, index=i: drop(view, event, index)))
+
+        def shift(index, end):
+            if self.active and self.epoch is epoch and _move(entries, index, end):
+                render()
+
+        def remove(index):
+            if self.active and self.epoch is epoch and 0 <= index < len(entries):
+                entries.pop(index)
+                render()
+
+        def start_drag(view, index):
+            if not self.active or self.epoch is not epoch or int(Build.VERSION.SDK_INT) < 24:
+                return False
+            state["drag"] = index
+            started = view.startDragAndDrop(ClipData.newPlainText("", ""), View.DragShadowBuilder(view), None, 0)
+            if not started:
+                state["drag"] = None
+            return bool(started)
+
+        def drop(view, event, index):
+            source = state["drag"]
+            if not self.active or self.epoch is not epoch or source is None:
+                return False
+            action = event.getAction()
+            if action == DragEvent.ACTION_DROP:
+                state["drag"] = None
+                run_on_ui_thread(lambda: shift(source, index))
+            elif action == DragEvent.ACTION_DRAG_ENDED:
+                state["drag"] = None
+            return True
+
+        def options(title, labels, pick):
+            builder = self._builder(chat)
+            builder.set_title(title)
+            builder.set_items(labels, lambda _, i: pick(int(i)))
+            builder.set_negative_button(self._t("Cancel", "取消"), None)
+            self._shown(builder)
+
+        def choose_sort():
+            fields = ("name", "size", "duration", "date")
+            names = [self._t("Name", "文件名"), self._t("Size", "大小"), self._t("Video duration", "视频时长"), self._t("Message date", "发送时间")]
+            options(self._t("Sort media", "排序媒体"), [f"{name} {arrow}" for name in names for arrow in ("↑", "↓")],
+                    lambda i: (entries.__setitem__(slice(None), _sort(entries, fields[i // 2], bool(i % 2))), render()))
+
+        def choose_limit():
+            def choose(i):
+                state["limit"] = i + 1
+                render()
+            options(self._t("Items per group", "每组数量"), [self._t("1 (split into singles)", "1（拆成单条）")] +
+                    [str(i) for i in range(2, 11)], choose)
+
+        self._button(toolbar, chat, self._t("Sort", "排序"), choose_sort, True)
+        self._button(toolbar, chat, self._t("Reverse", "反转"), lambda: (entries.reverse(), render()), True)
+        self._button(toolbar, chat, self._t("Group size", "分组数量"), choose_limit, True)
+        builder = self._builder(chat)
+        builder.set_title(self._t("Organize media", "整理媒体"))
+        builder.set_view(wrap)
+        builder.set_negative_button(self._t("Cancel", "取消"), None)
+        builder.set_positive_button(self._t("Choose destination", "选择发送位置"), lambda *_: run_on_ui_thread(
+            lambda: self._destinations(chat, account, _plan(entries, state["limit"]), epoch), 80))
+        render()
+        self._shown(builder)
+
+    def _destinations(self, chat, account, plan, epoch):
+        if not self.active or epoch is not self.epoch:
+            return
+        if not plan:
+            self._alert(chat, self._t("Keep at least one eligible item.", "请至少保留一项可发送内容。"))
+            return
+        if chat.getParentActivity() is None or int(chat.getCurrentAccount()) != account:
+            return
+        try:
+            builder = self._builder(chat)
+            builder.set_title(self._t("Send organized media to…", "将整理后的媒体发送到…"))
+
+            def pick(_, index):
+                if int(index) == 0:
+                    saved = int(self.classes["User"].getInstance(account).getClientUserId())
+                    run_on_ui_thread(lambda: self._preview(chat, account, saved, plan, epoch), 80)
+                else:
+                    run_on_ui_thread(lambda: self._pick_chat(chat, account, plan, epoch), 80)
+
+            builder.set_items([self._t("Saved Messages", "收藏消息"), self._t("Choose a chat or group", "选择聊天或群组")], pick)
+            builder.set_negative_button(self._t("Cancel", "取消"), None)
+            self._shown(builder)
+        except Exception as exc:
+            self._log("destination menu unavailable", exc)
+
+    def _pick_chat(self, chat, account, plan, epoch):
+        if not self.active or epoch is not self.epoch or chat.getParentActivity() is None:
+            return
+        try:
+            args = Bundle()
+            args.putBoolean("onlySelect", True)
+            args.putBoolean("allowSwitchAccount", False)
+            args.putBoolean("canSelectTopics", False)
+            args.putBoolean("allowChannels", False)
+            args.putBoolean("allowBots", False)
+            args.putBoolean("allowGlobalSearch", False)
+            args.putBoolean("checkCanWrite", True)
+            args.putInt("dialogsType", int(self.classes["Dialogs"].DIALOGS_TYPE_FORWARD))
+            args.putInt("messagesCount", sum(map(len, plan)))
+            picker = self.classes["Dialogs"](args)
+            picker.setCurrentAccount(account)
+
+            def selected(fragment, dids):
+                try:
+                    if not self.active or epoch is not self.epoch or int(fragment.getCurrentAccount()) != account:
+                        return False
+                    if dids is None or int(dids.size()) != 1 or int(dids.get(0).topicId) != 0:
+                        self._alert(fragment, self._t("Choose one chat without a forum topic.", "请选择一个非论坛话题的聊天。"))
+                        return False
+                    did = int(dids.get(0).dialogId)
+                    # Keep the recipient picker visible while confirming; its native validation runs first.
+                    run_on_ui_thread(lambda: self._preview(chat, account, did, plan, epoch, fragment))
+                    return False
+                except Exception as exc:
+                    self._log("recipient rejected", exc)
+                    return False
+
+            picker.setDelegate(_Chooser(selected))
+            if chat.presentFragment(picker):
+                self.pickers = [ref for ref in self.pickers if ref.get() is not None]
+                self.pickers.append(WeakReference(picker))
+            else:
+                self._alert(chat, self._t("Could not open the native chat picker.", "无法打开原生聊天选择器。"))
+        except Exception as exc:
+            self._log("native chat picker unavailable", exc)
+            self._alert(chat, self._t("Chat picker is unavailable on this build. Saved Messages may still work.",
+                                      "此版本的聊天选择器暂不可用，仍可尝试收藏消息。"))
+
+    def _target(self, controller, account, did, plan):
+        if not did or self.classes["DialogsType"].isEncryptedDialog(did):
+            raise ValueError("invalid destination")
+        own = int(self.classes["User"].getInstance(account).getClientUserId())
+        paid = getattr(controller, "getSendPaidMessagesStars", None)
+        if paid is not None and int(paid(did)) > 0:
+            raise ValueError("paid destination")
+        if did == own:
+            name = self._t("Saved Messages", "收藏消息")
+        elif did > 0:
+            user = controller.getUser(Long(did))
+            full = controller.getUserFull(did)
+            if (user is None or full is None or user.min or user.deleted or user.restricted or user.bot or full.blocked
+                    or getattr(user, "contact_require_premium", False)
+                    or getattr(user, "bot_forum_view", False)):
+                raise ValueError("destination unavailable")
+            name = " ".join(filter(None, (str(user.first_name or ""), str(user.last_name or ""))))
+        else:
+            group = controller.getChat(Long(-did))
+            tools = self.classes["Chats"]
+            if (group is None or group.min or group.restricted or group.migrated_to is not None
+                    or tools.isNotInChat(group) or tools.isForum(group)
+                    or (tools.isChannel(group) and not group.megagroup)
+                    or bool(group.slowmode_enabled) or not tools.canSendMessages(group)
+                    or int(getattr(group, "send_paid_messages_stars", 0)) > 0):
+                raise ValueError("group unavailable")
+            permissions = {"photo": tools.canSendPhoto, "video": tools.canSendVideo,
+                           "file": tools.canSendDocument, "music": tools.canSendMusic}
+            if any(not permissions[kind](group) for kind in {e.kind for chunk in plan for e in chunk}):
+                raise ValueError("media permission")
+            name = str(group.title or "")
+        peer = controller.getInputPeer(did)
+        if not name or peer is None or isinstance(peer, self.classes["InputPeerEmpty"]):
+            raise ValueError("peer unavailable")
+        return name[:200], peer
+
+    def _preview(self, chat, account, did, plan, epoch, picker=None):
+        context = picker if picker is not None else chat
+        if not self.active or epoch is not self.epoch or self.busy or context.getParentActivity() is None:
+            return
+        try:
+            if int(chat.getCurrentAccount()) != account or int(context.getCurrentAccount()) != account:
+                raise ValueError("account changed")
+            controller = self.classes["Controllers"].getInstance(account)
+            target, _ = self._target(controller, account, did, plan)
+            builder = self._builder(context)
+            builder.set_title(self._t("Review before sending", "发送前确认"))
+            text = [self._t(f"To: {target}", f"发往：{target}"),
+                    self._t("Original messages stay unchanged. New messages have no forward attribution.",
+                            "保留原消息。新消息不带转发来源标记。")]
+            for i, chunk in enumerate(plan, 1):
+                names = "\n".join(f"    {j}. {entry.name}" for j, entry in enumerate(chunk, 1))
+                text.append(self._t(f"Group {i} · {len(chunk)} item(s)", f"第 {i} 组 · {len(chunk)} 项") + "\n" + names)
+            builder.set_message("\n\n".join(text))
+            builder.set_negative_button(self._t("Cancel", "取消"), None)
+            builder.set_positive_button(self._t("Send", "确认发送"), lambda *_: run_on_ui_thread(
+                lambda: self._send_confirmed(chat, context, account, did, plan, epoch), 80))
+            self._shown(builder)
+        except Exception as exc:
+            self._log("target preflight rejected", exc)
+            self._alert(context, self._t("This destination could not be verified. Pick Saved Messages or another ordinary writable chat without fees, topics or slow mode.",
+                                        "无法确认目标聊天可发送。请选择收藏消息，或无付费、话题和慢速模式的可发言聊天。"))
+
+    def _input(self, entry):
+        prefix = "Photo" if entry.kind == "photo" else "Doc"
+        id_class = "InputPhoto" if entry.kind == "photo" else "InputDocument"
+        pointer = self.classes[id_class]()
+        pointer.id = int(entry.reference.id)
+        pointer.access_hash = int(entry.reference.access_hash)
+        pointer.file_reference = entry.reference.file_reference
+        media = self.classes[prefix + "Media"]()
+        media.id = pointer
+        media.spoiler = bool(getattr(entry.media, "spoiler", False))
+        return media
+
+    def _request(self, peer, chunk):
+        from secrets import randbelow
+
+        def append(item, entry, flag):
+            item.media = self._input(entry)
+            item.random_id = 1 + randbelow((1 << 63) - 1)
+            item.message = str(entry.message.messageOwner.message or "")
+            entities = entry.message.messageOwner.entities
+            if entities is not None and int(entities.size()) > 0:
+                item.flags |= flag
+                item.entities = entities
+
+        if len(chunk) == 1:
+            req = self.classes["One"]()
+            req.peer = peer
+            append(req, chunk[0], 8)
+            return req
+        req = self.classes["Many"]()
+        req.peer = peer
+        for entry in chunk:
+            item = self.classes["Single"]()
+            append(item, entry, 1)
+            req.multi_media.add(item)
+        return req
+
+    def _send_confirmed(self, chat, context, account, did, plan, epoch):
+        if not self.active or epoch is not self.epoch or self.busy:
+            return
+        self.busy = True
+        state = {"confirmed": 0}
+        controller = self.classes["Controllers"].getInstance(account)
+        connection = self.classes["Delivery"].getInstance(account)
+
+        def finish(ok):
+            if epoch is not self.epoch:
+                return
+            self.busy = False
+            n = state["confirmed"]
+            if ok:
+                self._alert(context, self._t(f"Telegram accepted {n} group(s). Original messages were kept.",
+                                            f"Telegram 已接受 {n} 组，原消息未改动。"))
+            else:
+                self._alert(context, self._t(
+                    f"Stopped: {n}/{len(plan)} group(s) confirmed. Check the target chat before retrying. No upload fallback.",
+                    f"发送已停止：确认 {n}/{len(plan)} 组。重试前请查看目标聊天。不会改为重新上传。"))
+
+        def step(i):
+            if not self.active or epoch is not self.epoch:
+                return
+            if i == len(plan):
+                finish(True)
+                return
+            try:
+                if int(chat.getCurrentAccount()) != account or int(context.getCurrentAccount()) != account:
+                    raise ValueError("account changed")
+                # Recheck actual message, account and restriction flags after preview and before every request.
+                refreshed = []
+                for entry in plan[i]:
+                    latest = self._entry(chat, controller, entry.message)
+                    if (latest is None or latest.key != entry.key or latest.kind != entry.kind
+                            or int(latest.reference.id) != int(entry.reference.id)):
+                        raise ValueError("source changed")
+                    refreshed.append(latest)
+                _, peer = self._target(controller, account, did, plan)
+                req = self._request(peer, refreshed)
+
+                def complete(response, error):
+                    ok = error is None and response is not None
+                    if ok:
+                        try:
+                            controller.processUpdates(cast(jclass(_TL + "Updates"), response), False)
+                        except Exception as exc:
+                            self._log("updates not confirmed locally", exc)
+                            ok = False
+                    if not ok:
+                        self._log("native send rejected or not confirmed")
+                    def continue_ui():
+                        if not self.active or epoch is not self.epoch:
+                            return
+                        if not ok:
+                            finish(False)
+                            return
+                        state["confirmed"] += 1
+                        step(i + 1)
+                    run_on_ui_thread(continue_ui)
+
+                connection.sendRequest(req, _Reply(complete), int(connection.RequestFlagFailOnServerErrors))
+            except Exception as exc:
+                self._log("send preflight failed", exc)
+                finish(False)
+        step(0)
