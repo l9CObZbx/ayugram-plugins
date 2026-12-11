@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Cache First 0.1.2 — Android test preview / 安卓测试预览
+
+- Play complete local video on startup and on a cached quality switch. While the current video uses that file, skip its other variants’ chat manifests and reuse the file for its chat autoplay preview. Show “Playing from cache” after native source selection.
+- 起播或切到完整缓存档时直接读文件。当前视频本地播放时，跳过其其他档位的聊天清单，并让聊天预览复用本地文件。播放器采用本地文件后提示“本地播放”。
+
 ## Cache First 0.1.1 — Android test preview / 安卓测试预览
 
 - Show a short “Cached” toast once per cache-first startup. A verified multi-codec hit uses the player's local direct source at initial selection. Manual quality selection and downloads keep their native paths.

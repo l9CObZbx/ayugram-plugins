@@ -18,6 +18,7 @@ class Obj(types.SimpleNamespace):
 class List(list):
     size = list.__len__
     get = list.__getitem__
+    contains = list.__contains__
 
 
 class Hook:
@@ -33,7 +34,7 @@ def module(name, **attrs):
 files = {}
 bridge = {
     "base_plugin": module("base_plugin", BasePlugin=type("Base", (), {}), MethodHook=Hook),
-    "java": module("java", jclass=lambda name: files[name], jlong=int),
+    "java": module("java", jclass=lambda name: files[name], jint=int, jlong=int),
     "ui.settings": module("ui.settings", Divider=Obj, Text=Obj),
 }
 root = Path(__file__).resolve().parents[1]
@@ -89,25 +90,19 @@ class CacheFirstTests(unittest.TestCase):
             isFile=lambda: path in self.sizes,
             length=lambda: self.sizes[path])
         self.msg = Obj(currentAccount=0, messageOwner=Obj(
-            media=Obj(document=Obj(id=0, dc_id=2), alt_documents=List())))
-        self.callbacks, self.notices = [], []
+            media=Obj(document=Obj(id=0, dc_id=2), alt_documents=List())),
+            getId=lambda: 2, getDialogId=lambda: 1)
+        self.notices = []
         self.language = "zh"
-        sdk = module("android_utils", run_on_ui_thread=lambda fn: self.callbacks.append(fn))
-        self.enterContext(patch.dict(sys.modules, {"android_utils": sdk}))
         files["android.os.Looper"] = Obj(getMainLooper=lambda: Obj(isCurrentThread=lambda: True))
+        files["java.lang.ref.WeakReference"] = lambda player: Obj(get=lambda: player)
         files[p.M + "ApplicationLoader"] = Obj(applicationContext=object())
         files[p.M + "LocaleController"] = Obj(getInstance=lambda: Obj(
             getCurrentLocale=lambda: Obj(getLanguage=lambda: self.language)))
         files["android.widget.Toast"] = Obj(LENGTH_SHORT=0, makeText=lambda ctx, text, duration:
             Obj(show=lambda: self.notices.append((text, duration))))
-        class IdentityMap:
-            def put(self, key, value):
-                self.key = key
-
-            def containsKey(self, key):
-                return self.key is key
-
-        files["java.util.IdentityHashMap"] = IdentityMap
+        self.viewer = Obj(isVisible=lambda: True, getCurrentMessageObject=lambda: self.msg)
+        files[p.VIEWER] = Obj(getInstance=lambda: self.viewer)
         self.plugin = p.CacheFirstPlayback()
         self.plugin.active = self.plugin.direct = True
         self.plugin.counts = Counter()
@@ -124,6 +119,7 @@ class CacheFirstTests(unittest.TestCase):
                         size=100, docId=height,
                         uri=uri("file" if local else "tg", file_path),
                         m3u8uri=None,
+                        manifestDocument=Obj(id=height + 10_000, dc_id=2),
                         refreshed=uri("file", file_path) if refresh else None)
         return Quality(width=height * 2, height=height, uris=List([source]))
 
@@ -156,11 +152,15 @@ class CacheFirstTests(unittest.TestCase):
         mid.uris.append(self.quality(721).uris[0])
         return self.run_hook([mid, self.quality(1080)])
 
-    def select(self, player, quality, start):
+    def select(self, player, choices, quality, start=True):
         player.getCurrentQuality = lambda: quality
+        player.getQualitiesCount = lambda: len(choices)
+        player.getQuality = lambda i: choices[i]
+        self.viewer.getVideoPlayer = lambda: player
         param = Param(start, quality)
         param.thisObject = player
-        p.SelectionHook(self.plugin).before_hooked_method(param)
+        with patch.object(p, "eligible", return_value=True):
+            p.SelectionHook(self.plugin).before_hooked_method(param)
         return param
 
     def manifest(self, player, choices):
@@ -170,57 +170,130 @@ class CacheFirstTests(unittest.TestCase):
             p.ManifestHook(self.plugin).before_hooked_method(param)
         return param
 
-    def test_cached_start_uses_direct_file_once_and_keeps_menu_and_manual_switch(self):
+    def enter_source(self, call, source, result="native-file-source"):
+        param = Param(source, "other", result)
+        param.thisObject = call.thisObject
+        p.LocalSourceHook(self.plugin).after_hooked_method(param)
+
+    def finish(self, call):
+        p.SelectionHook(self.plugin).after_hooked_method(call)
+
+    def test_cached_start_manual_cached_and_explicit_network_selection(self):
         player = Obj()
         hit = self.multi_hit()
         choices, quality = hit.args[0], hit.result
         sources = list(quality.uris)
-        call = self.select(player, quality, Obj(booleanValue=lambda: True))
+        call = self.select(player, choices, quality)
         self.assertEqual(self.manifest(Obj(), choices).writes, 0)
-        self.assertEqual(self.manifest(player, List(choices)).writes, 0)
+        self.assertEqual(self.manifest(player, List([choices[1]])).writes, 0)
         self.assertIsNone(self.manifest(player, choices).result)
-        self.assertEqual(self.manifest(player, choices).writes, 0)
-        p.SelectionHook(self.plugin).after_hooked_method(call)
-        for manual in (choices[1], None, quality):
-            self.select(player, manual, False)
+        self.assertEqual(self.notices, [])
+        self.enter_source(call, sources[0])
+        self.finish(call)
+        self.assertEqual(self.notices, [("本地播放", 0)])
+        for manual in (choices[1], None):
+            self.finish(self.select(player, choices, manual, False))
             self.assertEqual(self.manifest(player, choices).result, "native-hls")
+            self.assertIsNone(self.plugin.local)
+        call = self.select(player, choices, quality, False)
+        self.assertIsNone(self.manifest(player, choices).result)
+        self.enter_source(call, sources[0])
+        self.finish(call)
         self.assertEqual(quality.uris, sources)
         self.assertEqual(len(choices), 2)
-        for fn in self.callbacks:
-            fn()
-        self.assertEqual(self.notices, [("已缓冲", 0)])
+        self.assertEqual(self.notices, [("本地播放", 0), ("本地播放", 0)])
 
-    def test_manual_wrong_selection_expired_or_shrunken_file_use_native(self):
+    def test_shrunken_file_or_unrelated_source_never_shows_notice(self):
         player = Obj()
-        for case in ("manual", "other", "expired", "partial", "returned"):
-            with self.subTest(case=case):
-                hit = self.multi_hit()
-                choices = hit.args[0]
-                if case == "expired":
-                    self.callbacks[-1]()
-                if case == "partial":
-                    self.sizes["720"] -= 1
-                call = self.select(player, choices[1] if case == "other" else hit.result,
-                                   Obj(booleanValue=lambda: case != "manual"))
-                if case == "returned":
-                    p.SelectionHook(self.plugin).after_hooked_method(call)
-                self.assertEqual(self.manifest(player, choices).writes, 0)
+        hit = self.multi_hit()
+        choices, quality = hit.args[0], hit.result
+        call = self.select(player, choices, quality)
+        self.sizes["720"] -= 1
+        self.assertEqual(self.manifest(player, choices).writes, 0)
+        self.enter_source(call, quality.uris[0])
+        self.finish(call)
+        self.sizes["720"] += 1
+        call = self.select(player, choices, quality)
+        self.enter_source(call, choices[1].uris[0])
+        self.finish(call)
+        self.assertEqual(self.notices, [])
+        self.assertIsNone(self.plugin.local)
 
     def test_single_codec_repeat_open_and_notice_failure(self):
         mid = self.quality(720, local=True)
+        choices = [mid, self.quality(1080)]
         self.language = "en"
+        self.assertIs(self.run_hook(choices).result, mid)
         for _ in range(2):
-            self.assertIs(self.run_hook([mid, self.quality(1080)]).result, mid)
-            self.callbacks.pop()()
-        self.assertEqual(self.notices, [("Cached", 0)] * 2)
+            call = self.select(Obj(), choices, mid)
+            self.enter_source(call, mid.uris[0])
+            self.finish(call)
+        self.assertEqual(self.notices, [("Playing from cache", 0)] * 2)
         del files["android.widget.Toast"]
-        hit = self.run_hook([mid, self.quality(1080)])
-        self.callbacks.pop()()
-        self.assertIs(hit.result, mid)
-        with patch.dict(sys.modules, {"android_utils": None}):
-            hit = self.multi_hit()
-        self.assertIs(hit.result, hit.args[0][0])
-        self.assertIsNone(self.plugin.pending)
+        call = self.select(Obj(), choices, mid)
+        self.enter_source(call, mid.uris[0])
+        self.finish(call)
+        self.assertEqual(self.plugin.counts["本地直读"], 3)
+
+    def test_automatic_quality_returns_to_cache_and_skips_when_none(self):
+        choices = [self.quality(720, local=True), self.quality(1080)]
+        player = Obj(getQualitiesCount=lambda: 2, getQuality=lambda i: choices[i])
+        self.viewer.getVideoPlayer = lambda: player
+        for index, expected in ((p.AUTO, 0), (1, 1)):
+            param = Param(index, None)
+            param.thisObject = player
+            with patch.object(p, "eligible", return_value=True):
+                p.AutoQualityHook(self.plugin).before_hooked_method(param)
+            self.assertEqual(param.args[0], expected)
+        self.sizes.clear()
+        param = Param(p.AUTO, None)
+        param.thisObject = player
+        with patch.object(p, "eligible", return_value=True):
+            p.AutoQualityHook(self.plugin).before_hooked_method(param)
+        self.assertEqual(param.args[0], p.AUTO)
+
+    def test_background_requests_only_match_current_message_and_other_variants(self):
+        player = Obj()
+        choices = [self.quality(720, local=True), self.quality(1080)]
+        cached, other = (q.uris[0] for q in choices)
+        call = self.select(player, choices, choices[0])
+        self.enter_source(call, cached)
+        self.finish(call)
+        neighbor = Obj(currentAccount=0, getId=lambda: 3, getDialogId=lambda: 1)
+        other_account = Obj(currentAccount=1, getId=lambda: 2, getDialogId=lambda: 1)
+        loader = Obj()
+        files[p.M + "FileLoader"] = Obj(PRIORITY_NORMAL=1, getInstance=lambda a: loader)
+
+        def request(doc, msg, priority=1, cache_type=0):
+            param = Param(doc, msg)
+            param.args.extend((priority, cache_type))
+            param.thisObject = loader
+            p.ManifestDownloadHook(self.plugin).before_hooked_method(param)
+            return param.writes
+
+        self.assertEqual(request(other.manifestDocument, self.msg), 1)
+        self.assertEqual(request(other.manifestDocument, neighbor), 0)
+        self.assertEqual(request(other.manifestDocument, other_account), 0)
+        self.assertEqual(request(cached.manifestDocument, self.msg), 0)
+        self.assertEqual(request(other.manifestDocument, self.msg, 0, 10), 0)
+        self.assertEqual(request(other.document, self.msg), 0)
+        files[p.M + "ImageLoader"] = Obj(AUTOPLAY_FILTER="g", AUTOPLAY_FILTER_NONLOOP="gl")
+        files[p.M + "ImageLocation"] = Obj(getForVideoPath=lambda path: "local:" + path)
+
+        def preview(doc, msg, image_filter="g"):
+            media = Obj(document=doc)
+            param = Param(media, image_filter)
+            param.args.extend([None] * 7 + [msg, 0])
+            p.PreviewHook(self.plugin).before_hooked_method(param)
+            return param.args[0]
+
+        self.assertEqual(preview(other.document, self.msg), "local:720")
+        self.assertIs(preview(other.document, neighbor).document, other.document)
+        self.assertIs(preview(other.document, self.msg, "manual").document, other.document)
+        self.assertIs(preview(cached.document, self.msg).document, cached.document)
+        self.viewer.isVisible = lambda: False
+        self.assertEqual(request(other.manifestDocument, self.msg), 0)
+        self.assertIsNone(self.plugin.local)
 
     def test_load_registers_only_exact_player_overloads_and_unloads(self):
         array, quality = "java.util.ArrayList", p.P + "$Quality"
@@ -234,42 +307,57 @@ class CacheFirstTests(unittest.TestCase):
             method("getSavedQuality", (array, p.M + "MessageObject"), quality, 9),
             method("setSelectedQuality", ("boolean", quality), "void", 2),
             method("makeManifest", (array,), "android.net.Uri", 1),
+            method("mediaSourceFromUri", (p.P + "$VideoUri", "java.lang.String"),
+                   "androidx.media3.exoplayer.source.MediaSource", 2),
             method("setSelectedQuality", ("int",), "void", 1),
         ]
+        location, string = p.M + "ImageLocation", "java.lang.String"
+        download = method("loadFile", (p.TL + "Document", "java.lang.Object", "int", "int"),
+                          "void", 1)
+        preview = method("setImage", (location, string, location, string, location, string,
+                                      "android.graphics.drawable.Drawable", "long", string,
+                                      "java.lang.Object", "int"), "void", 1)
         files[p.P] = Obj(getClass=lambda: Obj(getDeclaredMethods=lambda: methods))
+        files[p.M + "FileLoader"] = Obj(getClass=lambda: Obj(getDeclaredMethods=lambda: [download]))
+        files[p.M + "ImageReceiver"] = Obj(getClass=lambda: Obj(getDeclaredMethods=lambda: [preview]))
         for private_available in (True, False):
             plugin = p.CacheFirstPlayback()
             installed, removed, hooks = [], [], {}
             def install(member, hook):
                 if member is methods[1] and not private_available:
                     return None
-                hooks[member.getName()] = hook
+                hooks[type(hook).__name__] = hook
                 installed.append(member)
                 return member
             plugin.hook_method, plugin.unhook_method = install, removed.append
             plugin.on_plugin_load()
             self.assertTrue(plugin.active)
             self.assertEqual(plugin.direct, private_available)
-            self.assertEqual(installed, methods[:3] if private_available else methods[:1])
+            self.assertEqual(installed, methods + [download, preview] if private_available else methods[:1])
             # Follow PhotoViewer's getSavedQuality -> preparePlayer -> initial selection chain.
             choices = List([self.quality(720, local=True), self.quality(1080)])
             choices[0].uris.append(self.quality(721).uris[0])
-            player = Obj(getCurrentQuality=lambda: choices[0])
+            player = Obj(getCurrentQuality=lambda: choices[0], getQualitiesCount=lambda: 2,
+                         getQuality=lambda i: choices[i])
+            self.viewer.getVideoPlayer = lambda: player
             hit = Param(choices, self.msg)
             self.ordinary_message()
-            hooks["getSavedQuality"].after_hooked_method(hit)
+            hooks["StartupHook"].after_hooked_method(hit)
             self.assertIs(hit.result, choices[0])
             if private_available:
                 select = Param(True, hit.result)
                 select.thisObject = player
-                hooks["setSelectedQuality"].before_hooked_method(select)
+                hooks["SelectionHook"].before_hooked_method(select)
                 manifest = Param(choices, None, "native-hls")
                 manifest.thisObject = player
-                hooks["makeManifest"].before_hooked_method(manifest)
+                hooks["ManifestHook"].before_hooked_method(manifest)
                 self.assertIsNone(manifest.result)
-                hooks["setSelectedQuality"].after_hooked_method(select)
-            self.callbacks.pop()()
-            self.assertEqual(self.notices.pop(), ("已缓冲", 0))
+                source = Param(choices[0].uris[0], "other", "native-file-source")
+                source.thisObject = player
+                hooks["LocalSourceHook"].after_hooked_method(source)
+                hooks["SelectionHook"].after_hooked_method(select)
+                self.assertEqual(self.notices.pop(), ("本地播放", 0))
+            self.assertEqual(self.notices, [])
             plugin.on_plugin_unload()
             self.assertEqual(removed, installed[::-1])
 
@@ -290,7 +378,7 @@ class CacheFirstTests(unittest.TestCase):
         self.assertEqual(result.writes, 0)
         self.assertIs(low.uris[0].uri, original)
         self.assertIsNone(low.uris[0].m3u8uri)
-        self.assertEqual(self.callbacks, [])
+        self.assertEqual(self.notices, [])
 
     def test_refresh_complete_is_used_only_for_winner(self):
         low = self.quality(480, refresh=True)
@@ -307,9 +395,9 @@ class CacheFirstTests(unittest.TestCase):
         hit = self.run_hook(choices, choices[1])
         self.assertEqual(hit.writes, 0)
         player = Obj()
-        self.select(player, choices[1], True)
+        self.select(player, choices, choices[1])
         self.assertEqual(self.manifest(player, hit.args[0]).writes, 0)
-        self.assertEqual(self.callbacks, [])
+        self.assertEqual(self.notices, [])
 
     def test_protected_or_inactive_preserves_native(self):
         low = self.quality(480, local=True)

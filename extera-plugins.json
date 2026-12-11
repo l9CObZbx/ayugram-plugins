@@ -6,15 +6,15 @@
     {
       "id": "ayu_cache_first_playback",
       "name": "缓存优先播放 · Cache First",
-      "description": "优先完整缓存的最高画质，不干预手动切档 / Prefer the highest complete cached quality at startup.",
+      "description": "完整缓存直接播放，跳过这条视频的其他画质预览请求 / Play complete cached video directly.",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "category": [
         "media"
       ],
       "file": "plugins/ayu_cache_first_playback.plugin",
-      "sha256": "b872be065c02feb6a98250f2568810f4b2c53f7ee9402cfaabee4b5566ca2cf0",
-      "size": 12865
+      "sha256": "aaf705f54af1c9361a5f954618cbadede205d330868b5bf0c66a8d48ff678815",
+      "size": 19038
     },
     {
       "id": "ayu_batch_download",
