@@ -4,6 +4,19 @@
   "description": "Independent media tools for AyuGram Android",
   "plugins": [
     {
+      "id": "ayu_cache_first_playback",
+      "name": "缓存优先播放 · Cache First",
+      "description": "优先完整缓存的最高画质，不干预手动切档 / Prefer the highest complete cached quality at startup.",
+      "author": "ayugram-plugins contributors",
+      "version": "0.1.0",
+      "category": [
+        "media"
+      ],
+      "file": "plugins/ayu_cache_first_playback.plugin",
+      "sha256": "42dd287d4feed1e3c95570207aee21398ec6608a91540d85dfe10bb2d3f81dea",
+      "size": 8687
+    },
+    {
       "id": "ayu_cached_fullscreen_quality",
       "name": "Cached fullscreen quality · 全屏缓存画质",
       "description": "Experimental: prefer the highest complete local video quality / 实验功能：首次播放优先最高完整缓存画质",
