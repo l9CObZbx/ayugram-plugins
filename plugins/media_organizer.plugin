@@ -3,7 +3,7 @@ __id__ = "media_organizer"
 __name__ = "Media Organizer"
 __description__ = "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.8"
+__version__ = "0.1.9"
 __category__ = ["chats", "tools"]
 
 from dataclasses import dataclass
@@ -109,6 +109,40 @@ def _editor_plan(entries, limit, boundaries):
             run = []
         run.append(entry)
     return tuple(groups) + _plan(run, limit)
+
+
+def _original_groups(entries):
+    ordered = _original_order(entries)
+    return _editor_plan(ordered, _MAX_ALBUM, _original_breaks(ordered))
+
+
+def _grid_move(groups, source, target):
+    """Preview an insertion gap in pre-move coordinates. None rejects the drop."""
+    if source is None or target is None:
+        return None
+    sg, si = source
+    tg, gap = target
+    if not (0 <= sg < len(groups) and 0 <= si < len(groups[sg]) and 0 <= tg <= len(groups)):
+        return None
+    destination = groups[tg] if tg < len(groups) else ()
+    if not 0 <= gap <= len(destination):
+        return None
+    item = groups[sg][si]
+    if sg != tg and len(_plan(destination + (item,), _MAX_ALBUM)) != 1:
+        return None
+    result = list(groups)
+    result[sg] = groups[sg][:si] + groups[sg][si + 1:]
+    if tg == len(groups):
+        result.append((item,))
+    else:
+        gap -= int(sg == tg and si < gap)
+        result[tg] = result[tg][:gap] + (item,) + result[tg][gap:]
+    return tuple(group for group in result if group)
+
+
+def _grid_dimensions(width, minimum, gutter):
+    columns = max(2, min(4, (width + gutter) // (minimum + gutter)))
+    return columns, max(1, (width - gutter * (columns - 1)) // columns)
 
 
 def _sort(entries, field, desc=False):
@@ -250,6 +284,27 @@ class _Drop(dynamic_proxy(jclass("android.view.View$OnDragListener"))):
 
     def onDrag(self, view, event):
         return self.function(view, event)
+
+
+class _Layout(dynamic_proxy(jclass("android.view.View$OnLayoutChangeListener"))):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def onLayoutChange(self, view, left, top, right, bottom, old_left, old_top, old_right, old_bottom):
+        self.callback(view, left, top, right, bottom)
+
+
+class _Attach(dynamic_proxy(jclass("android.view.View$OnAttachStateChangeListener"))):
+    def __init__(self, detach):
+        super().__init__()
+        self.detach = detach
+
+    def onViewAttachedToWindow(self, view):
+        pass
+
+    def onViewDetachedFromWindow(self, view):
+        self.detach(view)
 
 
 class _DestinationError(ValueError):
@@ -726,19 +781,19 @@ class MediaOrganizer(BasePlugin):
         view.setAspectFit(bool(preview))
         thumb = None
         cap = 640 if preview else 320
-        icon = int(jclass("android.R$drawable").ic_menu_gallery)
-        if not getattr(entry.media, "spoiler", False):
+        icons = jclass("android.R$drawable")
+        icon = int(icons.ic_menu_gallery if entry.kind in ("photo", "video") else icons.ic_menu_agenda)
+        if not getattr(entry.media, "spoiler", True):
             ref = entry.media.photo if entry.kind == "photo" else entry.media.document
             sizes = ref.sizes if entry.kind == "photo" else ref.thumbs
             if sizes is not None:
-                # Use the largest small thumbnail already offered by the server, including
-                # stripped thumbnails (which may have unset dimensions).
-                chosen, best = None, -1
-                for i in range(int(sizes.size())):
-                    candidate = sizes.get(i)
-                    side = max(int(candidate.w), int(candidate.h))
-                    if side <= cap and side > best:
-                        chosen, best = candidate, side
+                candidates = [sizes.get(i) for i in range(int(sizes.size()))]
+                measured = [(max(int(size.w), int(size.h)), size) for size in candidates]
+                if entry.kind == "photo":
+                    # Even a small photo can have a single full-size rendition.
+                    cap = min(cap, max((side for side, _ in measured), default=0) - 1)
+                chosen = max(((side, size) for side, size in measured if 0 < side <= cap),
+                             key=lambda pair: pair[0], default=(0, None))[1]
                 if chosen is not None:
                     if entry.kind == "photo":
                         thumb = self.classes["Location"].getForPhoto(chosen, ref)
@@ -751,16 +806,24 @@ class MediaOrganizer(BasePlugin):
             view.setImageResource(icon)
         return view
 
-    def _show_thumbnail(self, chat, account, entry):
+    def _show_thumbnail(self, chat, account, entry, actions):
         try:
             builder = self._builder(chat)
             builder.set_title(entry.name)
             panel = LinearLayout(chat.getParentActivity())
             panel.setOrientation(1)
-            panel.addView(self._thumbnail(panel.getContext(), account, entry, True),
-                          LinearLayout.LayoutParams(-1, self._dp(230)))
+            try:
+                image = self._thumbnail(panel.getContext(), account, entry, True)
+            except Exception:
+                image = self._label(panel.getContext(), chat, self._t("No preview", "无预览"))
+            panel.addView(image, LinearLayout.LayoutParams(-1, self._dp(230)))
+            amount = f"{entry.size / 1048576:.2f} MiB" if entry.size else self._t("Unknown size", "大小未知")
+            if entry.kind == "video" and entry.duration:
+                amount += f" · {entry.duration // 60}:{entry.duration % 60:02d}"
+            panel.addView(self._label(panel.getContext(), chat, amount, 13))
             builder.set_view(panel)
-            builder.set_positive_button(self._t("Close", "关闭"), None)
+            builder.set_negative_button(self._t("Close", "关闭"), None)
+            builder.set_positive_button(self._t("Actions…", "操作…"), lambda *_: actions())
             self._shown(builder)
         except Exception as exc:
             self._log("thumbnail preview unavailable", exc)
@@ -769,200 +832,316 @@ class MediaOrganizer(BasePlugin):
         ctx = chat.getParentActivity()
         if ctx is None:
             return
-        state = {"limit": 10, "breaks": _original_breaks(entries), "drag": None}
+        groups = _original_groups(entries)
         epoch = self.epoch
+        t, dp = self._t, self._dp
+        Frame = jclass("android.widget.FrameLayout")
+        theme = self.classes["Theme"]
+        accent = theme.getColor(theme.key_dialogTextBlue2, chat.getResourceProvider())
         wrap = LinearLayout(ctx)
         wrap.setOrientation(1)
-        wrap.setPadding(self._dp(12), 0, self._dp(12), 0)
-        toolbar = LinearLayout(ctx)
-        wrap.addView(toolbar)
-        info = self._label(ctx, chat, "")
-        info.setPadding(self._dp(5), self._dp(3), self._dp(5), self._dp(8))
-        wrap.addView(info)
-        if skip_details:
-            self._button(wrap, chat, self._t("Why items were excluded", "查看排除原因"),
-                         lambda: self._alert(chat, "\n".join(skip_details)))
+        wrap.setPadding(dp(10), 0, dp(10), 0)
+        bar = LinearLayout(ctx)
+        bar.setGravity(16)
+        wrap.addView(bar)
+        info = self._label(ctx, chat, "", 13)
+        bar.addView(info, LinearLayout.LayoutParams(0, -2, 1.0))
         scroll = ScrollView(ctx)
-        screen_dp = int(ctx.getResources().getConfiguration().screenHeightDp)
-        wrap.addView(scroll, LinearLayout.LayoutParams(-1, self._dp(max(140, min(520, screen_dp - 240)))))
+        scroll.setVerticalScrollBarEnabled(False)
+        screen = int(ctx.getResources().getConfiguration().screenHeightDp)
+        wrap.addView(scroll, LinearLayout.LayoutParams(-1, dp(max(96, min(540, screen - 220)))))
         listing = LinearLayout(ctx)
         listing.setOrientation(1)
-        scroll.addView(listing)
+        scroll.addView(listing, LinearLayout.LayoutParams(-1, -2))
+        width = 0
+        targets = []
+        source = highlight = pointer = None
+        drag_token = None
+        closed = scrolling = False
+        gutter = dp(3)
 
-        def plan():
-            return _editor_plan(entries, state["limit"], state["breaks"])
+        def live():
+            return not closed and self.active and self.epoch is epoch
 
-        def toggle_boundary(index):
-            if not self.active or self.epoch is not epoch or index < 1:
-                return
-            breaks = {chunk[0].key for chunk in plan()[1:]}
-            key = entries[index].key
-            if key in breaks:
-                breaks.remove(key)
-            else:
-                breaks.add(key)
-            state["limit"], state["breaks"] = 10, breaks
-            render()
-
-        def render():
-            if not self.active or self.epoch is not epoch:
-                return
-            chunks = plan()
-            detail = self._t(f"{len(entries)} items · {len(chunks)} groups",
-                             f"{len(entries)} 项 · {len(chunks)} 组")
-            if skipped:
-                detail += self._t(f" · {skipped} excluded", f" · 已排除 {skipped} 项")
-            info.setText(detail)
-            listing.removeAllViews()
-            i = 0
-            for group_idx, chunk in enumerate(chunks, 1):
-                start = i
-                same_album = all(_original_key(entry) == _original_key(chunk[0]) for entry in chunk)
-                tag = (self._t("Original album", "原相册") if chunk[0].source_group
-                       else self._t("Original message", "原消息")) if same_album else ""
-                header = LinearLayout(ctx)
-                header.setGravity(16)
-                caption = self._t(f"Group {group_idx} • {len(chunk)} items", f"第 {group_idx} 组 · {len(chunk)} 项")
-                caption += f" · {tag}" if tag else ""
-                title = self._label(ctx, chat, caption, 14)
-                title.setPadding(self._dp(6), self._dp(9), 0, self._dp(6))
-                title.setTypeface(None, 1)
-                header.addView(title, LinearLayout.LayoutParams(0, -2, 1.0))
-                if start and len(chunks[group_idx - 2]) + len(chunk) <= _MAX_ALBUM and len(
-                        _plan(chunks[group_idx - 2] + chunk, _MAX_ALBUM)) == 1:
-                    self._button(header, chat, self._t("Join above", "并入上一组"),
-                                 lambda index=start: toggle_boundary(index))
-                listing.addView(header)
-                for row, entry in enumerate(chunk):
-                    index = i
-                    i += 1
-                    item = LinearLayout(ctx)
-                    item.setGravity(16)
-                    item.setPadding(self._dp(4), self._dp(4), 0, self._dp(4))
-                    listing.addView(item)
-                    try:
-                        thumb = self._thumbnail(ctx, account, entry)
-                        if not getattr(entry.media, "spoiler", False):
-                            thumb.setOnClickListener(OnClickListener(
-                                lambda _, current=entry: self._show_thumbnail(chat, account, current)))
-                    except Exception as exc:
-                        self._log("thumbnail unavailable", exc)
-                        thumb = self._label(ctx, chat, self._t("No preview", "无预览"), 12)
-                    item.addView(thumb, LinearLayout.LayoutParams(self._dp(80), self._dp(80)))
-                    amount = f"{entry.size / 1048576:.2f} MiB" if entry.size else self._t("Unknown size", "大小未知")
-                    duration = f" · {entry.duration // 60}:{entry.duration % 60:02d}" if entry.duration else ""
-                    details = LinearLayout(ctx)
-                    details.setOrientation(1)
-                    details.setPadding(self._dp(8), 0, 0, 0)
-                    item.addView(details, LinearLayout.LayoutParams(0, -2, 1.0))
-                    label = self._label(ctx, chat, f"{index + 1}. {entry.name}\n{amount}{duration}", 13)
-                    label.setMaxLines(3)
-                    details.addView(label)
-                    if row:
-                        self._button(details, chat, self._t("Split here", "从这里分组"),
-                                     lambda pos=index: toggle_boundary(pos))
-                    controls = LinearLayout(ctx)
-                    item.addView(controls)
-                    self._button(controls, chat, "↑", lambda pos=index: shift(pos, pos - 1)).setContentDescription(self._t("Move up", "上移"))
-                    self._button(controls, chat, "↓", lambda pos=index: shift(pos, pos + 1)).setContentDescription(self._t("Move down", "下移"))
-                    self._button(controls, chat, "×", lambda pos=index: remove(pos)).setContentDescription(self._t("Remove", "移除"))
-                    for drag_handle in (label, thumb):
-                        drag_handle.setOnLongClickListener(OnLongClickListener(lambda view, pos=index: start_drag(view, pos)))
-                    item.setOnDragListener(_Drop(lambda view, event, pos=index: drop(view, event, pos)))
-
-        def shift(index, end):
-            if not self.active or self.epoch is not epoch:
-                return
-            saved = state["breaks"]
-            positions = [i for i, entry in enumerate(entries) if saved is not None and entry.key in saved]
-            if _move(entries, index, end):
-                if saved is not None:
-                    state["breaks"] = {entries[i].key for i in positions}
-                render()
-
-        def remove(index):
-            if self.active and self.epoch is epoch and 0 <= index < len(entries):
-                removed = entries.pop(index)
-                boundaries = state["breaks"]
-                if boundaries is not None and removed.key in boundaries:
-                    boundaries.discard(removed.key)
-                    if 0 < index < len(entries):
-                        boundaries.add(entries[index].key)
-                render()
-
-        def start_drag(view, index):
-            if not self.active or self.epoch is not epoch or int(Build.VERSION.SDK_INT) < 24:
-                return False
-            state["drag"] = index
-            started = view.startDragAndDrop(ClipData.newPlainText("", ""), View.DragShadowBuilder(view), None, 0)
-            if not started:
-                state["drag"] = None
-            return bool(started)
-
-        def drop(view, event, index):
-            source = state["drag"]
-            if not self.active or self.epoch is not epoch or source is None:
-                return False
-            action = event.getAction()
-            if action == DragEvent.ACTION_DROP:
-                state["drag"] = None
-                run_on_ui_thread(lambda: shift(source, index))
-            elif action == DragEvent.ACTION_DRAG_ENDED:
-                state["drag"] = None
-            return True
+        def summary():
+            n = sum(map(len, groups))
+            label = t(f"{n} items · {len(groups)} groups", f"{n} 项 · {len(groups)} 组")
+            return label + (t(f" · {skipped} excluded", f" · 已排除 {skipped} 项") if skipped else "")
 
         def options(title, labels, pick):
-            builder = self._builder(chat)
-            builder.set_title(title)
-            builder.set_items(labels, lambda _, i: pick(int(i)))
-            builder.set_negative_button(self._t("Cancel", "取消"), None)
-            self._shown(builder)
+            if live():
+                builder = self._builder(chat)
+                builder.set_title(title)
+                builder.set_items(labels, lambda _, i: pick(int(i)) if live() else None)
+                builder.set_negative_button(t("Cancel", "取消"), None)
+                self._shown(builder)
 
-        def choose_sort():
-            fields = ("name", "size", "duration", "date")
-            names = [self._t("Name", "文件名"), self._t("Size", "大小"), self._t("Video duration", "视频时长"), self._t("Message date", "发送时间")]
-            def choose(i):
-                if state["breaks"] is None:
-                    entries[:] = _sort(entries, fields[i // 2], bool(i % 2))
-                else:
-                    groups = [_sort(chunk, fields[i // 2], bool(i % 2)) for chunk in plan()]
-                    entries[:] = [entry for chunk in groups for entry in chunk]
-                    state["breaks"] = {chunk[0].key for chunk in groups[1:]}
+        def update(new_groups):
+            nonlocal groups
+            if live() and new_groups is not None:
+                groups = new_groups
                 render()
-            options(self._t("Sort media", "排序媒体"),
-                    [f"{name} {arrow}" for name in names for arrow in ("↑", "↓")], choose)
 
-        def choose_limit():
-            def choose(i):
+        def move_menu(pos):
+            dests = []
+            labels = []
+            for gi, group in enumerate(groups):
+                if _grid_move(groups, pos, (gi, 0)) is None:
+                    continue
+                for gap in range(len(group) + 1):
+                    dest = (gi, gap)
+                    if gi == pos[0] and gap in (pos[1], pos[1] + 1):
+                        continue
+                    slot = gap + 1 - int(gi == pos[0] and pos[1] < gap)
+                    labels.append(t(f"Group {gi+1} · position {slot}", f"第 {gi+1} 组 · 第 {slot} 项"))
+                    dests.append(dest)
+            labels.append(t("New group", "新建组"))
+            dests.append((len(groups), 0))
+            options(t("Move to…", "移至…"), labels, lambda i: update(_grid_move(groups, pos, dests[i])))
+
+        def item_actions(pos):
+            gi, idx = pos
+            group = groups[gi]
+            def select(i):
                 if i == 0:
-                    entries[:] = _original_order(entries)
-                    state["limit"], state["breaks"] = 10, _original_breaks(entries)
+                    move_menu(pos)
                 else:
-                    state["limit"], state["breaks"] = i, None
-                render()
-            options(self._t("Items per group", "每组数量"), [self._t("Restore original groups", "恢复原分组"),
-                    self._t("1 (split into singles)", "1（拆成单条）")] +
-                    [str(i) for i in range(2, 11)], choose)
+                    remaining = group[:idx] + group[idx+1:]
+                    update(groups[:gi] + ((remaining,) if remaining else ()) + groups[gi+1:])
+            options(group[idx].name, [t("Move / split…", "移动 / 拆组…"), t("Remove", "移除")], select)
 
-        def reverse():
-            if state["breaks"] is None:
-                entries.reverse()
+        def preview(pos):
+            if live():
+                entry = groups[pos[0]][pos[1]]
+                self._show_thumbnail(chat, account, entry, lambda: item_actions(pos))
+
+        def more():
+            def select(i):
+                if i == 0:
+                    fields = ("name", "size", "duration", "date")
+                    names = (t("Name", "文件名"), t("Size", "大小"), t("Duration", "时长"), t("Date", "时间"))
+                    options(t("Sort within groups", "组内排序"),
+                            [f"{name} {arrow}" for name in names for arrow in ("↑", "↓")],
+                            lambda n: update(tuple(tuple(_sort(g, fields[n//2], bool(n%2))) for g in groups)))
+                elif i == 1:
+                    update(tuple(g[::-1] for g in reversed(groups)))
+                elif i == 2:
+                    ordered = tuple(e for group in groups for e in group)
+                    options(t("Maximum items per group", "每组最多几项"),
+                            [t("1 (split into singles)", "1（拆成单条）")] +
+                            [str(n) for n in range(2, _MAX_ALBUM + 1)],
+                            lambda n: update(_plan(ordered, n + 1)))
+                elif i == 3:
+                    update(_original_groups(e for group in groups for e in group))
+                else:
+                    self._alert(chat, "\n".join(skip_details))
+            labels = [t("Sort within groups", "组内排序"), t("Reverse order", "反转顺序"),
+                      t("Regroup by size", "按数量分组"), t("Restore original groups", "恢复原分组")]
+            if skip_details:
+                labels.append(t("Excluded items", "排除原因"))
+            options(t("More", "更多"), labels, select)
+
+        def clear_mark():
+            nonlocal highlight
+            if highlight is not None:
+                highlight.setVisibility(View.INVISIBLE)
+                highlight = None
+
+        def finish():
+            nonlocal source, drag_token, pointer, scrolling
+            clear_mark()
+            source = drag_token = pointer = None
+            scrolling = False
+            info.setText(summary())
+
+        def start(view, pos):
+            nonlocal source, drag_token
+            if not live():
+                return False
+            source, drag_token = pos, object()
+            try:
+                method = view.startDragAndDrop if int(Build.VERSION.SDK_INT) >= 24 else view.startDrag
+                if method(ClipData.newPlainText("", ""), View.DragShadowBuilder(view), None, 0):
+                    return True
+            except Exception as exc:
+                self._log("drag unavailable", exc)
+            finish()
+            return False
+
+        def hit(x, y):
+            y += scroll.getScrollY()
+            for view, row, marker, gi, idx in targets:
+                top = view.getTop() + (row.getTop() if row is not None else 0)
+                if not top <= y < top + view.getHeight():
+                    continue
+                left = view.getLeft()
+                if left <= x < left + view.getWidth():
+                    after = row is not None and x - left >= view.getWidth() / 2
+                    return marker, (gi, idx + int(after)), after
+            return None
+
+        def locate():
+            nonlocal highlight
+            clear_mark()
+            target = hit(*pointer) if pointer else None
+            if target is None:
+                info.setText(summary())
+                return None
+            marker, dest, after = target
+            proposal = _grid_move(groups, source, dest)
+            if proposal is None:
+                info.setText(t("Group full or incompatible type", "组已满或类型不兼容"))
+                return None
+            params = marker.getLayoutParams()
+            params.gravity = 5 if after else 3
+            marker.setLayoutParams(params)
+            marker.setVisibility(View.VISIBLE)
+            highlight = marker
+            gi, gap = dest
+            group_no = gi + 1 - int(source[0] < gi and len(groups[source[0]]) == 1)
+            slot = gap + 1 - int(source[0] == gi and source[1] < gap)
+            info.setText(t(f"Group {group_no} · position {slot}", f"第 {group_no} 组 · 第 {slot} 项"))
+            return proposal
+
+        def edge():
+            if pointer is None:
+                return 0
+            y = pointer[1]
+            return -1 if y < dp(32) else int(y > scroll.getHeight() - dp(32))
+
+        def tick(token):
+            nonlocal scrolling
+            if token is not drag_token or not live():
+                return
+            direction = edge()
+            if direction and scroll.canScrollVertically(direction):
+                scroll.scrollBy(0, direction * dp(12))
+                locate()
+                run_on_ui_thread(lambda: tick(token), 32)
             else:
-                groups = [tuple(reversed(chunk)) for chunk in reversed(plan())]
-                entries[:] = [entry for chunk in groups for entry in chunk]
-                state["breaks"] = {chunk[0].key for chunk in groups[1:]}
-            render()
+                scrolling = False
 
-        self._button(toolbar, chat, self._t("Sort", "排序"), choose_sort, True)
-        self._button(toolbar, chat, self._t("Reverse", "反转"), reverse, True)
-        self._button(toolbar, chat, self._t("Group size", "分组数量"), choose_limit, True)
+        def drag(view, event):
+            nonlocal pointer, scrolling
+            if source is None or not live():
+                return False
+            action = event.getAction()
+            if action in (DragEvent.ACTION_DRAG_LOCATION, DragEvent.ACTION_DROP):
+                pointer = (event.getX(), event.getY())
+                proposal = locate()
+                if action == DragEvent.ACTION_DROP:
+                    finish()
+                    if proposal is not None:
+                        update(proposal)
+                        return True
+                    return False
+                if edge() and not scrolling:
+                    scrolling = True
+                    tick(drag_token)
+            elif action == DragEvent.ACTION_DRAG_EXITED:
+                pointer = None
+                clear_mark()
+                info.setText(summary())
+            elif action == DragEvent.ACTION_DRAG_ENDED:
+                finish()
+            return True
+
+        def mark(frame, row, gi, idx):
+            marker = View(ctx)
+            marker.setBackgroundColor(accent)
+            marker.setVisibility(View.INVISIBLE)
+            frame.addView(marker, Frame.LayoutParams(dp(4) if row is not None else -1,
+                                                     -1 if row is not None else dp(3)))
+            targets.append((frame, row, marker, gi, idx))
+
+        def strip(text, gi, idx):
+            frame = Frame(ctx)
+            label = self._label(ctx, chat, text, 13, button=True)
+            frame.addView(label)
+            listing.addView(frame, LinearLayout.LayoutParams(-1, -2))
+            mark(frame, None, gi, idx)
+
+        def tile(row, gi, idx, entry, side, column):
+            pos = (gi, idx)
+            cell = Frame(ctx)
+            params = LinearLayout.LayoutParams(side, side)
+            params.setMargins(gutter if column else 0, 0, 0, 0)
+            row.addView(cell, params)
+            try:
+                thumb = self._thumbnail(ctx, account, entry)
+                cell.addView(thumb, Frame.LayoutParams(-1, -1))
+            except Exception as exc:
+                self._log("thumbnail unavailable", exc)
+                cell.addView(self._label(ctx, chat, t("No preview", "无预览"), 12))
+            if entry.kind != "photo":
+                video = entry.kind == "video"
+                text = f"{entry.duration//60}:{entry.duration%60:02d}" if video else entry.name[:22]
+                badge = self._label(ctx, chat, text, 11)
+                badge.setMaxLines(1)
+                badge.setPadding(dp(3), 0, dp(3), 0)
+                badge.setTextColor(theme.getColor(theme.key_chat_mediaTimeText, chat.getResourceProvider()))
+                badge.setBackgroundColor(theme.getColor(theme.key_chat_mediaTimeBackground, chat.getResourceProvider()))
+                cell.addView(badge, Frame.LayoutParams(-2 if video else -1, -2, 85))
+            cell.setContentDescription(entry.name)
+            cell.setOnClickListener(OnClickListener(lambda _: preview(pos)))
+            cell.setOnLongClickListener(OnLongClickListener(lambda v: start(v, pos)))
+            mark(cell, row, gi, idx)
+
+        def render():
+            if not live() or width <= 0:
+                return
+            finish()
+            targets.clear()
+            listing.removeAllViews()
+            columns, side = _grid_dimensions(width, dp(48), gutter)
+            for gi, group in enumerate(groups):
+                title = t(f"Group {gi+1} · {len(group)} items", f"第 {gi+1} 组 · {len(group)} 项")
+                header = self._label(ctx, chat, title)
+                header.setPadding(0, dp(6), 0, dp(4))
+                listing.addView(header)
+                for idx, entry in enumerate(group):
+                    column = idx % columns
+                    if not column:
+                        row = LinearLayout(ctx)
+                        row.setLayoutDirection(View.LAYOUT_DIRECTION_LTR)
+                        params = LinearLayout.LayoutParams(-1, side)
+                        params.setMargins(0, gutter, 0, 0)
+                        listing.addView(row, params)
+                    tile(row, gi, idx, entry, side, column)
+                strip(t("Drop at end of group", "拖到组末尾"), gi, len(group))
+            strip(t("Drop here to create a group", "拖到这里新建组"), len(groups), 0)
+
+        def resize(view, left, top, right, bottom):
+            nonlocal width
+            measured = right - left - view.getPaddingLeft() - view.getPaddingRight()
+            if live() and measured > 0 and width != measured:
+                width = measured
+                run_on_ui_thread(render)
+
+        def detach(view):
+            nonlocal closed
+            closed = True
+            finish()
+            targets.clear()
+            scroll.setOnDragListener(None)
+            listing.removeOnLayoutChangeListener(layout)
+            wrap.removeOnAttachStateChangeListener(attachment)
+            listing.removeAllViews()
+
+        layout, attachment = _Layout(resize), _Attach(detach)
+        listing.addOnLayoutChangeListener(layout)
+        wrap.addOnAttachStateChangeListener(attachment)
+        scroll.setOnDragListener(_Drop(drag))
+        info.setText(summary())
+        self._button(bar, chat, t("More", "更多"), more)
         builder = self._builder(chat)
-        builder.set_title(self._t("Organize media", "整理媒体"))
+        builder.set_title(t("Organize media", "整理媒体"))
         builder.set_view(wrap)
-        builder.set_negative_button(self._t("Cancel", "取消"), None)
-        builder.set_positive_button(self._t("Share to…", "分享至…"), lambda *_: run_on_ui_thread(
-            lambda: self._destinations(chat, account, plan(), epoch), 80))
-        render()
+        builder.set_negative_button(t("Cancel", "取消"), None)
+        def share(*_):
+            snapshot = groups
+            run_on_ui_thread(lambda: self._destinations(chat, account, snapshot, epoch), 80)
+        builder.set_positive_button(t("Share to…", "分享至…"), share)
         self._shown(builder)
 
     def _destinations(self, chat, account, plan, epoch):

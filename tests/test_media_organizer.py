@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "plugins/media_organizer.plugin"
 TREE = ast.parse(SOURCE.read_text(encoding="utf-8"), str(SOURCE))
-NATIVE_ONLY = {"_Hook", "_Drop", "_Chooser", "_Reply"}
+NATIVE_ONLY = {"_Hook", "_Drop", "_Layout", "_Attach", "_Chooser", "_Reply"}
 fixture = {"BasePlugin": object, "Long": int, "__name__": __name__}
 # Keep every production method and pure helper. Skip imports/proxy types unavailable on CPython.
 safe = [
@@ -88,6 +88,41 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual([i.key[1] for i in items], [2, 3, 1])
         del items[1]
         self.assertEqual([i.key[1] for i in items], [2, 1])
+
+
+class GridPlanTest(unittest.TestCase):
+    def test_transactional_insert_append_and_split(self):
+        a, b, c, d = [item(i, source_group=1 if i < 2 else 2) for i in range(4)]
+        original = fixture["_original_groups"]([d, b, a, c])
+        self.assertEqual(original, ((a, b), (c, d)))
+        move = fixture["_grid_move"]
+        self.assertEqual(move(original, (0, 0), (0, 2)), ((b, a), (c, d)))
+        self.assertEqual(move(original, (1, 0), (0, 1)), ((a, c, b), (d,)))
+        self.assertEqual(move(original, (0, 1), (1, 2)), ((a,), (c, d, b)))
+        split = move(original, (0, 0), (2, 0))
+        self.assertEqual(split, ((b,), (c, d), (a,)))
+        self.assertEqual(move(split, (0, 0), (1, 0)), ((b, c, d), (a,)))
+        for target in (None, (-1, 0), (1, -1), (2, 1), (3, 0)):
+            self.assertIsNone(move(original, (0, 1), target))
+        self.assertEqual(original, ((a, b), (c, d)))
+
+    def test_constraints_match_sender(self):
+        items = [item(i, source_group=2) for i in range(11)] + [item(11, "gif"), item(12, "file")]
+        groups = fixture["_original_groups"](items)
+        self.assertEqual([len(g) for g in groups], [10, 1, 1, 1])
+        for source in ((1, 0), (2, 0), (3, 0)):
+            self.assertIsNone(fixture["_grid_move"](groups, source, (0, 0)))
+        for dest in (2, 3):
+            self.assertIsNone(fixture["_grid_move"](groups, (0, 0), (dest, 0)))
+        for g in groups:
+            self.assertEqual(plan(g, 10), (g,))
+
+    def test_grid_uses_content_pixels(self):
+        dimensions = fixture["_grid_dimensions"]
+        for width, columns in ((354, 4), (201, 4), (200, 3), (149, 2)):
+            count, side = dimensions(width, 48, 3)
+            self.assertEqual(count, columns)
+            self.assertLessEqual(side * count + 3 * (count - 1), width)
 
 
 class AuthorizationsTest(unittest.TestCase):
@@ -291,16 +326,27 @@ class ThumbnailTest(unittest.TestCase):
         plugin._dp = int
         plugin.classes = {"Thumb": Mock(), "Location": location}
         size = NS(w=96, h=80)
-        sizes = NS(size=lambda: 1, get=lambda _: size)
+        variants = [size, NS(w=2000, h=1800)]
+        sizes = NS(size=lambda: len(variants), get=variants.__getitem__)
         attachment = NS(sizes=sizes, thumbs=sizes, id=7, access_hash=77, file_reference=[-2])
         snapshot = fixture["_Reference"].snapshot(attachment)
         self.assertEqual(snapshot.file_reference, bytes([254]))
         for kind, field, resolver in (("photo", "photo", location.getForPhoto),
                                       ("video", "document", location.getForDocument)):
-            entry = item(1, kind, media=NS(**{field: attachment}), reference=snapshot)
+            entry = item(1, kind, media=NS(spoiler=False, **{field: attachment}), reference=snapshot)
             with patch.dict(fixture, {"jclass": lambda _: NS(ic_menu_gallery=1)}):
                 plugin._thumbnail(ctx, 4, entry)
             resolver.assert_called_once_with(size, attachment)
+
+        variants.pop()
+        photo = item(1, media=NS(spoiler=False, photo=attachment))
+        with patch.dict(fixture, {"jclass": lambda _: NS(ic_menu_gallery=1)}):
+            plugin._thumbnail(ctx, 4, photo, True)
+            variants.append(NS(w=2048, h=1536))
+            photo.media.spoiler = True
+            plugin._thumbnail(ctx, 4, photo)
+            plugin._thumbnail(ctx, 4, photo, True)
+        location.getForPhoto.assert_called_once_with(size, attachment)
 
 
 class PickerTest(unittest.TestCase):

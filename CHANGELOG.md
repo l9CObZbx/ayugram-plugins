@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## 0.1.9 — Android grid editor preview / 安卓网格编辑器待测
+
+- Media Organizer opens a four-column gallery with explicit album boundaries. Drag to insert,
+  append or create a group. Tap a thumbnail for preview and accessible move/remove actions.
+- 四列方格按实测宽度缩为三列或两列。格子两侧标记插入位置；不兼容和已满的组会提示原因。
+  Batch Download 仅同步版本号。真机验收步骤见 [测试清单](docs/testing.md)。
+
 ## 0.1.8 — Media Organizer diagnostics / 媒体整理诊断
 
 - Media Organizer reports short, localized MO codes for selection exclusions, including

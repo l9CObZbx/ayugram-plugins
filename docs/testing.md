@@ -1,6 +1,6 @@
 # Android test checklist / 安卓真机测试
 
-Status: **v0.1.8 device retest pending / v0.1.8 真机待复测**. Use your own media in
+Status: **v0.1.9 Android test preview / v0.1.9 真机待复测**. Use your own media in
 Saved Messages and a private test chat. Start with one plugin enabled.
 
 ## Batch Download / 批量缓存
@@ -25,16 +25,23 @@ Saved Messages and a private test chat. Start with one plugin enabled.
 
 ## Media Organizer / 媒体整理
 
-1. In an ordinary test chat select standalone media and an album. The default display should keep original album boundaries and show photo/video thumbnails when available. Tap a thumbnail, drag to another position, then try sorting and removing a single item.
-2. Choose a group size and verify every group header and member updates in place. Try manual split/join, 11 compatible items, and a GIF (must be sent alone). Source messages must remain unchanged.
-3. Use Share to open the native chat picker. If the build still cannot open it, report the displayed P code and verify the Saved Messages fallback opens a separate send confirmation. Try Saved Messages, then an ordinary group where you may send the selected media. Cancel once
-   before confirmation; confirm once and verify actual groups/order in the target.
-   Try an older album to exercise expired references. Only explicit file-reference errors allow one refresh/retry of the rejected group. Never download/reupload as a fallback; never retry an unknown send outcome.
-   Repeat in an open forum: explicitly select General, then a named topic. Verify
-   the preview names the chosen topic and ID. Check the album order, group sizes,
-   empty captions and absence of attribution in each destination. A forum chat
-   selection without a topic must stop. Close the chosen topic between preview
-   and confirmation; the send should stop without redirecting to General.
+1. Select two original albums and one standalone item in chat action mode and tap Media Organizer.
+   Check separate numbered headers and counts. On a regular phone ten square tiles should wrap
+   4+4+2, flush left. In split screen check four columns while four 48dp tiles plus gutters fit,
+   then three, then two. Test landscape, large text, light and dark themes.
+2. Tap a tile to preview; long-press and hover over either half of a tile. Check the insertion
+   marker and projected group/position. Drop within and across albums, on the group-end strip
+   and on the new-group strip. Move a group's last item out. Try a full ten-item album, mixed
+   families and GIFs. Drop in a gutter and cancel outside. Only accepted drops should change order.
+3. Hold the drag near both scroll edges, including with a stationary finger. Rotate, dismiss
+   and disable the plugin during a drag. Reopen and check fresh groups, responsive scrolling
+   and no lingering highlights. Exercise both Android 24+ and the pre-24 startDrag path on a
+   supported host if available. In preview use Actions to move, split or remove; in More test
+   all sort fields and restore. Verify the video duration badge, plain-file icon and shortened
+   name, and spoiler placeholder. With auto-download off, compare native transfer state
+   before and after opening large uncached media. The editor should request only thumbnails.
+   Open Share, choose a destination and cancel at confirmation. Verify the displayed counts.
+   Group contents, order and reference-only packets are checked by local send doubles.
 4. With a second account or a disposable group, check a read-only destination and
    protected, TTL, or paid examples that you are authorized to inspect. The action
    must be refused even if AyuGram exposes other forwarding options. Don't use
@@ -48,10 +55,9 @@ step number, and a sanitized error. No private conversation content is required.
 ## 测试顺序建议
 
 先只启用「批量缓存」，拿收藏消息中的自有视频试下载、断网和拖到中段播放。
-然后试「媒体整理」：选 3 张自己的图片，拖动第 3 张到最前面，把每组数量设成 2；
-确认预览是「2 + 1」，第一次点取消，第二次确认发送到收藏消息。最后再尝试普通群。
-
-For an ordinary forwarded copy of your own media, select the copy in its current chat and verify the editor can show it if Telegram still permits forwarding. After a full successful send, verify the notice is transient and the original selection is cleared; cancel and failed/partially successful sends must preserve selection.
+再从聊天多选栏打开「媒体整理」。选中自己的两组相册与一条单独媒体，比较拖动前后的组号和数量。
+短按格子可预览；预览的「操作」可选目标位置、新建组或移除。拖动时格子左半边插在前面，右半边插在后面；
+组末和新建组有独立落点。需要一次性分组时，在「更多 → 按数量分组」选择每组上限。在「分享至…」选择目标，到确认页取消即可完成真机编辑器走查。
 
 ## 本地回归与真机复测 / Local coverage
 
@@ -69,9 +75,9 @@ whole selection, including files of unknown size.
 
 ### Media Organizer selection codes / 媒体整理排除码
 
-With v0.1.8, try the **same** forwarded copy that native forwarding accepts.
+With v0.1.9, try the **same** forwarded copy that native forwarding accepts.
 When nothing is eligible, the dialog shows a short MO code and reason. When
-only part of a selection is eligible, open **Why items were excluded** in
+only part of a selection is eligible, open **More → Excluded items** in
 the editor. A group with genuine forwarding protection must still be rejected.
 No send, edit, or download is needed to see these diagnostics.
 

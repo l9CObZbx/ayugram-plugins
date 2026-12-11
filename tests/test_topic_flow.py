@@ -59,7 +59,9 @@ class TopicFlowTest(unittest.TestCase):
         for i in (3, 1, 2):
             items[i] = module._Entry(i, NS(), NS(id=i, access_hash=2, file_reference=b"ref"),
                                      (42, i), "video", "clip", 8, 1, 1)
-        plan = module._editor_plan(list(items.values()), 2, None)
+        # Three original singletons; insert video 3 before video 1 in its group.
+        plan = module._grid_move(module._original_groups(items.values()), (2, 0), (0, 0))
+        self.assertEqual(plan, ((items[3], items[1]), (items[2],)))
         p._entry = lambda chat, controller, msg: items[msg]
         if retry:
             p._refresh_copy_chunk = lambda *args: args[-1](args[-3])
