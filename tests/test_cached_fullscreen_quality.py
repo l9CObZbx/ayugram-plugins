@@ -124,7 +124,7 @@ class Entry(unittest.TestCase):
             p.M+"MessagesController": Obj(getInstance=const(self.ctl)),
             p.M+"DialogObject": Obj(isEncryptedDialog=const(False)),
             p.MSG: Obj(TYPE_VIDEO=3, isVideoDocument=const(True)),
-            p.M+"UserConfig": Obj(selectedAccount=0),
+            p.M+"UserConfig": Obj(selectedAccount=0, getInstance={0: Obj(getClientUserId=const(17))}.__getitem__),
             p.M+"ApplicationLoader": Obj(applicationContext=Obj(
                 getApplicationInfo=const(Obj(dataDir=str(self.root/"data"))), getPackageName=const("demo"))),
             "android.os.Environment": Obj(getExternalStorageDirectory=const(java_file(self.root/"sd"))),
@@ -135,7 +135,7 @@ class Entry(unittest.TestCase):
         self.media = typed(p.TL+"TL_messageMediaDocument", document=self.hi.uris[0].document,
                            alt_documents=Items([self.lo.uris[0].document]), ttl_seconds=0, extended_media=Items())
         self.raw = typed(p.TL+"TL_message", media=self.media, id=9, send_state=0, action=None,
-                         fwd_from=None, ttl=0, ttl_period=0, destroyTime=0, destroyTimeMillis=0,
+                         out=True, from_id=None, guestchat_via_from=None, fwd_from=None, ttl=0, ttl_period=0, destroyTime=0, destroyTimeMillis=0,
                          video_processing_pending=False, noforwards=False, restriction_reason=Items(),
                          peer_id=Obj(user_id=0, chat_id=5, channel_id=0))
         self.msg = Obj(type=3, currentAccount=0, messageOwner=self.raw, deleted=False, scheduled=False,
@@ -256,6 +256,74 @@ class Entry(unittest.TestCase):
     def test_user_protection(self):
         self.msg.getDialogId=const(5); self.raw.peer_id=Obj(user_id=5,chat_id=0,channel_id=0)
         self.full.noforwards_peer_enabled=True; self.save(self.lo); self.fire()
+    def user_peer(self, uid):
+        return Obj(user_id=uid, chat_id=0, channel_id=0)
+
+    def test_forwarded_copy_selects_cached_medium(self):
+        self.d6_setup()
+        self.raw.fwd_from = Obj()
+        self.short.before_hooked_method(self.ui)
+        self.lookup(native=self.hi)
+        self.assertIs(self.prepared(native=self.hi), self.lo)
+        self.short.after_hooked_method(self.ui)
+        self.assertEqual((self.plugin.calls, self.plugin.complete, self.plugin.changed), (1, 1, 1))
+
+    def test_saved_messages_missing_full(self):
+        self.msg.getDialogId = const(17)
+        self.raw.peer_id = self.raw.from_id = self.user_peer(17)
+        self.ctl.getUserFull = const(None)
+        self.save(self.lo)
+        self.fire(self.lo)
+        self.raw.from_id = self.user_peer(5)
+        self.fire()
+        self.assertEqual(self.plugin.skips["peer-id"], 1)
+
+    def test_incoming_dm_checks_sender_dialog(self):
+        self.msg.getDialogId = const(5)
+        self.raw.peer_id = self.user_peer(17)
+        self.raw.from_id = self.user_peer(5)
+        self.raw.out = False
+        self.save(self.lo)
+        self.fire(self.lo)
+        self.full.noforwards_my_enabled = True
+        self.fire()
+        self.assertEqual(self.plugin.skips["peer-protected"], 1)
+        self.raw.peer_id = self.user_peer(9)
+        self.fire()
+        self.assertEqual(self.plugin.skips["peer-id"], 1)
+
+    def test_saved_forwarded_copy_requires_all_protection_checks(self):
+        self.raw.fwd_from = Obj()
+        self.msg.getDialogId = const(17)
+        self.raw.peer_id = self.user_peer(17)
+        self.save(self.lo)
+        self.full.id = 17
+        self.full.noforwards_my_enabled = True
+        self.fire()
+        self.assertEqual(self.plugin.skips["peer-protected"], 1)
+        self.ctl.getUserFull = const(None)
+        self.raw.ayuNoforwards = True
+        self.fire()
+        self.assertEqual(self.plugin.skips["msg-protected"], 1)
+        self.raw.ayuNoforwards = False
+        self.msg.canForwardMessage = const(False)
+        self.fire()
+        self.assertEqual(self.plugin.skips["native-denied"], 1)
+        self.assertEqual(self.plugin.calls, 0)
+
+    def test_missing_full_live_reason(self):
+        self.d6_setup()
+        self.raw.peer_id = self.user_peer(5)
+        self.msg.getDialogId = const(5)
+        self.ctl.getUserFull = const(None)
+        self.short.before_hooked_method(self.ui)
+        self.lookup(native=self.hi)
+        self.assertIs(self.prepared(native=self.hi), self.hi)
+        self.short.after_hooked_method(self.ui)
+        for zh, reason in ((True, "缺少用户详情 1"), (False, "user-missing 1")):
+            self.assertIn(reason, [r.text for r in self.plugin._selection_rows(zh)])
+        self.assertEqual((self.plugin.captures, self.plugin.calls, self.plugin.errors), (1, 0, 0))
+
     def test_foreign_document_same_ids(self):
         self.media.alt_documents[0]=Obj(**vars(self.lo.uris[0].document)); self.save(self.lo); self.fire()
     def test_other_codec(self):

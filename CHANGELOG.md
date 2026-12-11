@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## 0.1.18 — Correct ordinary-video eligibility / 修正普通视频误跳过
+
+- Permit eligible forwarded copies, verify incoming private-chat identities, and handle the absence of a full profile in verified Saved Messages. Explicit content protections and cache checks remain in place.
+- 拆分跳过原因；本次仍待真机确认。其余插件仅同步版本号。
+
 ## 0.1.17 — Prefer complete cache on verified startup path / 起播优先完整缓存
 
 - Bind the current message and native quality list to the newly created fullscreen player, and recognize verified complete private files at the native mapped path. Add fresh selection counters.

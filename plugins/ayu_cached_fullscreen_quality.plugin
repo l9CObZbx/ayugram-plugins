@@ -11,7 +11,7 @@ __id__ = "ayu_cached_fullscreen_quality"
 __name__ = "Cached fullscreen quality · 全屏缓存画质"
 __description__ = "Experimental: prefer the highest complete local video quality / 实验功能：首次播放优先最高完整缓存画质"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.17"
+__version__ = "0.1.18"
 __category__ = ["media"]
 
 M = "org.telegram.messenger."
@@ -117,48 +117,84 @@ def thread_id():
 
 def allowed_media(msg):
     if msg is None or msg.type != jclass(MSG).TYPE_VIDEO:
-        return None
+        return None, "video-type"
     account = int(msg.currentAccount)
-    if account != jclass(M + "UserConfig").selectedAccount:
-        return None
+    config = jclass(M + "UserConfig")
+    if account != config.selectedAccount:
+        return None, "msg-account"
     raw = msg.messageOwner
-    if (raw is None or str(raw.getClass().getName()) != TL + "TL_message"
-            or raw.id <= 0 or raw.send_state or raw.action is not None or raw.fwd_from is not None
-            or raw.ttl or raw.ttl_period or raw.destroyTime or raw.destroyTimeMillis or msg.isEphemeral()
-            or msg.scheduled or msg.isRepostPreview or raw.video_processing_pending
-            or raw.noforwards or getattr(raw, "ayuNoforwards", False)
-            or getattr(raw, "deleted", False) or getattr(raw, "ayuDeleted", False) or msg.deleted
-            or not raw.restriction_reason.isEmpty() or msg.isRestrictedMessage):
-        return None
+    if raw is None or str(raw.getClass().getName()) != TL + "TL_message":
+        return None, "msg-wrapper"
+    if (raw.id <= 0 or raw.send_state or raw.action is not None or msg.scheduled
+            or msg.isRepostPreview or raw.video_processing_pending):
+        return None, "msg-state"
+    if raw.ttl or raw.ttl_period or raw.destroyTime or raw.destroyTimeMillis or msg.isEphemeral():
+        return None, "expiry"
+    if raw.noforwards or getattr(raw, "ayuNoforwards", False):
+        return None, "msg-protected"
+    if getattr(raw, "deleted", False) or getattr(raw, "ayuDeleted", False) or msg.deleted:
+        return None, "deleted"
+    if not raw.restriction_reason.isEmpty() or msg.isRestrictedMessage:
+        return None, "restricted"
     media = raw.media
-    if (media is None or str(media.getClass().getName()) != TL + "TL_messageMediaDocument"
-            or media.ttl_seconds or not media.extended_media.isEmpty()
-            or media.document is None or media.document.key is not None
-            or not msg.canForwardMessage() or msg.isSecretMedia() or msg.shouldEncryptPhotoOrVideo()
-            or msg.needDrawBluredPreview() or msg.isSponsored() or msg.isLivePhoto()
-            or msg.isRoundVideo() or msg.isGif() or msg.hasRevealedExtendedMedia()):
-        return None
+    if media is None or str(media.getClass().getName()) != TL + "TL_messageMediaDocument":
+        return None, "media-wrapper"
+    if not media.extended_media.isEmpty() or msg.hasRevealedExtendedMedia():
+        return None, "extended"
+    if media.ttl_seconds or msg.isSecretMedia() or msg.shouldEncryptPhotoOrVideo() or msg.needDrawBluredPreview():
+        return None, "secret"
+    if media.document is None or media.document.key is not None:
+        return None, "media-document"
+    if msg.isSponsored() or msg.isLivePhoto() or msg.isRoundVideo() or msg.isGif():
+        return None, "video-type"
+    if not msg.canForwardMessage():
+        return None, "native-denied"
     did = int(msg.getDialogId())
     if not did or jclass(M + "DialogObject").isEncryptedDialog(jlong(did)):
-        return None
+        return None, "dialog"
     peer = raw.peer_id
-    ids = (int(peer.user_id), -int(peer.chat_id), -int(peer.channel_id))
-    if [x for x in ids if x] != [did]:
-        return None
+    if peer is None:
+        return None, "peer-id"
+    guest_from = getattr(raw, "guestchat_via_from", None)
+    if peer.user_id:
+        if did <= 0 or peer.user_id <= 0 or peer.chat_id or peer.channel_id:
+            return None, "peer-id"
+        # getDialogId uses from_id for ordinary incoming DMs, even when peer_id is self.
+        if raw.from_id is not None and not raw.out and guest_from is None:
+            sender = raw.from_id
+            if sender.user_id != did or sender.chat_id or sender.channel_id:
+                return None, "peer-id"
+            if peer.user_id != did and peer.user_id != config.getInstance(account).getClientUserId():
+                return None, "peer-id"
+        elif peer.user_id != did:
+            return None, "peer-id"
+    elif did >= 0 or [x for x in (int(peer.chat_id), int(peer.channel_id)) if x] != [-did]:
+        return None, "peer-id"
     ctl = jclass(M + "MessagesController").getInstance(account)
     if ctl.isPeerNoForwards(jlong(did)):
-        return None
+        return None, "peer-protected"
     if did > 0:
         full = ctl.getUserFull(jlong(did))
-        if full is None or full.id != did or full.noforwards_peer_enabled or full.noforwards_my_enabled:
-            return None
+        if full is None:
+            if did != config.getInstance(account).getClientUserId():
+                return None, "user-missing"
+            sender = raw.from_id
+            if (peer.user_id != did or guest_from is not None
+                    or (sender is not None and (sender.user_id != did or sender.chat_id or sender.channel_id))):
+                return None, "peer-id"
+        elif full.id != did:
+            return None, "peer-id"
+        elif full.noforwards_peer_enabled or full.noforwards_my_enabled or getattr(full, "ayuNoforwards", False):
+            return None, "peer-protected"
     else:
         chat = ctl.getChat(jlong(-did))
-        if (chat is None or chat.id != -did or chat.min or chat.noforwards
-                or getattr(chat, "ayuNoforwards", False) or chat.migrated_to is not None
-                or not chat.restriction_reason.isEmpty()):
-            return None
-    return media
+        if chat is None or chat.id != -did or chat.min or chat.migrated_to is not None:
+            return None, "chat-state"
+        if chat.noforwards or getattr(chat, "ayuNoforwards", False):
+            return None, "peer-protected"
+        if not chat.restriction_reason.isEmpty():
+            return None, "restricted"
+    return media, None
 
 
 def directories():
@@ -424,9 +460,9 @@ class _Prepare(MethodHook):
                 p.skips["startup"] += 1
                 return
             stage = "media-api"
-            media = allowed_media(msg)
+            media, reason = allowed_media(msg)
             if media is None:
-                p.skips["media"] += 1
+                p.skips[reason] += 1
                 return
             p.calls += 1
             stage = "file-api"
@@ -702,7 +738,13 @@ class CachedFullscreenQuality(BasePlugin):
                    "document": "文档不匹配", "dimensions": "分辨率不匹配", "extension": "非成品格式",
                    "uri": "非可信本地资源", "mode": "预览或非普通入口", "throw": "原生异常", "off": "已禁用",
                    "scope": "无查看器上下文", "context": "对象不匹配", "startup": "非多档首次起播",
-                   "media": "消息或保护状态", "folder": "非可信目录", "mapping": "文档映射不符",
+                   "video-type": "非普通视频", "msg-account": "消息账号不符", "msg-wrapper": "消息封装",
+                   "msg-state": "消息状态", "expiry": "限时消息", "msg-protected": "消息保护",
+                   "deleted": "已删除", "restricted": "内容受限", "media-wrapper": "媒体封装",
+                   "extended": "扩展媒体", "secret": "限时或加密媒体", "media-document": "文档缺失或加密",
+                   "native-denied": "原生限制", "dialog": "会话类型", "peer-id": "会话身份不符",
+                   "peer-protected": "会话保护", "user-missing": "缺少用户详情", "chat-state": "群组状态",
+                   "folder": "非可信目录", "mapping": "文档映射不符",
                    "length": "类型或长度不符", "missing": "文件不可用", "empty": "无完整候选",
                    "selected": "原生已选", "lookup": "查档不匹配", "reused": "播放器未新建", "codec": "多编码来源未核实"}
         return [Divider(text=f"{reasons[key] if zh else key} {count}")
