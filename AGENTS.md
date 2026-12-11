@@ -16,5 +16,5 @@
 - Test with `python -m unittest discover -s tests -v`. After every plugin change,
   run `python scripts/build_index.py` and commit the resulting index. Then run
   `python scripts/build_index.py --check`.
-- Release tags match both plugin versions. Keep releases marked as Android test
+- Release tags match all catalog plugin versions. Keep releases marked as Android test
   previews until the device checklist is performed; do not invent a runtime result.

@@ -2,12 +2,13 @@
 
 [English](README.md) · [真机测试](docs/testing.md) · [开发与调试](docs/development.md) · [更新日志](CHANGELOG.md)
 
-两个独立的 Android `.plugin` 文件，无需 Bot、另装 APK、自建服务器、API Key 或额外 Python 依赖。插件不添加遥测。
+独立的 Android `.plugin` 文件，无需 Bot、另装 APK、自建服务器、API Key 或额外 Python 依赖。插件不添加遥测。
 
 | 插件 | 用途 |
 | --- | --- |
 | [Batch Download · 批量缓存](plugins/batch_download.plugin) | 聊天记录多选媒体，通过离线缓存图标调用原生缓存；点击即入队，轻提示数量和大小，可开启 Wi-Fi 限制。 |
 | [Media Organizer · 媒体整理](plugins/media_organizer.plugin) | 先按原消息／相册显示缩略图，再拖动、拆分或合并；通过原生选择器明确选择聊天或群话题，确认后发送，保留原消息。 |
+| [全屏缓存画质 · Cached fullscreen quality](plugins/ayu_cached_fullscreen_quality.plugin) | 实验插件：打开全屏视频时优先使用能确认已完整缓存的最清晰画质。不影响手动切档，客户端不支持时回退原生选择。[兼容范围和真机步骤](docs/cached-fullscreen-quality.md)。 |
 
 **需要支持 Python 插件的 AyuGram Full，Lite 不支持。** 官方 2026-11-04 Full 版基于 exteraGram 13.1.1。这里是测试预览，不代表手机上已经验证。不是 AyuGram、exteraGram 或 Telegram 官方项目。
 

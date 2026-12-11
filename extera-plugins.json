@@ -4,18 +4,31 @@
   "description": "Independent media tools for AyuGram Android",
   "plugins": [
     {
+      "id": "ayu_cached_fullscreen_quality",
+      "name": "Cached fullscreen quality · 全屏缓存画质",
+      "description": "Experimental: prefer the highest complete local video quality / 实验功能：首次播放优先最高完整缓存画质",
+      "author": "ayugram-plugins contributors",
+      "version": "0.1.11",
+      "category": [
+        "media"
+      ],
+      "file": "plugins/ayu_cached_fullscreen_quality.plugin",
+      "sha256": "857291172de7cf4f7f2153449747b88e4a3a3d6d4757d1950a33ea30c6632bd8",
+      "size": 10016
+    },
+    {
       "id": "ayu_batch_download",
       "name": "Batch Download",
       "description": "Queue selected chat media in the native cache / 批量缓存选中的聊天媒体",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.10",
+      "version": "0.1.11",
       "category": [
         "media",
         "chats",
         "tools"
       ],
       "file": "plugins/batch_download.plugin",
-      "sha256": "7c282def0a4eaf17fe16537c9f4918cbd548d4f0f68a2e5ca2bf01414c34d9ec",
+      "sha256": "fb088e63743c5c955860dff35fa9c3f777ed5440230ebee8408a2ef19df38663",
       "size": 27690
     },
     {
@@ -23,13 +36,13 @@
       "name": "Media Organizer",
       "description": "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.10",
+      "version": "0.1.11",
       "category": [
         "chats",
         "tools"
       ],
       "file": "plugins/media_organizer.plugin",
-      "sha256": "0b6f51e7b33db05fbe52ad933c5d171a28093cefcc44691bf48869f9cd436ee5",
+      "sha256": "40645f5bb1a9939c578eab21e814da7218980db0eb79fdebf1d0c4a7b2745396",
       "size": 80993
     }
   ]

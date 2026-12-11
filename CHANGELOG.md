@@ -1,5 +1,11 @@
 # Changelog / 更新日志
 
+## 0.1.11 — Cached fullscreen quality in the catalog / 全屏缓存画质加入目录
+
+- Adds the experimental Cached fullscreen quality plugin to the catalog and release.
+  Android compatibility remains unverified; unsupported builds leave native playback unchanged.
+- 可从订阅目录安装全屏缓存画质试验插件。批量缓存和媒体整理仅同步版本号。
+
 ## 0.1.10 — Android test preview / 安卓待测
 
 - Short-tap an organizer tile for move, split and remove actions. Drag over a card,

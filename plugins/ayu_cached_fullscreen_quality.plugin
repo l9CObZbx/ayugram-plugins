@@ -1,0 +1,237 @@
+"""Prefer a complete native quality on fullscreen video startup."""
+import os
+import stat
+
+from base_plugin import BasePlugin, MethodHook
+from java import jclass, jlong
+from ui.settings import Switch
+
+__id__ = "ayu_cached_fullscreen_quality"
+__name__ = "Cached fullscreen quality · 全屏缓存画质"
+__description__ = "Experimental: prefer the highest complete local video quality / 实验功能：首次播放优先最高完整缓存画质"
+__author__ = "ayugram-plugins contributors"
+__version__ = "0.1.11"
+__category__ = ["media"]
+
+M = "org.telegram.messenger."
+P = "org.telegram.ui.Components.VideoPlayer"
+V = "org.telegram.ui.PhotoViewer"
+Q = P + "$Quality"
+U = P + "$VideoUri"
+TL = "org.telegram.tgnet.TLRPC$"
+AL = "java.util.ArrayList"
+MSG = M + "MessageObject"
+
+
+def signature(owner, name, args, result, static):
+    for method in jclass(owner).getClass().getDeclaredMethods():
+        if (str(method.getName()) == name
+                and tuple(str(x.getName()) for x in method.getParameterTypes()) == args
+                and str(method.getReturnType().getName()) == result
+                and bool(method.getModifiers() & 8) == static
+                and method.getModifiers() & 1):
+            return method
+    raise LookupError(name)
+
+
+def same(a, b):
+    # These pinned model classes inherit Object.equals (reference equality).
+    return a is not None and b is not None and a.equals(b)
+
+
+def fullscreen_call():
+    # Only inspect class/method labels until the nearest Telegram caller.
+    for frame in jclass("java.lang.Thread").currentThread().getStackTrace():
+        cls = str(frame.getClassName())
+        if cls.startswith("org.telegram."):
+            fn = str(frame.getMethodName())
+            if cls == P and fn == "getSavedQuality":
+                continue
+            return cls == V and fn == "preparePlayer"
+    return False
+
+
+def allowed_media(msg):
+    if msg is None or msg.type != jclass(MSG).TYPE_VIDEO:
+        return None
+    account = int(msg.currentAccount)
+    if account != jclass(M + "UserConfig").selectedAccount:
+        return None
+    raw = msg.messageOwner
+    if (raw is None or str(raw.getClass().getName()) != TL + "TL_message"
+            or raw.id <= 0 or raw.send_state or raw.action is not None or raw.fwd_from is not None
+            or raw.ttl or raw.ttl_period or raw.destroyTime or raw.destroyTimeMillis or msg.isEphemeral()
+            or msg.scheduled or msg.isRepostPreview or raw.video_processing_pending
+            or raw.noforwards or getattr(raw, "ayuNoforwards", False)
+            or getattr(raw, "deleted", False) or getattr(raw, "ayuDeleted", False) or msg.deleted
+            or not raw.restriction_reason.isEmpty() or msg.isRestrictedMessage):
+        return None
+    media = raw.media
+    if (media is None or str(media.getClass().getName()) != TL + "TL_messageMediaDocument"
+            or media.ttl_seconds or not media.extended_media.isEmpty()
+            or media.document is None or media.document.key is not None
+            or not msg.canForwardMessage() or msg.isSecretMedia() or msg.shouldEncryptPhotoOrVideo()
+            or msg.needDrawBluredPreview() or msg.isSponsored() or msg.isLivePhoto()
+            or msg.isRoundVideo() or msg.isGif() or msg.hasRevealedExtendedMedia()):
+        return None
+    did = int(msg.getDialogId())
+    if not did or jclass(M + "DialogObject").isEncryptedDialog(jlong(did)):
+        return None
+    peer = raw.peer_id
+    ids = (int(peer.user_id), -int(peer.chat_id), -int(peer.channel_id))
+    if [x for x in ids if x] != [did]:
+        return None
+    ctl = jclass(M + "MessagesController").getInstance(account)
+    if ctl.isPeerNoForwards(jlong(did)):
+        return None
+    if did > 0:
+        full = ctl.getUserFull(jlong(did))
+        if full is None or full.id != did or full.noforwards_peer_enabled or full.noforwards_my_enabled:
+            return None
+    else:
+        chat = ctl.getChat(jlong(-did))
+        if (chat is None or chat.id != -did or chat.min or chat.noforwards
+                or getattr(chat, "ayuNoforwards", False) or chat.migrated_to is not None
+                or not chat.restriction_reason.isEmpty()):
+            return None
+    return media
+
+
+def directories():
+    # Construct private prefixes without Context getters that may create directories.
+    ctx = jclass(M + "ApplicationLoader").applicationContext
+    data = str(ctx.getApplicationInfo().dataDir)
+    external = str(jclass("android.os.Environment").getExternalStorageDirectory().getAbsolutePath())
+    app = os.path.join(external, "Android", "data", str(ctx.getPackageName()))
+    roots = [(os.path.join(base, leaf), anchor) for base, anchor in ((data, data), (app, external))
+             for leaf in ("files", "cache")]
+    loader = jclass(M + "FileLoader")
+    allowed = set()
+    for kind in (loader.MEDIA_DIR_VIDEO, loader.MEDIA_DIR_CACHE):
+        directory = loader.checkDirectory(kind)
+        if directory is None:
+            continue
+        path = str(directory.getAbsolutePath())
+        if path != os.path.normpath(path) or not os.path.isabs(path):
+            continue
+        for root, anchor in roots:
+            if path == root or path.startswith(root + "/"):
+                # Permit the OS's alias of the application root only.
+                if os.path.realpath(path) == os.path.normpath(os.path.join(
+                        os.path.realpath(anchor), os.path.relpath(path, anchor))):
+                    allowed.add(path)
+    return allowed
+
+
+def cached_rank(q, media, account, folders):
+    if q.uris.size() != 1:
+        return None
+    u = q.getDownloadUri()
+    if (not same(u, q.uris.get(0)) or u.currentAccount != account or u.fileVideoOffset
+            or u.uri is None or str(u.uri.getScheme()) != "file" or u.uri.getAuthority()
+            or u.uri.getQuery() is not None or u.uri.getFragment() is not None):
+        return None
+    doc = u.document
+    if (doc is None or doc.key is not None or doc.localPath or doc.dc_id <= 0
+            or doc.id == 0 or u.docId != doc.id or u.size != doc.size or doc.size <= 0
+            or not str(doc.mime_type).startswith("video/") or not jclass(MSG).isVideoDocument(doc)):
+        return None
+    original = same(doc, media.document)
+    if q.original != original or u.original != original:
+        return None
+    if not original and not any(same(doc, alt) for alt in media.alt_documents):
+        return None
+    w, h = int(q.width), int(q.height)
+    if min(w, h) <= 0 or w != u.width or h != u.height:
+        return None
+    path = str(u.uri.getPath())
+    parent, name = os.path.split(path)
+    if parent not in folders:
+        return None
+    key = str(jclass(M + "FileLoader").getAttachFileName(doc))
+    prefix = f"{doc.dc_id}_{doc.id}"
+    if name != key or name.lower() not in {prefix+s for s in (".mp4", ".m4v", ".webm", ".mkv", ".mov")}:
+        return None
+    info = os.stat(path, follow_symlinks=False)
+    if stat.S_ISREG(info.st_mode) and info.st_size == doc.size:
+        return (w * h, min(w, h))
+    return None
+
+
+class _After(MethodHook):
+    def __init__(self, owner):
+        self.owner = owner
+
+    def after_hooked_method(self, param):
+        p = self.owner
+        if p.callback is not self:
+            return
+        try:
+            if param.hasThrowable() or not p.get_setting("enabled", True) or not fullscreen_call():
+                return
+            choices, msg = param.args
+            if choices is None or choices.size() < 2:
+                return
+            p.calls += 1
+            media = allowed_media(msg)
+            if media is None:
+                return
+            native = param.getResult()
+            folders = directories()
+            best, best_rank = None, None
+            for q in choices:
+                try:
+                    rank = cached_rank(q, media, msg.currentAccount, folders)
+                except OSError:
+                    continue
+                if rank is not None and (best_rank is None or rank > best_rank
+                                         or (rank == best_rank and same(q, native))):
+                    best, best_rank = q, rank
+            if best is not None and not same(best, native) and p.callback is self:
+                param.setResult(best)
+                p.changed += 1
+        except Exception:
+            p.errors += 1
+
+
+class CachedFullscreenQuality(BasePlugin):
+    callback = None
+    handle = None
+    calls = changed = errors = 0
+
+    def on_plugin_load(self):
+        if self.callback is not None:
+            return
+        self.calls = self.changed = self.errors = 0
+        try:
+            method = signature(P, "getSavedQuality", (AL, MSG), Q, True)
+            signature(P, "preparePlayer", (AL, Q), "void", False)
+            signature(Q, "getDownloadUri", (), U, False)
+            callback = _After(self)
+            self.handle = self.hook_method(method, callback)
+            if self.handle is not None:
+                self.callback = callback
+        except Exception:
+            self.errors += 1
+
+    def on_plugin_unload(self):
+        self.callback = None
+        handle, self.handle = self.handle, None
+        if handle is not None:
+            try:
+                self.unhook_method(handle)
+            except Exception:
+                self.errors += 1
+
+    def create_settings(self):
+        zh = str(jclass("java.util.Locale").getDefault().getLanguage()) == "zh"
+        active = self.callback is not None
+        if zh:
+            state = "已挂钩" if active else "无可用挂钩"
+            label = "全屏首次播放优先完整缓存"
+            detail = f"{state} · 检查 {self.calls} · 改选 {self.changed} · 错误 {self.errors}"
+        else:
+            state = "Hook installed" if active else "No usable hook"
+            label = "Prefer complete cache on fullscreen open"
+            detail = f"{state} · Checked {self.calls} · Changed {self.changed} · Errors {self.errors}"
+        return [Switch(key="enabled", text=label, subtext=detail, default=True)]

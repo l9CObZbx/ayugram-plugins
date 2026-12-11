@@ -2,13 +2,14 @@
 
 [简体中文](README.zh-CN.md) · [Android testing](docs/testing.md) · [Development & debugging](docs/development.md) · [Changelog](CHANGELOG.md)
 
-Two separate, unofficial Python plugins for Android. No bot, separate APK, server,
+Separate, unofficial Python plugins for Android. No bot, separate APK, server,
 API key, telemetry, or third-party Python requirements.
 
 | Plugin | What it does |
 | --- | --- |
 | [Batch Download](plugins/batch_download.plugin) | Select media from a chat to request native caching, with an offline-cache icon, non-blocking empty-state feedback, an immediate count/size bulletin, and an optional Wi-Fi guard. |
-| [Media Organizer](plugins/media_organizer.plugin) | Start with the original album boundaries, preview thumbnails, and reorder or regroup before choosing a permitted chat or explicit forum topic in the native picker. Original messages stay untouched. |
+| [Media Organizer](plugins/media_organizer.plugin) | Start with the original album boundaries, and reorder or regroup on a thumbnail grid before choosing a permitted chat or explicit forum topic in the native picker. Original messages stay untouched. |
+| [Cached fullscreen quality](plugins/ayu_cached_fullscreen_quality.plugin) | Experimental: prefer the highest verified complete local video quality on fullscreen startup; leave manual switching and unsupported builds alone. [Details and Android testing](docs/cached-fullscreen-quality.md). |
 
 **Compatibility:** use a plugin-capable AyuGram **Full** build, not Lite. The
 2026-11-04 Full release is based on exteraGram 13.1.1. Source review and Python

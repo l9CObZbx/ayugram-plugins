@@ -38,8 +38,8 @@ Neither test shows that a real Chaquopy/Xposed installation works.
 ## Release
 
 Review the changed source, read generated index entries, run checks, and make a
-tag matching both plugin versions (such as `v0.1.0`). GitHub Actions verifies
-the committed index and attaches both standalone scripts and their checksums.
+tag matching all plugin versions (such as `v0.1.0`). GitHub Actions verifies
+the committed index and attaches the standalone scripts and their checksums.
 The catalog reads the default branch, not the Releases tag, unless explicitly
 pointed at a tag. Do not publish a positive runtime claim without a device run.
 

@@ -54,17 +54,17 @@ def metadata(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
-    parser.add_argument("--release", help="Require both plugin versions to equal this v-prefixed tag.")
+    parser.add_argument("--release", help="Require all plugin versions to equal this v-prefixed tag.")
     args = parser.parse_args()
     paths = sorted((ROOT / "plugins").glob("*.plugin"))
-    names = {"batch_download.plugin", "media_organizer.plugin"}
+    names = {"batch_download.plugin", "media_organizer.plugin", "ayu_cached_fullscreen_quality.plugin"}
     if {p.name for p in paths} != names:
         parser.error(f"expected exactly {', '.join(sorted(names))}")
     entries = [metadata(p) for p in paths]
     if len({p["id"] for p in entries}) != len(entries):
         parser.error("duplicate plugin IDs")
     if args.release and {f"v{p['version']}" for p in entries} != {args.release}:
-        parser.error("tag does not match both plugin versions")
+        parser.error("tag does not match all plugin versions")
     content = json.dumps({"schema": 1, "name": "AyuGram Plugins",
                           "description": "Independent media tools for AyuGram Android",
                           "plugins": entries}, ensure_ascii=False, indent=2) + "\n"

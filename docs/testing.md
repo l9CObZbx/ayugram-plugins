@@ -1,6 +1,6 @@
 # Android test checklist / 安卓真机测试
 
-Status: **v0.1.10 Android test preview / v0.1.10 真机待复测**. Use your own media in
+Status: **v0.1.11 Android test preview / v0.1.11 真机待复测**. Use your own media in
 Saved Messages and a private test chat. Start with one plugin enabled.
 
 ## Batch Download / 批量缓存
@@ -48,7 +48,7 @@ Saved Messages and a private test chat. Start with one plugin enabled.
    forum topic. Only after the last group is acknowledged should the picker return to
    the originating chat. Verify retained UI on partial failure, failed preflight,
    account switch and navigation to another page while waiting.
-6. Enable both plugins and verify the buttons do not collide. Individually
+6. Enable Batch Download and Media Organizer together and verify the buttons do not collide. Individually
    disable/uninstall them and reopen the chat. The built-in UI should be intact.
 
 Report mismatches with the AyuGram Full build, plugin version, Android version,
@@ -93,3 +93,7 @@ No send, edit, or download is needed to see these diagnostics.
 重点区分 MO02（副本禁止转发）、MO03（AyuGram 保留标记）、MO07（媒体特殊封装）、
 MO08（要求模糊预览）、MO11（所在聊天禁止转发）和 MO14（无法核实聊天设置）。
 MO 编号是插件本地诊断，不是 Telegram 服务端错误。普通转发成功不能代替重组发送的授权校验。
+
+## Cached fullscreen quality / 全屏缓存画质（实验）
+
+See the [compatibility notes and offline Android test](cached-fullscreen-quality.md).
