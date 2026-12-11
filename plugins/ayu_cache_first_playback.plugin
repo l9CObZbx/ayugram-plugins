@@ -9,7 +9,7 @@ __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
 __description__ = "完整缓存直接播放，跳过这条视频的其他画质预览请求 / Play complete cached video directly."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.5"
+__version__ = "0.1.6"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -175,6 +175,11 @@ def document_key(doc):
     return (int(doc.id), int(doc.dc_id)) if doc is not None else None
 
 
+def quality_label(quality):
+    kind = "原生" if quality.original else "转码"
+    return f"{kind} {min(quality.width, quality.height)}p"
+
+
 def viewer_notice(plugin, zh, en, warning=False):
     try:
         from android_utils import run_on_ui_thread
@@ -267,6 +272,8 @@ class PlaybackObservation:
     message: tuple
     files: dict
     progress: dict
+    received: dict
+    tokens: set
     playback: str = "未确认本地播放"
 
 
@@ -353,7 +360,7 @@ class SelectionHook(MethodHook):
                 return
             p.counts["本地直读"] += 1
             if p.observation is not None and message_key(msg) == p.observation.message:
-                p.observation.playback = f"{min(quality.width, quality.height)}p · 本地播放"
+                p.observation.playback = f"{quality_label(quality)} · 本地播放"
             videos, manifests = set(), set()
             choices = list(selection.choices)
             for variant_group in choices:
@@ -479,6 +486,71 @@ class DownloadObservationHook(MethodHook):
             self.plugin.counts["下载观察异常 " + type(exc).__name__] += 1
 
 
+class DownloadPayloadHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        p = self.plugin
+        report = p.observation
+        if report is None or not p.payload_fields:
+            return
+        try:
+            request, error = param.args
+            if error is not None or request is None:
+                return
+            op = param.thisObject
+            name = str(op.getFileName())
+            if name not in report.files or int(op.currentAccount) != report.message[0]:
+                return
+            # Native disk-preload replay has no request token. Delayed network chunks may
+            # enter processRequestResult twice, so count each network token once.
+            token_field, *responses = p.payload_fields
+            token = token_field.getInt(request)
+            if token <= 0 or token in report.tokens:
+                return
+            for field in responses:
+                response = field.get(request)
+                if response is not None and response.bytes is not None:
+                    size = int(response.bytes.limit())
+                    if size > 0:
+                        report.tokens.add(token)
+                        report.received[name] = report.received.get(name, 0) + size
+                    break
+        except Exception as exc:
+            p.counts["视频数据观察异常 " + type(exc).__name__] += 1
+
+
+class StreamWarmupHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        p = self.plugin
+        if not p.active or not on_ui_thread():
+            return
+        try:
+            doc, msg = param.args
+            if doc is None or msg is None or not eligible(msg) or not msg.hasVideoQualities():
+                return
+            media = msg.messageOwner.media
+            target = document_key(doc)
+            if not any(document_key(d) == target for d in [media.document, *items(media.alt_documents)]):
+                return
+            loader = jclass(M + "FileLoader")
+            if not param.thisObject.equals(loader.getInstance(msg.currentAccount)):
+                return
+            for quality in items(msg.videoQualities):
+                cached = candidate(quality, msg)
+                if cached is not None and document_key(cached[0].document) != target:
+                    # This entry warms up the initial stream, before the viewer selects a source.
+                    param.setResult(None)
+                    p.counts["跳过其他档开场预读"] += 1
+                    return
+        except Exception as exc:
+            p.counts["开场预读检查异常 " + type(exc).__name__] += 1
+
+
 class ManifestDownloadHook(MethodHook):
     def __init__(self, plugin):
         self.plugin = plugin
@@ -540,6 +612,8 @@ class StartupHook(MethodHook):
             if param.hasThrowable():
                 return
             choices, msg = param.args
+            if on_ui_thread():
+                p.local = None
             if choices is None or choices.size() < 2:
                 p.observation = None
                 p.counts["非多档"] += 1
@@ -583,6 +657,7 @@ class CacheFirstPlayback(BasePlugin):
     pending = prepared = None
     observation = notice_parent = None
     observe_downloads = False
+    payload_fields = ()
 
     def remember_startup(self, choices, msg, quality, source):
         if not self.track_preparation:
@@ -613,12 +688,12 @@ class CacheFirstPlayback(BasePlugin):
                 loader = jclass(M + "FileLoader")
                 files = {}
                 for quality in items(choices):
-                    label = min(quality.width, quality.height)
+                    label = quality_label(quality)
                     for variant in items(quality.uris):
                         doc = variant.document
                         if doc is not None and doc.size > 0:
                             files[str(loader.getAttachFileName(doc))] = (label, int(doc.size))
-                self.observation = PlaybackObservation(key, files, {})
+                self.observation = PlaybackObservation(key, files, {}, {}, set())
             self.observation.playback = "未确认本地播放"
         except Exception as exc:
             self.counts["观察范围检查异常 " + type(exc).__name__] += 1
@@ -627,11 +702,20 @@ class CacheFirstPlayback(BasePlugin):
         local = self.local
         if msg is None or local is None or not hasattr(msg, "getDialogId"):
             return None
-        current = viewer_message(local.player_ref.get())
+        if message_key(msg) != local.message:
+            return None
+        player = local.player_ref.get()
+        try:
+            current = viewer_message(player)
+        except Exception:
+            # Older builds can expose the chat preview's native visibility predicate
+            # even if a full-screen viewer accessor is unavailable to Python.
+            current = (msg if player is not None and local.startup
+                       and jclass(VIEWER).isPlayingMessage(msg) else None)
         if current is None or message_key(current) != local.message:
             self.local = None
             return None
-        if message_key(msg) == local.message and complete(local.source, current):
+        if complete(local.source, current):
             return local
         return None
 
@@ -693,6 +777,24 @@ class CacheFirstPlayback(BasePlugin):
         except Exception as exc:
             self.status += " · 下载观察不可用 " + type(exc).__name__
         try:
+            request = M + "FileLoadOperation$RequestInfo"
+            owner = jclass(request).getClass()
+            fields = tuple(owner.getDeclaredField(name) for name in
+                           ("requestToken", "response", "responseCdn"))
+            for field in fields:
+                field.setAccessible(True)
+            self._install("processRequestResult", (request, TL + "TL_error"), "boolean", False,
+                          DownloadPayloadHook, M + "FileLoadOperation")
+            self.payload_fields = fields
+            self.observe_downloads = True
+        except Exception as exc:
+            self.status += " · 视频数据观察不可用 " + type(exc).__name__
+        try:
+            self._install("startVideoStream", (TL + "Document", "java.lang.Object"),
+                          "void", False, StreamWarmupHook, M + "FileLoader")
+        except Exception as exc:
+            self.status += " · 开场预读入口不可用 " + type(exc).__name__
+        try:
             self._install("loadFile", (TL + "Document", "java.lang.Object", "int", "int"),
                           "void", False, ManifestDownloadHook, M + "FileLoader")
         except Exception as exc:
@@ -712,6 +814,7 @@ class CacheFirstPlayback(BasePlugin):
         self.local = self.selection = None
         self.pending = self.prepared = None
         self.observation = self.notice_parent = None
+        self.payload_fields = ()
         for handle in reversed(self.handles):
             self.unhook_method(handle)
         self.handles.clear()
@@ -721,10 +824,15 @@ class CacheFirstPlayback(BasePlugin):
         report = self.observation
         if report is not None:
             rows.append(Divider(text="最近视频 · " + report.playback))
+            for name, downloaded in report.received.copy().items():
+                quality, _ = report.files[name]
+                rows.append(Divider(text=f"{quality} · 收到视频数据 {downloaded / 1048576:.2f} MiB"))
+            if self.payload_fields and not report.received:
+                rows.append(Divider(text="未观察到该视频的网络视频数据"))
             for name, downloaded in report.progress.items():
                 quality, size = report.files[name]
                 progress = f"{downloaded / 1048576:.1f} / {size / 1048576:.1f} MiB"
-                rows.append(Divider(text=f"{quality}p · 文件进度 {progress}"))
+                rows.append(Divider(text=f"{quality} · 文件进度 {progress}"))
             if not report.progress:
                 rows.append(Divider(text="未观察到该视频的文件下载进度"))
         return rows + [

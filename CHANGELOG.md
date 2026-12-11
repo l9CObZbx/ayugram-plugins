@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Cache First 0.1.6 — Android test preview / 安卓测试预览
+
+- Distinguish original and transcoded renditions in diagnostics and count observed video payloads by file. Skip the current video's automatic opening warmup for another rendition when a verified complete copy is available.
+- 诊断区分原生档和转码档，并按文件统计观察到的视频数据。当前视频已有完整缓存时，跳过同一视频其他档的自动开场预读。
+
 ## Cache First 0.1.5 — Android test preview / 安卓测试预览
 
 - Pair the verified cache choice with the native player preparation before checking viewer accessors. Add a viewer field fallback and identify failed playback and bulletin stages in diagnostics.

@@ -134,7 +134,7 @@ class CacheFirstTests(unittest.TestCase):
                         m3u8uri=None,
                         manifestDocument=Obj(id=height + 10_000, dc_id=2),
                         refreshed=uri("file", file_path) if refresh else None)
-        return Quality(width=height * 2, height=height, uris=List([source]))
+        return Quality(width=height * 2, height=height, original=False, uris=List([source]))
 
     def run_hook(self, choices, native=None, eligible=True):
         param = Param(List(choices), self.msg, native)
@@ -324,7 +324,7 @@ class CacheFirstTests(unittest.TestCase):
         self.assertIs(self.run_hook(choices, native=choices[1]).result, choices[0])
         call = self.select(Obj(), choices, choices[0])
         self.finish(call)
-        self.assertEqual(self.plugin.observation.playback, "720p · 本地播放")
+        self.assertEqual(self.plugin.observation.playback, "转码 720p · 本地播放")
 
         def notify(event, args, center=nc):
             param = Param(event, args)
@@ -343,6 +343,58 @@ class CacheFirstTests(unittest.TestCase):
         self.msg.getId = lambda: 3
         self.run_hook(choices)
         self.assertEqual(self.plugin.observation.progress, {})
+
+    def test_payload_tracks_original_separately_and_ignores_disk_and_repeat_chunks(self):
+        self.plugin.observe_downloads = True
+        middle, original = self.quality(720, local=True), self.quality(720)
+        original.original = True
+        original.uris[0].document.id = original.uris[0].docId = 10_720
+        files[p.M + "FileLoader"] = Obj(getAttachFileName=lambda doc: str(doc.id))
+        self.run_hook([middle, original])
+        self.assertEqual(self.plugin.observation.files, {
+            "720": ("转码 720p", 100), "10720": ("原生 720p", 100),
+        })
+
+        self.plugin.payload_fields = (
+            Obj(getInt=lambda request: request.token), Obj(get=lambda request: request.response),
+        )
+        source = Obj(getFileName=lambda: "10720", currentAccount=0)
+        other = Obj(getFileName=lambda: "neighbor", currentAccount=0)
+        response = Obj(bytes=Obj(limit=lambda: 64))
+
+        def receive(operation, token, error=None):
+            param = Param(Obj(token=token, response=response), error)
+            param.thisObject = operation
+            p.DownloadPayloadHook(self.plugin).before_hooked_method(param)
+            self.assertEqual(param.writes, 0)
+
+        receive(source, 0)
+        receive(other, 1)
+        receive(source, 2, "failed")
+        receive(source, 3)
+        receive(source, 3)
+        self.assertEqual(self.plugin.observation.received, {"10720": 64})
+
+    def test_opening_warmup_skips_only_other_rendition_with_complete_cache(self):
+        middle, high = self.quality(720, local=True), self.quality(1080)
+        self.msg.videoQualities = List([middle, high])
+        self.msg.hasVideoQualities = lambda: True
+        loader = Obj()
+        files[p.M + "FileLoader"] = Obj(getInstance=lambda account: loader)
+
+        def warmup(doc, receiver=loader):
+            param = Param(doc, self.msg)
+            param.thisObject = receiver
+            with patch.object(p, "eligible", return_value=True):
+                p.StreamWarmupHook(self.plugin).before_hooked_method(param)
+            return param.writes
+
+        self.assertEqual(warmup(high.uris[0].document), 1)
+        self.assertEqual(warmup(middle.uris[0].document), 0)
+        self.assertEqual(warmup(Obj(id=9090, dc_id=2)), 0)
+        self.assertEqual(warmup(high.uris[0].document, Obj()), 0)
+        self.sizes.clear()
+        self.assertEqual(warmup(high.uris[0].document), 0)
 
     def test_automatic_quality_returns_to_cache_and_skips_when_none(self):
         choices = [self.quality(720, local=True), self.quality(1080)]

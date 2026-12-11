@@ -1,6 +1,6 @@
 # 缓存优先播放 · Cache First
 
-插件 ID 为 `ayu_cache_first_playback`。0.1.5 是 AyuGram 20261104 Full 的安卓测试预览。若已装旧的 `ayu_cached_fullscreen_quality`，先在插件页停用旧插件，以免两者同时选档。
+插件 ID 为 `ayu_cache_first_playback`。0.1.6 是 AyuGram 20261104 Full 的安卓测试预览。若已装旧的 `ayu_cached_fullscreen_quality`，先在插件页停用旧插件，以免两者同时选档。
 
 ## 播放与请求
 
@@ -9,7 +9,8 @@
 - 首次起播和手动选择完整缓存档都使用本地文件。播放器给这次选档构建 HLS 清单时，插件只跳过同一个全屏播放器的这一次调用。联网时手动选择未缓存档走原生播放，切回自动时重新查找完整缓存。离线且正在本地播放时，手动点未缓存档会继续播放当前缓存，避免留下切档请求或记住这次选择。
 - 播放器成功采用已核验的本地文件后，等全屏查看器就绪，在上方用 Telegram 原生提示显示“本地播放”。样式跟随 Telegram 主题，英文界面显示“Playing from cache”。“查看播放结果”可区分本地直读、原生提示显示和提示异常。
 - 当前消息正在本地播放时，按账号、会话、消息以及文档 ID 和数据中心匹配请求。跳过原生聊天列表请求的其他档位清单，把同一消息的其他档位自动视频预览改用本地文件。相邻视频预载、手动下载和批量缓存沿用原生路径。
-- 在插件设置的“查看播放结果”里，可以看最近一条合格多档视频的本地播放状态，以及观察到的各档原生文件进度。退出和重开同一视频会保留进度，打开另一条视频会换成新记录。进度是已加载的文件大小，可能包含原本已有的部分缓存。打开前已入队的下载仍由原生处理。缺少对应方法的构建会在设置页显示不可用。
+- 在提供 `startVideoStream` 开场预读入口的构建上，如果同一视频的另一档已有完整缓存，插件跳过这次开场预读。播放器正常切档和现有下载队列由原生处理。
+- 在“查看播放结果”中，原生 720p 和转码 720p 分开显示。文件进度是已加载的大小，可能包含旧缓存。“收到视频数据”是该视频在观察期间经由原生下载操作收到的视频分片大小，排除本地预载回读和重复处理的分片。退出和重开同一视频会保留观察记录，切到另一条视频会重新记录。这里的字节数只覆盖该视频进入受监控下载方法的分片，应用总流量和观察开始前的数据需用设备流量记录核对。缺少对应方法的构建会在设置页显示不可用。
 
 [播放器选档与直读](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java#L776-L850) · [聊天列表清单](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java#L6662-L6669) · [聊天列表自动预览](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java#L10257-L10278)
 
