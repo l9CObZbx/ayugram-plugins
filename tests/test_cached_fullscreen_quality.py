@@ -259,6 +259,34 @@ class Entry(unittest.TestCase):
         self.plugin.on_plugin_unload(); self.methods.pop(2); self.plugin.on_plugin_load()
         self.assertIsNone(self.plugin.callback)
         self.assertIn("No usable hook", self.plugin.create_settings()[0].subtext)
+    def test_settings_probe_keeps_working_after_startup_mismatch(self):
+        self.plugin.on_plugin_unload()
+        self.views[2:] = [method("msgObfuscated", (), p.MSG, 2),
+                          method("getVideoPlayer", (), p.P, 1)]
+        self.plugin.on_plugin_load()
+        rows = [row.text for row in self.plugin.create_settings()]
+        self.assertIn("D0 · D3 / LookupError", rows)
+        self.assertIn("D5 · preparePlayer OK", rows)
+        self.assertIn("D6 · getSavedQuality OK", rows)
+        self.assertTrue(any("msgObfuscated" in row for row in rows))
+
+    def test_viewer_probe_reports_nonmatching_shape_without_hook(self):
+        self.plugin.on_plugin_unload()
+        self.views[:2] = [method("viewerCandidate", p.SHORT[:4], "void", 2)]
+        self.plugin.on_plugin_load()
+        prior = len(self.plugin.hooks)
+        rows = [row.text for row in self.plugin.create_settings()]
+        self.assertIn("D1 · Viewer 0/2", rows)
+        self.assertTrue(any("viewerCandidate" in row for row in rows))
+        self.assertEqual(len(self.plugin.hooks), prior)
+
+    def test_registration_failure_has_distinct_stage(self):
+        self.plugin.on_plugin_unload()
+        self.plugin.hook_method = lambda method, callback: None
+        self.plugin.on_plugin_load()
+        self.assertIn("D0 · H-V1 / LookupError",
+                      [row.text for row in self.plugin.create_settings()])
+
     def test_wrong_return(self):
         self.plugin.on_plugin_unload(); self.methods[2].getReturnType=const(Obj(getName=const("int")))
         self.plugin.on_plugin_load(); self.assertIsNone(self.plugin.callback)

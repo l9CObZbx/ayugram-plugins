@@ -8,27 +8,27 @@
       "name": "Cached fullscreen quality · 全屏缓存画质",
       "description": "Experimental: prefer the highest complete local video quality / 实验功能：首次播放优先最高完整缓存画质",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.12",
+      "version": "0.1.13",
       "category": [
         "media"
       ],
       "file": "plugins/ayu_cached_fullscreen_quality.plugin",
-      "sha256": "dcd9926fcf5793021af66897e36c5f688d26b675d28c4abecda63fa694afa1b2",
-      "size": 15973
+      "sha256": "04d954b79751bb98c7b2ec61148932391fd18251292428f120221e041c95b3e3",
+      "size": 18937
     },
     {
       "id": "ayu_batch_download",
       "name": "Batch Download",
       "description": "Queue selected chat media in the native cache / 批量缓存选中的聊天媒体",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.12",
+      "version": "0.1.13",
       "category": [
         "media",
         "chats",
         "tools"
       ],
       "file": "plugins/batch_download.plugin",
-      "sha256": "292e56b47dcf07fa1d8cbc2f95b7c87bbe12f21192271fc56ac90c440b2454c9",
+      "sha256": "8ddc61bb1f8d278242184ed6ed848dbdf9495b7346f8c7df3b6f4151003e7bb9",
       "size": 27690
     },
     {
@@ -36,13 +36,13 @@
       "name": "Media Organizer",
       "description": "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.12",
+      "version": "0.1.13",
       "category": [
         "chats",
         "tools"
       ],
       "file": "plugins/media_organizer.plugin",
-      "sha256": "41e1b51131e14ca07140320be26dc41358ad8fbf5fd0f3006dfd88450b070905",
+      "sha256": "4d0270ebe8c06f28bd2dcb41b3bc36887d30586d5e4221a28d5b5b037ed171d2",
       "size": 80993
     }
   ]

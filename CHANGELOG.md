@@ -1,5 +1,11 @@
 # Changelog / 更新日志
 
+## 0.1.13 — Read-only player diagnostics / 播放器只读诊断
+
+- Adds startup failure stages and read-only Java declaration checks to the cache-quality settings.
+  No video playback or private media access is needed to read the diagnostic report.
+- 在全屏缓存画质设置页增加播放器接口诊断。选档逻辑未改；另两个插件仅同步版本号。
+
 ## 0.1.12 — Fullscreen cached startup / 全屏缓存起播
 
 - Select a verified local quality at native player startup within the active PhotoViewer call. Add per-stage settings counters and offline regression coverage. Android test preview.

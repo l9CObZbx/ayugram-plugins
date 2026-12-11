@@ -11,7 +11,7 @@ __id__ = "ayu_cached_fullscreen_quality"
 __name__ = "Cached fullscreen quality · 全屏缓存画质"
 __description__ = "Experimental: prefer the highest complete local video quality / 实验功能：首次播放优先最高完整缓存画质"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.12"
+__version__ = "0.1.13"
 __category__ = ["media"]
 
 M = "org.telegram.messenger."
@@ -55,6 +55,60 @@ def viewer_methods():
                 and str(method.getReturnType().getName()) == "void"):
             matches[args].append(method)
     return [methods[0] for methods in matches.values() if len(methods) == 1]
+
+
+PROBES = (
+    ("D2", V, "getVideoPlayer", (), P, False),
+    ("D3", V, "getCurrentMessageObject", (), MSG, False),
+    ("D4", Q, "getDownloadUri", (), U, False),
+    ("D5", P, "preparePlayer", (AL, Q), "void", False),
+    ("D6", P, "getSavedQuality", (AL, MSG), Q, True),
+)
+
+
+def method_candidates(owner, accept):
+    # Reflected declaration metadata only: never invoke or read a Java member.
+    found = set()
+    for method in jclass(owner).getClass().getDeclaredMethods():
+        args = tuple(str(x.getName()) for x in method.getParameterTypes())
+        result = str(method.getReturnType().getName())
+        flags = int(method.getModifiers())
+        if accept(args, result, flags):
+            name = str(method.getName())[:48]
+            mini = lambda t: t.rsplit(".", 1)[-1].rsplit("$", 1)[-1]
+            prefix = "S" if flags & 8 else "P" if flags & 1 else "p" if flags & 2 else "-"
+            sig = f"{prefix}:{name}({','.join(map(mini, args))}):{mini(result)}"
+            found.add(sig[:132])
+    ordered = sorted(found)
+    return ordered[:6] + ([f"+{len(ordered)-6}"] if len(ordered) > 6 else [])
+
+
+def diagnostics(stage, error_kind):
+    # Settings reads only Java declarations. It does not install additional
+    # hooks, start a player, inspect messages, or access media or the network.
+    rows = [f"D0 · {stage}" + (f" / {error_kind}" if error_kind else "")]
+    try:
+        methods = viewer_methods()
+        rows.append(f"D1 · Viewer {len(methods)}/2")
+        if len(methods) < 2:
+            matches = method_candidates(V, lambda args, res, flags:
+                                        len(args) >= 2 and args[0] in (AL, URI)
+                                        and (res == "void" or args.count("boolean") >= 2))
+            rows.extend(f"V · {entry}" for entry in matches)
+    except Exception as exc:
+        rows.append(f"D1 · {type(exc).__name__}")
+    for code, owner, name, args, result, static in PROBES:
+        try:
+            signature(owner, name, args, result, static)
+            rows.append(f"{code} · {name} OK")
+        except Exception as exc:
+            rows.append(f"{code} · {name} {type(exc).__name__}")
+            try:
+                variants = method_candidates(owner, lambda a, r, f: a == args and r == result)
+            except Exception:
+                variants = ()
+            rows.extend(f"{code}+ · {entry}" for entry in variants)
+    return rows
 
 
 def thread_id():
@@ -308,6 +362,7 @@ class _Prepare(MethodHook):
 class CachedFullscreenQuality(BasePlugin):
     scope = callback = None
     calls = complete = changed = errors = 0
+    load_stage, load_error = "not-loaded", ""
 
     @property
     def ui_calls(self):
@@ -322,23 +377,31 @@ class CachedFullscreenQuality(BasePlugin):
             return
         self.calls = self.complete = self.changed = self.errors = 0
         self.frames, self.skips, self.handles = {}, Counter(), []
+        self.load_stage, self.load_error = "D1", ""
         try:
             methods = viewer_methods()
             if not methods:
                 raise LookupError(V)
-            signature(V, "getVideoPlayer", (), P, False)
-            signature(V, "getCurrentMessageObject", (), MSG, False)
-            signature(Q, "getDownloadUri", (), U, False)
-            prepare = signature(P, "preparePlayer", (AL, Q), "void", False)
+            for code, owner, name, args, result, static in PROBES[:4]:
+                self.load_stage = code
+                prepare = signature(owner, name, args, result, static)
             scope, callback = _Viewer(self), _Prepare(self)
-            for method, hook in [(m, scope) for m in methods] + [(prepare, callback)]:
-                handle = self.hook_method(method, hook)
+            for i, method in enumerate(methods, 1):
+                self.load_stage = f"H-V{i}"
+                handle = self.hook_method(method, scope)
                 if handle is None:
                     raise LookupError("hook")
                 self.handles.append(handle)
+            self.load_stage = "H-P"
+            handle = self.hook_method(prepare, callback)
+            if handle is None:
+                raise LookupError("hook")
+            self.handles.append(handle)
             self.scope, self.callback = scope, callback
-        except Exception:
+            self.load_stage = "OK"
+        except Exception as exc:
             self.errors += 1
+            self.load_error = type(exc).__name__
             self.on_plugin_unload()
 
     def on_plugin_unload(self):
@@ -371,6 +434,8 @@ class CachedFullscreenQuality(BasePlugin):
                    "length": "类型或长度不符", "missing": "文件不可用", "empty": "无完整候选",
                    "selected": "原生已选", "codec": "多编码来源未核实"}
         rows = [Switch(key="enabled", text=label, subtext=state, default=True), Divider(text=detail)]
+        rows.append(Divider(text="v0.1.13 · " + ("只读接口诊断" if zh else "Read-only API diagnostics")))
+        rows.extend(Divider(text=row) for row in diagnostics(self.load_stage, self.load_error))
         for key, count in sorted(getattr(self, "skips", {}).items()):
             rows.append(Divider(text=f"{reasons[key] if zh else key} {count}"))
         return rows
