@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Cache First 0.1.7 — Android test preview / 安卓测试预览
+
+- Show the same native cache notice when a single-quality video starts from a verified complete local file. Keep native playback and downloads for these videos.
+- 单档视频从已核验的完整本地文件起播时，也显示原生“本地播放”提示。此类视频沿用原生播放和下载。
+
 ## Cache First 0.1.6 — Android test preview / 安卓测试预览
 
 - Distinguish original and transcoded renditions in diagnostics and count observed video payloads by file. Skip the current video's automatic opening warmup for another rendition when a verified complete copy is available.

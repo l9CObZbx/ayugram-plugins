@@ -9,7 +9,7 @@ API key, telemetry, or third-party Python requirements.
 | --- | --- |
 | [Batch Download](plugins/batch_download.plugin) | Select media from a chat to request native caching, with an offline-cache icon, non-blocking empty-state feedback, an immediate count/size bulletin, and an optional Wi-Fi guard. |
 | [Media Organizer](plugins/media_organizer.plugin) | Start with the original album boundaries, and reorder or regroup on a thumbnail grid before choosing a permitted chat or explicit forum topic in the native picker. Original messages stay untouched. |
-| [Cache First · 缓存优先播放](plugins/ayu_cache_first_playback.plugin) | Independent v0.1.6 preview for AyuGram 20261104 Full. Play complete local copies and distinguish original and transcoded downloads in settings. [Details](docs/cache-first-playback.md). |
+| [Cache First · 缓存优先播放](plugins/ayu_cache_first_playback.plugin) | Independent v0.1.7 preview for AyuGram 20261104 Full. Play complete local copies and show a cache notice for both single- and multi-quality videos. [Details](docs/cache-first-playback.md). |
 
 **Compatibility:** use a plugin-capable AyuGram **Full** build, not Lite. The
 2026-11-04 Full release is based on exteraGram 13.1.1. Source review and Python

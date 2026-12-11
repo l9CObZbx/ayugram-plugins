@@ -187,6 +187,82 @@ class CacheFirstTests(unittest.TestCase):
     def finish(self, call):
         p.SelectionHook(self.plugin).after_hooked_method(call)
 
+    def test_single_rendition_native_file_shows_top_notice_without_intercepting(self):
+        self.ordinary_message()
+        self.msg.hasVideoQualities = lambda: False
+        raw = self.msg.messageOwner
+        raw.media.document.size = self.sizes["video.mp4"] = 100
+        raw.attachPath = ""
+        files[p.M + "FileLoader"] = Obj(getInstance=lambda account: Obj(
+            getPathToAttach=lambda doc, cache_only: Obj(
+                getAbsolutePath=lambda: "video.mp4" if cache_only else "missing.mp4")))
+        player = Obj()
+        self.viewer.getVideoPlayer = lambda: player
+        param = Param(uri("file", "video.mp4"), "other")
+        param.thisObject = player
+        param.args.extend([1, 0])
+        original_args = list(param.args)
+        hook = p.SingleSourceHook(self.plugin)
+
+        hook.after_hooked_method(param)
+        hook.after_hooked_method(param)
+
+        self.assertEqual(self.notices, [("本地播放", True)])
+        self.assertEqual(param.args, original_args)
+        self.assertEqual(param.writes, 0)
+        self.assertIsNone(self.plugin.local)
+        self.assertIsNone(self.plugin.observation)
+
+    def test_single_rendition_notice_requires_active_viewer_and_complete_local_source(self):
+        self.ordinary_message()
+        self.msg.hasVideoQualities = lambda: False
+        raw = self.msg.messageOwner
+        raw.media.document.size, raw.attachPath = 100, "video.mp4"
+        self.sizes["video.mp4"] = 99
+        player = Obj()
+        self.viewer.getVideoPlayer = lambda: player
+        param = Param(None, None)
+        param.thisObject = player
+        hook = p.SingleSourceHook(self.plugin)
+        local = uri("file", "video.mp4")
+        param.args = [local, "other"]
+        hook.after_hooked_method(param)
+
+        self.sizes["video.mp4"] = 100
+        for source, offset in ((uri("tg", "video.mp4"), 0), (local, 1)):
+            param.args = [source, "other", 1, offset]
+            hook.after_hooked_method(param)
+        param.args = [local, "other"]
+        self.msg.hasVideoQualities = lambda: True
+        hook.after_hooked_method(param)
+        self.msg.hasVideoQualities = lambda: False
+        self.viewer.getVideoPlayer = Obj
+        hook.after_hooked_method(param)
+
+        self.assertEqual(self.notices, [])
+        self.assertEqual(param.writes, 0)
+        self.assertIsNone(self.plugin.single)
+
+    def test_single_rendition_list_uses_native_media_item_for_notice(self):
+        self.ordinary_message()
+        self.msg.hasVideoQualities = lambda: False
+        quality = self.quality(720, local=True)
+        config = Obj(uri=uri("tg", "720"))
+        player = Obj(player=Obj(getCurrentMediaItem=lambda: Obj(localConfiguration=config)))
+        self.viewer.getVideoPlayer = lambda: player
+        param = Param(List([quality]), None)
+        param.thisObject = player
+        hook = p.PrepareHook(self.plugin)
+
+        hook.after_hooked_method(param)
+        self.assertEqual(self.notices, [])
+        config.uri = quality.getDownloadUri().uri
+        hook.after_hooked_method(param)
+
+        self.assertEqual(self.notices, [("本地播放", True)])
+        self.assertEqual(param.writes, 0)
+        self.assertIsNone(self.plugin.local)
+
     def test_cached_start_manual_cached_and_explicit_network_selection(self):
         player = Obj()
         hit = self.multi_hit()
@@ -465,6 +541,7 @@ class CacheFirstTests(unittest.TestCase):
                        getReturnType=lambda: java_type(result), setAccessible=lambda flag: None)
         methods = [
             method("getSavedQuality", (array, p.M + "MessageObject"), quality, 9),
+            method("preparePlayer", ("android.net.Uri", "java.lang.String", "int", "long"), "void", 1),
             method("setSelectedQuality", ("boolean", quality), "void", 2),
             method("makeManifest", (array,), "android.net.Uri", 1),
             method("preparePlayer", (array, quality), "void", 1),
@@ -483,7 +560,7 @@ class CacheFirstTests(unittest.TestCase):
             plugin = p.CacheFirstPlayback()
             installed, removed, hooks = [], [], {}
             def install(member, hook):
-                if member is methods[1] and not private_available:
+                if member is methods[2] and not private_available:
                     return None
                 hooks[type(hook).__name__] = hook
                 installed.append(member)
@@ -493,7 +570,7 @@ class CacheFirstTests(unittest.TestCase):
             self.assertTrue(plugin.active)
             self.assertEqual(plugin.direct, private_available)
             self.assertEqual(plugin.track_preparation, private_available)
-            self.assertEqual(installed, methods + [download, preview] if private_available else methods[:1])
+            self.assertEqual(installed, methods + [download, preview] if private_available else methods[:2])
             # Follow PhotoViewer's getSavedQuality -> preparePlayer -> initial selection chain.
             choices = List([self.quality(720, local=True), self.quality(1080)])
             choices[0].uris.append(self.quality(721).uris[0])

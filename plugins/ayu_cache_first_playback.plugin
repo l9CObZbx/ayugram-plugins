@@ -1,4 +1,4 @@
-"""Local playback for ordinary multi-quality videos (AyuGram Full)."""
+"""Cached playback and local-source notices for ordinary videos (AyuGram Full)."""
 from collections import Counter
 from dataclasses import dataclass
 from base_plugin import BasePlugin, MethodHook
@@ -9,7 +9,7 @@ __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
 __description__ = "完整缓存直接播放，跳过这条视频的其他画质预览请求 / Play complete cached video directly."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.6"
+__version__ = "0.1.7"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -80,7 +80,10 @@ def complete(source, msg):
     if not any(d.id == doc.id and d.dc_id == doc.dc_id
                for d in [media.document, *items(media.alt_documents)]):
         return False
-    uri = source.uri
+    return complete_file(source.uri, doc.size)
+
+
+def complete_file(uri, size):
     if (uri is None or str(uri.getScheme()).lower() != "file"
             or uri.getAuthority() or uri.getQuery() or uri.getFragment()):
         return False
@@ -88,7 +91,7 @@ def complete(source, msg):
     if not path:
         return False
     file = jclass("java.io.File")(path)
-    return file.isFile() and int(file.length()) == int(doc.size)
+    return size > 0 and file.isFile() and int(file.length()) == int(size)
 
 
 def candidate(quality, msg):
@@ -180,29 +183,32 @@ def quality_label(quality):
     return f"{kind} {min(quality.width, quality.height)}p"
 
 
-def viewer_notice(plugin, zh, en, warning=False):
+def viewer_notice(plugin, zh, en, warning=False, single=False):
     try:
         from android_utils import run_on_ui_thread
 
         viewer = jclass(VIEWER).getInstance()
-        local = plugin.local
+        local = plugin.single if single else plugin.local
         if local is None:
             return
 
         def show(retry=True):
             stage = "检查会话"
             try:
-                if not plugin.active or plugin.local is not local:
+                current_notice = plugin.single if single else plugin.local
+                if not plugin.active or current_notice is not local:
                     return
                 try:
                     current = viewer_message(local.player_ref.get())
                     if current is None or message_key(current) != local.message:
                         return
-                    if not warning and not complete(local.source, current):
+                    if single and not complete_file(local.uri, local.size):
+                        return
+                    if not single and not warning and not complete(local.source, current):
                         return
                 except Exception:
                     # Startup already bound this local playback to the native prepare call.
-                    if warning or not local.startup:
+                    if single or warning or not local.startup:
                         raise
                 stage = "取得播放器容器"
                 if plugin.notice_parent is None:
@@ -268,6 +274,14 @@ class LocalPlayback:
 
 
 @dataclass
+class SinglePlayback:
+    player_ref: object
+    message: tuple
+    uri: object
+    size: int
+
+
+@dataclass
 class PlaybackObservation:
     message: tuple
     files: dict
@@ -296,8 +310,39 @@ class PrepareHook(MethodHook):
 
     def after_hooked_method(self, param):
         p = self.plugin
-        if p.prepared is not None and on_ui_thread() and p.prepared[0].equals(param.thisObject):
+        if not p.active or not on_ui_thread():
+            return
+        if p.prepared is not None and p.prepared[0].equals(param.thisObject):
             p.prepared = None
+        try:
+            choices = param.args[0]
+            if param.hasThrowable() or choices is None or choices.size() != 1:
+                return
+            player = param.thisObject
+            item = player.player.getCurrentMediaItem()
+            config = item.localConfiguration if item is not None else None
+            if config is not None:
+                p.notice_single(player, config.uri, choices.get(0).getDownloadUri())
+        except Exception as exc:
+            p.counts["单档本地检查异常 " + type(exc).__name__] += 1
+
+
+class SingleSourceHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        p = self.plugin
+        if not p.active or not on_ui_thread():
+            return
+        try:
+            uri, source_type, *options = param.args
+            byte_offset = int(options[1]) if options else 0
+            if param.hasThrowable() or str(source_type) != "other" or byte_offset:
+                uri = None
+            p.notice_single(param.thisObject, uri)
+        except Exception as exc:
+            p.counts["单档本地检查异常 " + type(exc).__name__] += 1
 
 
 class SelectionHook(MethodHook):
@@ -654,10 +699,43 @@ class CacheFirstPlayback(BasePlugin):
     direct = False
     track_preparation = False
     local = selection = None
+    single = None
     pending = prepared = None
     observation = notice_parent = None
     observe_downloads = False
     payload_fields = ()
+
+    def notice_single(self, player, uri, source=None):
+        previous = self.single
+        same_player = previous is not None and player.equals(previous.player_ref.get())
+        if same_player:
+            self.single = None
+        if uri is None or str(uri.getScheme()).lower() != "file":
+            return
+        msg = viewer_message(player)
+        if msg is None or msg.hasVideoQualities() or not eligible(msg):
+            return
+        if source is not None and uri.equals(source.uri) and complete(source, msg):
+            size = int(source.document.size)
+        else:
+            raw = msg.messageOwner
+            doc = raw.media.document
+            size = int(doc.size)
+            if not complete_file(uri, size):
+                return
+            path = str(uri.getPath())
+            if not raw.attachPath or path != str(raw.attachPath):
+                loader = jclass(M + "FileLoader").getInstance(msg.currentAccount)
+                native_files = (loader.getPathToAttach(doc, cache_only) for cache_only in (False, True))
+                if not any(file is not None and path == str(file.getAbsolutePath()) for file in native_files):
+                    return
+        key = message_key(msg)
+        if same_player and previous.message == key and uri.equals(previous.uri):
+            self.single = previous
+            return
+        self.single = SinglePlayback(jclass("java.lang.ref.WeakReference")(player), key, uri, size)
+        self.counts["单档本地播放"] += 1
+        viewer_notice(self, "本地播放", "Playing from cache", single=True)
 
     def remember_startup(self, choices, msg, quality, source):
         if not self.track_preparation:
@@ -750,6 +828,17 @@ class CacheFirstPlayback(BasePlugin):
         except Exception as exc:
             self.status = "挂钩失败 · " + type(exc).__name__
             return
+        uri, string = "android.net.Uri", "java.lang.String"
+        try:
+            self._install("preparePlayer", (uri, string, "int", "long"), "void", False,
+                          SingleSourceHook)
+        except LookupError:
+            try:
+                self._install("preparePlayer", (uri, string), "void", False, SingleSourceHook)
+            except Exception as exc:
+                self.status += " · 单档提示不可用 " + type(exc).__name__
+        except Exception as exc:
+            self.status += " · 单档提示不可用 " + type(exc).__name__
         try:
             self._install("setSelectedQuality", ("boolean", quality), "void", False, SelectionHook)
             self._install("makeManifest", (array,), "android.net.Uri", False, ManifestHook)
@@ -812,6 +901,7 @@ class CacheFirstPlayback(BasePlugin):
         self.active = self.direct = self.observe_downloads = False
         self.track_preparation = False
         self.local = self.selection = None
+        self.single = None
         self.pending = self.prepared = None
         self.observation = self.notice_parent = None
         self.payload_fields = ()
