@@ -255,6 +255,45 @@ class CacheFirstTests(unittest.TestCase):
             pending.pop()[0]()
             self.assertEqual(self.notices, [("本地播放", True)])
 
+    def test_startup_binds_exact_native_list_without_viewer_accessors(self):
+        class IdentityMap:
+            def put(self, key, value):
+                self.key = key
+
+            def containsKey(self, key):
+                return key is self.key
+
+        files["java.util.IdentityHashMap"] = IdentityMap
+        self.plugin.track_preparation = True
+        player = Obj()
+        queued = []
+        ui = module("android_utils", run_on_ui_thread=lambda fn, delay=0: queued.append(fn))
+        with patch.dict(sys.modules, {"android_utils": ui}):
+            first = self.multi_hit()
+            wrong = Param(List(first.args[0]), first.result)
+            wrong.thisObject = player
+            p.PrepareHook(self.plugin).before_hooked_method(wrong)
+            self.assertIsNone(self.plugin.prepared)
+
+            hit = self.multi_hit()
+            prepare = Param(hit.args[0], hit.result)
+            prepare.thisObject = player
+            p.PrepareHook(self.plugin).before_hooked_method(prepare)
+            select = Param(True, hit.result)
+            select.thisObject = player
+            p.SelectionHook(self.plugin).before_hooked_method(select)
+            self.assertEqual(self.manifest(player, List(hit.args[0])).writes, 0)
+            self.assertIsNone(self.manifest(player, hit.args[0]).result)
+            self.finish(select)
+            p.PrepareHook(self.plugin).after_hooked_method(prepare)
+
+        for callback in queued:
+            callback()
+        self.assertEqual(self.plugin.counts["起播配对成功"], 1)
+        self.assertEqual(self.plugin.counts["本地直读"], 1)
+        self.assertEqual(self.notices, [("本地播放", True)])
+        self.assertIsNone(self.plugin.prepared)
+
     def test_offline_unavailable_quality_does_not_reach_native_selection(self):
         choices = [self.quality(720, local=True), self.quality(1080)]
         call = self.select(Obj(), choices, choices[0])
@@ -376,6 +415,7 @@ class CacheFirstTests(unittest.TestCase):
             method("getSavedQuality", (array, p.M + "MessageObject"), quality, 9),
             method("setSelectedQuality", ("boolean", quality), "void", 2),
             method("makeManifest", (array,), "android.net.Uri", 1),
+            method("preparePlayer", (array, quality), "void", 1),
             method("setSelectedQuality", ("int",), "void", 1),
         ]
         location, string = p.M + "ImageLocation", "java.lang.String"
@@ -400,6 +440,7 @@ class CacheFirstTests(unittest.TestCase):
             plugin.on_plugin_load()
             self.assertTrue(plugin.active)
             self.assertEqual(plugin.direct, private_available)
+            self.assertEqual(plugin.track_preparation, private_available)
             self.assertEqual(installed, methods + [download, preview] if private_available else methods[:1])
             # Follow PhotoViewer's getSavedQuality -> preparePlayer -> initial selection chain.
             choices = List([self.quality(720, local=True), self.quality(1080)])

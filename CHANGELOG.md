@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Cache First 0.1.5 — Android test preview / 安卓测试预览
+
+- Pair the verified cache choice with the native player preparation before checking viewer accessors. Add a viewer field fallback and identify failed playback and bulletin stages in diagnostics.
+- 把已经核验的缓存档与实际起播的播放器和原画质列表配对。查看器访问器不可用时尝试读取原生字段，诊断显示直读和提示失败的具体阶段。
+
 ## Cache First 0.1.4 — Android test preview / 安卓测试预览
 
 - Use Telegram's themed success and error bulletins above the video. Confirm the native local-selection branch without reflecting into Media3 source creation, and wait for the full-screen viewer before showing the notice.

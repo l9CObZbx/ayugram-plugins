@@ -8,13 +8,13 @@
       "name": "缓存优先播放 · Cache First",
       "description": "完整缓存直接播放，跳过这条视频的其他画质预览请求 / Play complete cached video directly.",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.4",
+      "version": "0.1.5",
       "category": [
         "media"
       ],
       "file": "plugins/ayu_cache_first_playback.plugin",
-      "sha256": "ae641582903c56b1dadbd9e27cc1554c8f5b6ed4b1818492c279a9435680c7db",
-      "size": 25606
+      "sha256": "bc61f58586f5f7ffe35044206ae3b307e2d153e539e341674966427f8accfef3",
+      "size": 29748
     },
     {
       "id": "ayu_batch_download",

@@ -9,7 +9,7 @@ __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
 __description__ = "完整缓存直接播放，跳过这条视频的其他画质预览请求 / Play complete cached video directly."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -146,10 +146,24 @@ def on_ui_thread():
         return False
 
 
+def viewer_state(viewer):
+    try:
+        return viewer.getVideoPlayer(), viewer.getCurrentMessageObject(), viewer.isVisible()
+    except AttributeError:
+        owner = jclass(VIEWER).getClass()
+        player, message, visible = (owner.getDeclaredField(name) for name in
+                                    ("videoPlayer", "currentMessageObject", "isVisible"))
+        for field in (player, message, visible):
+            field.setAccessible(True)
+        return player.get(viewer), message.get(viewer), visible.getBoolean(viewer)
+
+
 def viewer_message(player):
-    viewer = jclass(VIEWER).getInstance()
-    if player is not None and viewer.isVisible() and player.equals(viewer.getVideoPlayer()):
-        return viewer.getCurrentMessageObject()
+    if player is None:
+        return None
+    current, msg, visible = viewer_state(jclass(VIEWER).getInstance())
+    if visible and player.equals(current):
+        return msg
     return None
 
 
@@ -166,20 +180,26 @@ def viewer_notice(plugin, zh, en, warning=False):
         from android_utils import run_on_ui_thread
 
         viewer = jclass(VIEWER).getInstance()
-        player, msg = viewer.getVideoPlayer(), viewer.getCurrentMessageObject()
-        if player is None or msg is None:
+        local = plugin.local
+        if local is None:
             return
-        key = message_key(msg)
 
         def show(retry=True):
+            stage = "检查会话"
             try:
-                if not plugin.active:
+                if not plugin.active or plugin.local is not local:
                     return
-                current = viewer_message(player)
-                if current is None or message_key(current) != key:
-                    return
-                if not warning and plugin.local_for(current) is None:
-                    return
+                try:
+                    current = viewer_message(local.player_ref.get())
+                    if current is None or message_key(current) != local.message:
+                        return
+                    if not warning and not complete(local.source, current):
+                        return
+                except Exception:
+                    # Startup already bound this local playback to the native prepare call.
+                    if warning or not local.startup:
+                        raise
+                stage = "取得播放器容器"
                 if plugin.notice_parent is None:
                     field = jclass(VIEWER).getClass().getDeclaredField("containerView")
                     field.setAccessible(True)
@@ -193,6 +213,7 @@ def viewer_notice(plugin, zh, en, warning=False):
                     return
                 lang = jclass(M + "LocaleController").getInstance().getCurrentLocale().getLanguage()
                 text = zh if str(lang) == "zh" else en
+                stage = "显示原生提示"
                 factory = jclass("org.telegram.ui.Components.BulletinFactory").of(parent, None)
                 bulletin = (factory.createErrorBulletin(text) if warning
                             else factory.createSuccessBulletin(text))
@@ -201,7 +222,7 @@ def viewer_notice(plugin, zh, en, warning=False):
                 if bulletin.isShowing():
                     plugin.counts["原生提示已显示"] += 1
             except Exception as exc:
-                plugin.counts["提示异常 " + type(exc).__name__] += 1
+                plugin.counts["提示异常 " + stage + " " + type(exc).__name__] += 1
 
         # Opening the viewer can still be animating when native selection returns.
         run_on_ui_thread(show, 0 if warning else 250)
@@ -217,6 +238,17 @@ class PlaybackSelection:
     source: object
     already_local: bool
     direct: bool
+    choices: object
+    identity: object = None
+
+
+@dataclass
+class StartupSelection:
+    message: object
+    quality: object
+    source: object
+    choices: object
+    identity: object
 
 
 @dataclass
@@ -226,6 +258,8 @@ class LocalPlayback:
     source: object
     videos: set
     manifests: set
+    choices: object
+    startup: bool
 
 
 @dataclass
@@ -236,6 +270,29 @@ class PlaybackObservation:
     playback: str = "未确认本地播放"
 
 
+class PrepareHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        p = self.plugin
+        if not p.direct or p.pending is None or not on_ui_thread():
+            return
+        pending, p.pending = p.pending, None
+        try:
+            choices, quality = param.args
+            if pending.identity.containsKey(choices) and pending.quality.equals(quality):
+                p.prepared = (param.thisObject, pending)
+                p.counts["起播配对成功"] += 1
+        except Exception as exc:
+            p.counts["起播配对异常 " + type(exc).__name__] += 1
+
+    def after_hooked_method(self, param):
+        p = self.plugin
+        if p.prepared is not None and on_ui_thread() and p.prepared[0].equals(param.thisObject):
+            p.prepared = None
+
+
 class SelectionHook(MethodHook):
     def __init__(self, plugin):
         self.plugin = plugin
@@ -244,27 +301,42 @@ class SelectionHook(MethodHook):
         p = self.plugin
         if not p.active or not p.direct or not on_ui_thread():
             return
+        stage = "准备起播"
         try:
             player = param.thisObject
+            quality = param.args[1]
+            prepared = p.prepared
+            if prepared is not None and prepared[0].equals(player):
+                pending = prepared[1]
+                if pending.quality.equals(quality):
+                    p.local = None
+                    p.selection = PlaybackSelection(player, pending.message, quality, pending.source,
+                                                    False, quality.uris.size() == 1,
+                                                    items(pending.choices), pending.identity)
+                    return
+            stage = "取得当前视频"
             msg = viewer_message(player)
             if msg is None:
                 return
-            already_local = p.local_for(msg) is not None
+            local = p.local_for(msg)
             p.local = p.selection = None
             if p.observation is not None and message_key(msg) == p.observation.message:
                 p.observation.playback = "未确认本地播放"
-            quality = param.args[1]
-            if (quality is None or player.player is None or player.getQualitiesCount() < 2
-                    or not eligible(msg)):
+            if quality is None or not eligible(msg):
                 return
+            choices = (local.choices if local is not None else
+                       [player.getQuality(i) for i in range(player.getQualitiesCount())])
+            if len(choices) < 2:
+                return
+            stage = "核验切档缓存"
             found = candidate(quality, msg)
             if found is not None:
                 source, local_uri = found
                 source.uri = local_uri
-                p.selection = PlaybackSelection(player, msg, quality, source, already_local,
-                                                quality.uris.size() == 1)
+                p.selection = PlaybackSelection(player, msg, quality, source, local is not None,
+                                                quality.uris.size() == 1, choices)
         except Exception as exc:
-            p.counts["直读检查异常 " + type(exc).__name__] += 1
+            p.counts["直读检查异常 " + stage + " " + type(exc).__name__] += 1
 
     def after_hooked_method(self, param):
         p = self.plugin
@@ -283,14 +355,16 @@ class SelectionHook(MethodHook):
             if p.observation is not None and message_key(msg) == p.observation.message:
                 p.observation.playback = f"{min(quality.width, quality.height)}p · 本地播放"
             videos, manifests = set(), set()
-            for i in range(player.getQualitiesCount()):
-                for variant in items(player.getQuality(i).uris):
+            choices = list(selection.choices)
+            for variant_group in choices:
+                for variant in items(variant_group.uris):
                     videos.add(document_key(variant.document))
                     manifests.add(document_key(variant.manifestDocument))
             videos.difference_update((None, document_key(source.document)))
             manifests.difference_update((None, document_key(source.manifestDocument)))
             p.local = LocalPlayback(jclass("java.lang.ref.WeakReference")(player),
-                                   message_key(msg), source, videos, manifests)
+                                   message_key(msg), source, videos, manifests, choices,
+                                   selection.identity is not None)
             if not selection.already_local:
                 viewer_notice(p, "本地播放", "Playing from cache")
         except Exception as exc:
@@ -309,15 +383,19 @@ class ManifestHook(MethodHook):
             if not on_ui_thread():
                 return
             s = p.selection
-            if (s.player.equals(param.thisObject) and param.args[0].contains(s.quality)
-                    and s.quality.equals(s.player.getCurrentQuality())
-                    and s.source.equals(s.quality.getDownloadUri())
+            if not s.player.equals(param.thisObject):
+                return
+            if s.identity is not None:
+                matches = s.identity.containsKey(param.args[0])
+            else:
+                matches = any(s.quality.equals(q) for q in items(param.args[0]))
+            if (matches and s.source.equals(s.quality.getDownloadUri())
                     and complete(s.source, s.message)):
                 # Native setSelectedQuality then uses getDownloadUri() directly.
                 param.setResult(None)
                 s.direct = True
         except Exception as exc:
-            p.counts["直读检查异常 " + type(exc).__name__] += 1
+            p.counts["直读检查异常 清单 " + type(exc).__name__] += 1
 
 
 class AutoQualityHook(MethodHook):
@@ -355,9 +433,8 @@ class OfflineQualityHook(MethodHook):
         try:
             index = int(param.args[0])
             viewer = param.thisObject
-            msg = viewer.getCurrentMessageObject()
-            player = viewer.getVideoPlayer()
-            if (index < 0 or player is None or index >= player.getQualitiesCount()
+            player, msg, visible = viewer_state(viewer)
+            if (not visible or index < 0 or player is None or index >= player.getQualitiesCount()
                     or p.local_for(msg) is None or not player.equals(p.local.player_ref.get())
                     or jclass(M + "ApplicationLoader").isNetworkOnline()):
                 return
@@ -492,6 +569,8 @@ class StartupHook(MethodHook):
                 raise
             p.counts["命中缓存"] += 1
             p.counts["已选 " + str(min(quality.width, quality.height)) + "p"] += 1
+            if p.direct and on_ui_thread():
+                p.remember_startup(choices, msg, quality, source)
         except Exception as exc:
             p.counts["查档异常 " + type(exc).__name__] += 1
 
@@ -499,9 +578,31 @@ class StartupHook(MethodHook):
 class CacheFirstPlayback(BasePlugin):
     active = False
     direct = False
+    track_preparation = False
     local = selection = None
+    pending = prepared = None
     observation = notice_parent = None
     observe_downloads = False
+
+    def remember_startup(self, choices, msg, quality, source):
+        if not self.track_preparation:
+            return
+        try:
+            from android_utils import run_on_ui_thread
+
+            identity = jclass("java.util.IdentityHashMap")()
+            identity.put(choices, quality)
+            pending = StartupSelection(msg, quality, source, choices, identity)
+            self.pending = pending
+
+            def expire():
+                if self.pending is pending:
+                    self.pending = None
+
+            run_on_ui_thread(expire)
+        except Exception as exc:
+            self.pending = None
+            self.counts["起播记录异常 " + type(exc).__name__] += 1
 
     def observe_playback(self, msg, choices):
         if not self.observe_downloads or not on_ui_thread():
@@ -573,6 +674,11 @@ class CacheFirstPlayback(BasePlugin):
             self.status += " · 本地直读不可用 " + type(exc).__name__
             return
         try:
+            self._install("preparePlayer", (array, quality), "void", False, PrepareHook)
+            self.track_preparation = True
+        except Exception as exc:
+            self.status += " · 起播配对不可用 " + type(exc).__name__
+        try:
             self._install("setSelectedQuality", ("int",), "void", False, AutoQualityHook)
         except Exception as exc:
             self.status += " · 自动档挂钩不可用 " + type(exc).__name__
@@ -602,7 +708,9 @@ class CacheFirstPlayback(BasePlugin):
 
     def on_plugin_unload(self):
         self.active = self.direct = self.observe_downloads = False
+        self.track_preparation = False
         self.local = self.selection = None
+        self.pending = self.prepared = None
         self.observation = self.notice_parent = None
         for handle in reversed(self.handles):
             self.unhook_method(handle)
