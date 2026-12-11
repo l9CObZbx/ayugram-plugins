@@ -57,7 +57,7 @@ def main():
     parser.add_argument("--release", help="Require all plugin versions to equal this v-prefixed tag.")
     args = parser.parse_args()
     paths = sorted((ROOT / "plugins").glob("*.plugin"))
-    names = {"batch_download.plugin", "media_organizer.plugin", "ayu_cached_fullscreen_quality.plugin"}
+    names = {"batch_download.plugin", "media_organizer.plugin", "ayu_cached_fullscreen_quality.plugin", "ayu_cache_first_playback.plugin"}
     if {p.name for p in paths} != names:
         parser.error(f"expected exactly {', '.join(sorted(names))}")
     entries = [metadata(p) for p in paths]
