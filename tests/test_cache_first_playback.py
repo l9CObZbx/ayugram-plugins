@@ -99,10 +99,23 @@ class CacheFirstTests(unittest.TestCase):
         files[p.M + "ApplicationLoader"] = Obj(applicationContext=object())
         files[p.M + "LocaleController"] = Obj(getInstance=lambda: Obj(
             getCurrentLocale=lambda: Obj(getLanguage=lambda: self.language)))
-        files["android.widget.Toast"] = Obj(LENGTH_SHORT=0, makeText=lambda ctx, text, duration:
-            Obj(show=lambda: self.notices.append((text, duration))))
         self.viewer = Obj(isVisible=lambda: True, getCurrentMessageObject=lambda: self.msg)
-        files[p.VIEWER] = Obj(getInstance=lambda: self.viewer)
+        field = Obj(setAccessible=lambda value: None, get=lambda viewer: "viewer-container")
+        files[p.VIEWER] = Obj(getInstance=lambda: self.viewer,
+                             getClass=lambda: Obj(getDeclaredField=lambda name: field))
+        notice_layout = Obj(setBackground=lambda color, radius: None, setTextColor=lambda color: None,
+                            setTop=lambda top: None)
+
+        def make_bulletin(icon, text):
+            bulletin = Obj(getLayout=lambda: notice_layout)
+            bulletin.wrapContent = lambda: bulletin
+            bulletin.show = lambda top: self.notices.append((text, top))
+            return bulletin
+
+        files["org.telegram.ui.Components.BulletinFactory"] = Obj(of=lambda parent, provider:
+            Obj(createSimpleBulletin=make_bulletin))
+        files[p.M + "R$raw"] = Obj(contact_check=1, error=2)
+        files["android.graphics.Color"] = Obj(rgb=lambda *values: values, WHITE=-1)
         self.plugin = p.CacheFirstPlayback()
         self.plugin.active = self.plugin.direct = True
         self.plugin.counts = Counter()
@@ -190,7 +203,7 @@ class CacheFirstTests(unittest.TestCase):
         self.assertEqual(self.notices, [])
         self.enter_source(call, sources[0])
         self.finish(call)
-        self.assertEqual(self.notices, [("本地播放", 0)])
+        self.assertEqual(self.notices, [("本地播放", True)])
         for manual in (choices[1], None):
             self.finish(self.select(player, choices, manual, False))
             self.assertEqual(self.manifest(player, choices).result, "native-hls")
@@ -201,7 +214,7 @@ class CacheFirstTests(unittest.TestCase):
         self.finish(call)
         self.assertEqual(quality.uris, sources)
         self.assertEqual(len(choices), 2)
-        self.assertEqual(self.notices, [("本地播放", 0), ("本地播放", 0)])
+        self.assertEqual(self.notices, [("本地播放", True), ("本地播放", True)])
 
     def test_shrunken_file_or_unrelated_source_never_shows_notice(self):
         player = Obj()
@@ -228,12 +241,64 @@ class CacheFirstTests(unittest.TestCase):
             call = self.select(Obj(), choices, mid)
             self.enter_source(call, mid.uris[0])
             self.finish(call)
-        self.assertEqual(self.notices, [("Playing from cache", 0)] * 2)
-        del files["android.widget.Toast"]
+        self.assertEqual(self.notices, [("Playing from cache", True)] * 2)
+        del files["org.telegram.ui.Components.BulletinFactory"]
         call = self.select(Obj(), choices, mid)
         self.enter_source(call, mid.uris[0])
         self.finish(call)
         self.assertEqual(self.plugin.counts["本地直读"], 3)
+
+    def test_offline_unavailable_quality_does_not_reach_native_selection(self):
+        choices = [self.quality(720, local=True), self.quality(1080)]
+        call = self.select(Obj(), choices, choices[0])
+        self.enter_source(call, choices[0].uris[0])
+        self.finish(call)
+        app = files[p.M + "ApplicationLoader"]
+        app.isNetworkOnline = lambda: False
+
+        def choose(index):
+            param = Param(index, None)
+            param.thisObject = self.viewer
+            p.OfflineQualityHook(self.plugin).before_hooked_method(param)
+            return param.writes
+
+        self.assertEqual(choose(1), 1)
+        self.assertEqual(self.notices[-1], ("该画质未缓存", True))
+        self.assertEqual(choose(0), 0)
+        self.assertEqual(choose(p.AUTO), 0)
+        app.isNetworkOnline = lambda: True
+        self.assertEqual(choose(1), 0)
+
+    def test_observation_retains_matching_file_progress_across_reopen(self):
+        self.plugin.observe_downloads = True
+        choices = [self.quality(720, local=True), self.quality(1080)]
+        files[p.M + "FileLoader"] = Obj(getAttachFileName=lambda doc: str(doc.id))
+        nc, other_account = Obj(), Obj()
+        files[p.M + "NotificationCenter"] = Obj(
+            fileLoadProgressChanged=1, fileLoaded=2, getInstance=lambda account: nc)
+        self.assertIs(self.run_hook(choices, native=choices[1]).result, choices[0])
+        call = self.select(Obj(), choices, choices[0])
+        self.enter_source(call, choices[0].uris[0])
+        self.finish(call)
+        self.assertEqual(self.plugin.observation.playback, "720p · 本地播放")
+
+        def notify(event, args, center=nc):
+            param = Param(event, args)
+            param.thisObject = center
+            p.DownloadObservationHook(self.plugin).before_hooked_method(param)
+
+        notify(1, ["neighbor", 25, 100])
+        notify(1, ["1080", 25, 100], other_account)
+        self.assertEqual(self.plugin.observation.progress, {})
+        notify(1, ["1080", 27, 100])
+        self.assertEqual(self.plugin.observation.progress, {"1080": 27})
+        self.run_hook(choices, native=choices[1])
+        self.assertEqual(self.plugin.observation.progress, {"1080": 27})
+        notify(2, ["1080", Obj(isFile=lambda: True, length=lambda: 100)])
+        self.assertEqual(self.plugin.observation.progress, {"1080": 100})
+        self.msg.getId = lambda: 3
+        self.run_hook(choices)
+        self.assertEqual(self.plugin.observation.progress, {})
 
     def test_automatic_quality_returns_to_cache_and_skips_when_none(self):
         choices = [self.quality(720, local=True), self.quality(1080)]
@@ -356,7 +421,7 @@ class CacheFirstTests(unittest.TestCase):
                 source.thisObject = player
                 hooks["LocalSourceHook"].after_hooked_method(source)
                 hooks["SelectionHook"].after_hooked_method(select)
-                self.assertEqual(self.notices.pop(), ("本地播放", 0))
+                self.assertEqual(self.notices.pop(), ("本地播放", True))
             self.assertEqual(self.notices, [])
             plugin.on_plugin_unload()
             self.assertEqual(removed, installed[::-1])

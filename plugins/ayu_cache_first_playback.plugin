@@ -9,7 +9,7 @@ __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
 __description__ = "完整缓存直接播放，跳过这条视频的其他画质预览请求 / Play complete cached video directly."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -161,13 +161,29 @@ def document_key(doc):
     return (int(doc.id), int(doc.dc_id)) if doc is not None else None
 
 
-def cached_notice(plugin):
+def viewer_notice(plugin, zh, en, warning=False):
     try:
+        viewer = jclass(VIEWER).getInstance()
+        if not viewer.isVisible():
+            return
+        if plugin.notice_parent is None:
+            field = jclass(VIEWER).getClass().getDeclaredField("containerView")
+            field.setAccessible(True)
+            plugin.notice_parent = field
+        parent = plugin.notice_parent.get(viewer)
+        if parent is None:
+            return
         lang = jclass(M + "LocaleController").getInstance().getCurrentLocale().getLanguage()
-        toast = jclass("android.widget.Toast")
-        context = jclass(M + "ApplicationLoader").applicationContext
-        toast.makeText(context, "本地播放" if str(lang) == "zh" else "Playing from cache",
-                       toast.LENGTH_SHORT).show()
+        factory = jclass("org.telegram.ui.Components.BulletinFactory").of(parent, None)
+        icons = jclass(M + "R$raw")
+        icon = icons.error if warning else icons.contact_check
+        bulletin = factory.createSimpleBulletin(icon, zh if str(lang) == "zh" else en)
+        color = jclass("android.graphics.Color")
+        layout = bulletin.getLayout()
+        layout.setBackground(color.rgb(117, 63, 24) if warning else color.rgb(22, 78, 60), 18)
+        layout.setTextColor(color.WHITE)
+        layout.setTop(True)
+        bulletin.wrapContent().show(True)
     except Exception as exc:
         plugin.counts["提示异常 " + type(exc).__name__] += 1
 
@@ -191,6 +207,14 @@ class LocalPlayback:
     manifests: set
 
 
+@dataclass
+class PlaybackObservation:
+    message: tuple
+    files: dict
+    progress: dict
+    playback: str = "未确认本地播放"
+
+
 class SelectionHook(MethodHook):
     def __init__(self, plugin):
         self.plugin = plugin
@@ -206,6 +230,8 @@ class SelectionHook(MethodHook):
                 return
             already_local = p.local_for(msg) is not None
             p.local = p.selection = None
+            if p.observation is not None and message_key(msg) == p.observation.message:
+                p.observation.playback = "未确认本地播放"
             quality = param.args[1]
             if quality is None or player.getQualitiesCount() < 2 or not eligible(msg):
                 return
@@ -226,6 +252,9 @@ class SelectionHook(MethodHook):
         if param.hasThrowable() or not selection.used_local:
             return
         p.counts["本地直读"] += 1
+        if p.observation is not None and message_key(selection.message) == p.observation.message:
+            size = min(selection.quality.width, selection.quality.height)
+            p.observation.playback = f"{size}p · 本地播放"
         try:
             player, source = selection.player, selection.source
             videos, manifests = set(), set()
@@ -240,7 +269,7 @@ class SelectionHook(MethodHook):
         except Exception as exc:
             p.counts["请求范围检查异常 " + type(exc).__name__] += 1
         if not selection.already_local:
-            cached_notice(p)
+            viewer_notice(p, "本地播放", "Playing from cache")
 
 
 class ManifestHook(MethodHook):
@@ -307,6 +336,64 @@ class AutoQualityHook(MethodHook):
             p.counts["自动档检查异常 " + type(exc).__name__] += 1
 
 
+class OfflineQualityHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        p = self.plugin
+        if p.local is None or not on_ui_thread():
+            return
+        try:
+            index = int(param.args[0])
+            viewer = param.thisObject
+            msg = viewer.getCurrentMessageObject()
+            player = viewer.getVideoPlayer()
+            if (index < 0 or player is None or index >= player.getQualitiesCount()
+                    or p.local_for(msg) is None or not player.equals(p.local.player_ref.get())
+                    or jclass(M + "ApplicationLoader").isNetworkOnline()):
+                return
+            quality = player.getQuality(index)
+            if quality is not None and candidate(quality, msg) is None:
+                # Skip before PhotoViewer starts playback or saves this manual choice.
+                param.setResult(None)
+                p.counts["离线未缓存切档已跳过"] += 1
+                viewer_notice(p, "该画质未缓存", "Quality not cached", warning=True)
+        except Exception as exc:
+            p.counts["离线切档检查异常 " + type(exc).__name__] += 1
+
+
+class DownloadObservationHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        report = self.plugin.observation
+        if report is None or not on_ui_thread():
+            return
+        try:
+            event, args = param.args
+            nc = jclass(M + "NotificationCenter")
+            event = int(event)
+            if (event not in (nc.fileLoadProgressChanged, nc.fileLoaded)
+                    or not args or not param.thisObject.equals(nc.getInstance(report.message[0]))):
+                return
+            name = str(args[0])
+            if name not in report.files:
+                return
+            _, size = report.files[name]
+            if event == nc.fileLoaded and len(args) >= 2:
+                file = args[1]
+                if file is not None and file.isFile() and int(file.length()) == size:
+                    report.progress[name] = size
+            elif len(args) >= 3 and int(args[2]) == size:
+                downloaded = int(args[1])
+                if 0 < downloaded <= size:
+                    report.progress[name] = max(downloaded, report.progress.get(name, 0))
+        except Exception as exc:
+            self.plugin.counts["下载观察异常 " + type(exc).__name__] += 1
+
+
 class ManifestDownloadHook(MethodHook):
     def __init__(self, plugin):
         self.plugin = plugin
@@ -369,11 +456,14 @@ class StartupHook(MethodHook):
                 return
             choices, msg = param.args
             if choices is None or choices.size() < 2:
+                p.observation = None
                 p.counts["非多档"] += 1
                 return
             if not eligible(msg):
+                p.observation = None
                 p.counts["非适用消息"] += 1
                 return
+            p.observe_playback(msg, choices)
             native = param.getResult()
             best = select_cached(items(choices), native, msg, p.counts)
             if best is None:
@@ -402,6 +492,27 @@ class CacheFirstPlayback(BasePlugin):
     active = False
     direct = False
     local = selection = None
+    observation = notice_parent = None
+    observe_downloads = False
+
+    def observe_playback(self, msg, choices):
+        if not self.observe_downloads or not on_ui_thread():
+            return
+        try:
+            key = message_key(msg)
+            if self.observation is None or self.observation.message != key:
+                loader = jclass(M + "FileLoader")
+                files = {}
+                for quality in items(choices):
+                    label = min(quality.width, quality.height)
+                    for variant in items(quality.uris):
+                        doc = variant.document
+                        if doc is not None and doc.size > 0:
+                            files[str(loader.getAttachFileName(doc))] = (label, int(doc.size))
+                self.observation = PlaybackObservation(key, files, {})
+            self.observation.playback = "未确认本地播放"
+        except Exception as exc:
+            self.counts["观察范围检查异常 " + type(exc).__name__] += 1
 
     def local_for(self, msg):
         local = self.local
@@ -460,6 +571,16 @@ class CacheFirstPlayback(BasePlugin):
         except Exception as exc:
             self.status += " · 自动档挂钩不可用 " + type(exc).__name__
         try:
+            self._install("chooseQuality", ("int",), "void", False, OfflineQualityHook, VIEWER)
+        except Exception as exc:
+            self.status += " · 离线切档挂钩不可用 " + type(exc).__name__
+        try:
+            self._install("postNotificationName", ("int", "[Ljava.lang.Object;"), "void", False,
+                          DownloadObservationHook, M + "NotificationCenter")
+            self.observe_downloads = True
+        except Exception as exc:
+            self.status += " · 下载观察不可用 " + type(exc).__name__
+        try:
             self._install("loadFile", (TL + "Document", "java.lang.Object", "int", "int"),
                           "void", False, ManifestDownloadHook, M + "FileLoader")
         except Exception as exc:
@@ -474,14 +595,25 @@ class CacheFirstPlayback(BasePlugin):
             self.status += " · 预览直读不可用 " + type(exc).__name__
 
     def on_plugin_unload(self):
-        self.active = self.direct = False
+        self.active = self.direct = self.observe_downloads = False
         self.local = self.selection = None
+        self.observation = self.notice_parent = None
         for handle in reversed(self.handles):
             self.unhook_method(handle)
         self.handles.clear()
 
     def _status(self):
-        return [Divider(text=self.status)] + [
+        rows = [Divider(text=self.status)]
+        report = self.observation
+        if report is not None:
+            rows.append(Divider(text="最近视频 · " + report.playback))
+            for name, downloaded in report.progress.items():
+                quality, size = report.files[name]
+                progress = f"{downloaded / 1048576:.1f} / {size / 1048576:.1f} MiB"
+                rows.append(Divider(text=f"{quality}p · 文件进度 {progress}"))
+            if not report.progress:
+                rows.append(Divider(text="未观察到该视频的文件下载进度"))
+        return rows + [
             Divider(text=f"{key}: {value}")
             for key, value in self.counts.items()
         ]

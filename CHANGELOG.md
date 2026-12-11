@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Cache First 0.1.3 — Android test preview / 安卓测试预览
+
+- Show a green local-playback bulletin above the video controls. Keep the cached rendition when an unavailable rendition is selected offline, and show file progress for the most recently opened multi-quality video in plugin settings.
+- “本地播放”改为播放器上方的绿色短提示。离线点选未缓存档位时继续播放当前缓存。插件设置显示最近一条多档视频的本地播放状态和观察到的文件进度。
+
 ## Cache First 0.1.2 — Android test preview / 安卓测试预览
 
 - Play complete local video on startup and on a cached quality switch. While the current video uses that file, skip its other variants’ chat manifests and reuse the file for its chat autoplay preview. Show “Playing from cache” after native source selection.
