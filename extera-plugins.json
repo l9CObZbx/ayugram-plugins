@@ -8,13 +8,13 @@
       "name": "缓存优先播放 · Cache First",
       "description": "优先完整缓存的最高画质，不干预手动切档 / Prefer the highest complete cached quality at startup.",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "category": [
         "media"
       ],
       "file": "plugins/ayu_cache_first_playback.plugin",
-      "sha256": "42dd287d4feed1e3c95570207aee21398ec6608a91540d85dfe10bb2d3f81dea",
-      "size": 8687
+      "sha256": "b872be065c02feb6a98250f2568810f4b2c53f7ee9402cfaabee4b5566ca2cf0",
+      "size": 12865
     },
     {
       "id": "ayu_batch_download",

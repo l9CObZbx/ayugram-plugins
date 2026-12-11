@@ -8,7 +8,7 @@ __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
 __description__ = "优先完整缓存的最高画质，不干预手动切档 / Prefer the highest complete cached quality at startup."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -136,6 +136,87 @@ def select_cached(choices, native, msg, counts):
     return best
 
 
+def on_ui_thread():
+    try:
+        return jclass("android.os.Looper").getMainLooper().isCurrentThread()
+    except Exception:
+        return False
+
+
+def cached_notice(plugin, ticket):
+    # Post to the next UI turn. D6 and preparePlayer run synchronously together.
+    def show():
+        if plugin.pending is ticket:
+            plugin.pending = None
+        if not plugin.active:
+            return
+        try:
+            lang = jclass(M + "LocaleController").getInstance().getCurrentLocale().getLanguage()
+            toast = jclass("android.widget.Toast")
+            context = jclass(M + "ApplicationLoader").applicationContext
+            toast.makeText(context, "已缓冲" if str(lang) == "zh" else "Cached",
+                           toast.LENGTH_SHORT).show()
+        except Exception as exc:
+            plugin.counts["提示异常 " + type(exc).__name__] += 1
+
+    try:
+        from android_utils import run_on_ui_thread
+        run_on_ui_thread(show)
+    except Exception as exc:
+        # Without a cleanup callback the ticket must not survive this UI turn.
+        plugin.pending = None
+        plugin.counts["提示异常 " + type(exc).__name__] += 1
+
+
+class SelectionHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        p = self.plugin
+        if not p.active or not p.direct or not on_ui_thread():
+            return
+        ticket = p.pending
+        p.pending = p.selection = None
+        if ticket is None:
+            return
+        start, quality = param.args
+        # Xposed can supply a boxed java.lang.Boolean.
+        if hasattr(start, "booleanValue"):
+            start = start.booleanValue()
+        if start is True and ticket[1].equals(quality):
+            p.selection = (param.thisObject, ticket)
+
+    def after_hooked_method(self, param):
+        if self.plugin.active and self.plugin.direct and on_ui_thread():
+            self.plugin.selection = None
+
+
+class ManifestHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        p = self.plugin
+        if not p.active or not p.direct or p.selection is None:
+            return
+        try:
+            if not on_ui_thread():
+                return
+            player, (lists, quality, source, msg) = p.selection
+            if not player.equals(param.thisObject) or not lists.containsKey(param.args[0]):
+                return
+            p.selection = None
+            if (quality.equals(player.getCurrentQuality()) and eligible(msg)
+                    and source.equals(quality.getDownloadUri())
+                    and complete(source, msg)):
+                # Native setSelectedQuality then uses getDownloadUri() directly.
+                param.setResult(None)
+                p.counts["本地直读"] += 1
+        except Exception as exc:
+            p.counts["直读检查异常 " + type(exc).__name__] += 1
+
+
 class StartupHook(MethodHook):
     def __init__(self, plugin):
         self.plugin = plugin
@@ -144,6 +225,7 @@ class StartupHook(MethodHook):
         p = self.plugin
         if not p.active:
             return
+        p.pending = None
         p.counts["原生查档"] += 1
         try:
             if param.hasThrowable():
@@ -165,7 +247,7 @@ class StartupHook(MethodHook):
             try:
                 source.uri = local
                 # Verify again against exactly what native startup will consume.
-                if not complete(quality.getDownloadUri(), msg):
+                if not source.equals(quality.getDownloadUri()) or not complete(source, msg):
                     source.uri = original_uri
                     p.counts["最终检查失败"] += 1
                     return
@@ -175,43 +257,70 @@ class StartupHook(MethodHook):
                 raise
             p.counts["命中缓存"] += 1
             p.counts["已选 " + str(min(quality.width, quality.height)) + "p"] += 1
+            ticket = None
+            try:
+                if p.direct and quality.uris.size() > 1 and on_ui_thread():
+                    # ArrayList.equals compares contents. Require the same Java list.
+                    lists = jclass("java.util.IdentityHashMap")()
+                    lists.put(choices, quality)
+                    ticket = (lists, quality, source, msg)
+                    p.pending = ticket
+            except Exception as exc:
+                p.counts["直读检查异常 " + type(exc).__name__] += 1
+            cached_notice(p, ticket)
         except Exception as exc:
             p.counts["查档异常 " + type(exc).__name__] += 1
 
 
 class CacheFirstPlayback(BasePlugin):
     active = False
-    handle = None
+    direct = False
+    pending = selection = None
+
+    def _install(self, name, args, result, static, hook):
+        matches = [
+            method for method in jclass(P).getClass().getDeclaredMethods()
+            if str(method.getName()) == name
+            and bool(int(method.getModifiers()) & 8) == static
+            and tuple(str(t.getName()) for t in method.getParameterTypes()) == args
+            and str(method.getReturnType().getName()) == result
+        ]
+        if len(matches) != 1:
+            raise LookupError(name)
+        method = matches[0]
+        if not static:
+            method.setAccessible(True)
+        handle = self.hook_method(method, hook(self))
+        if handle is None:
+            raise RuntimeError(name)
+        self.handles.append(handle)
 
     def on_plugin_load(self):
         if self.active:
             return
+        self.handles = []
         self.counts = Counter()
-        self.status = "未挂钩"
+        array, quality = "java.util.ArrayList", P + "$Quality"
         try:
-            matches = []
-            for method in jclass(P).getClass().getDeclaredMethods():
-                if (str(method.getName()) == "getSavedQuality"
-                        and int(method.getModifiers()) & 8
-                        and tuple(str(t.getName()) for t in method.getParameterTypes())
-                        == ("java.util.ArrayList", M + "MessageObject")
-                        and str(method.getReturnType().getName()) == P + "$Quality"):
-                    matches.append(method)
-            if len(matches) != 1:
-                raise LookupError("getSavedQuality")
-            self.handle = self.hook_method(matches[0], StartupHook(self))
-            if self.handle is None:
-                raise RuntimeError("hook")
+            self._install("getSavedQuality", (array, M + "MessageObject"), quality, True, StartupHook)
             self.active = True
             self.status = "已挂钩 · D6"
         except Exception as exc:
             self.status = "挂钩失败 · " + type(exc).__name__
+            return
+        try:
+            self._install("setSelectedQuality", ("boolean", quality), "void", False, SelectionHook)
+            self._install("makeManifest", (array,), "android.net.Uri", False, ManifestHook)
+            self.direct = True
+        except Exception as exc:
+            self.status += " · 本地直读不可用 " + type(exc).__name__
 
     def on_plugin_unload(self):
-        self.active = False
-        if self.handle is not None:
-            self.unhook_method(self.handle)
-            self.handle = None
+        self.active = self.direct = False
+        self.pending = self.selection = None
+        for handle in reversed(self.handles):
+            self.unhook_method(handle)
+        self.handles.clear()
 
     def _status(self):
         return [Divider(text=self.status)] + [

@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Cache First 0.1.1 — Android test preview / 安卓测试预览
+
+- Show a short “Cached” toast once per cache-first startup. A verified multi-codec hit uses the player's local direct source at initial selection. Manual quality selection and downloads keep their native paths.
+- 完整缓存命中时提示一次“已缓冲”。多编码档首次起播可跳过 HLS 清单，直接读取已核验的本地文件。仅更新本插件，无共同版本标签。
+
 ## Unreleased — Retire the old playback plugin / 下架旧播放插件
 
 - Remove Cached fullscreen quality from the current branch and catalog. Keep the independent Cache First plugin and both other plugins unchanged.
