@@ -17,19 +17,6 @@
       "size": 8687
     },
     {
-      "id": "ayu_cached_fullscreen_quality",
-      "name": "Cached fullscreen quality · 全屏缓存画质",
-      "description": "Experimental: prefer the highest complete local video quality / 实验功能：首次播放优先最高完整缓存画质",
-      "author": "ayugram-plugins contributors",
-      "version": "0.1.19",
-      "category": [
-        "media"
-      ],
-      "file": "plugins/ayu_cached_fullscreen_quality.plugin",
-      "sha256": "c8533b5299de102151b781c7ee4a46401e4da11ebf258f1c6a26449291beea40",
-      "size": 36242
-    },
-    {
       "id": "ayu_batch_download",
       "name": "Batch Download",
       "description": "Queue selected chat media in the native cache / 批量缓存选中的聊天媒体",

@@ -94,6 +94,6 @@ No send, edit, or download is needed to see these diagnostics.
 MO08（要求模糊预览）、MO11（所在聊天禁止转发）和 MO14（无法核实聊天设置）。
 MO 编号是插件本地诊断，不是 Telegram 服务端错误。普通转发成功不能代替重组发送的授权校验。
 
-## Cached fullscreen quality / 全屏缓存画质（实验）
+## Cache First / 缓存优先播放
 
-See the [compatibility notes and offline Android test](cached-fullscreen-quality.md).
+See the [compatibility notes and offline Android test](cache-first-playback.md).

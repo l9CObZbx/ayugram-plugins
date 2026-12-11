@@ -9,12 +9,11 @@ API key, telemetry, or third-party Python requirements.
 | --- | --- |
 | [Batch Download](plugins/batch_download.plugin) | Select media from a chat to request native caching, with an offline-cache icon, non-blocking empty-state feedback, an immediate count/size bulletin, and an optional Wi-Fi guard. |
 | [Media Organizer](plugins/media_organizer.plugin) | Start with the original album boundaries, and reorder or regroup on a thumbnail grid before choosing a permitted chat or explicit forum topic in the native picker. Original messages stay untouched. |
-| [Cached fullscreen quality](plugins/ayu_cached_fullscreen_quality.plugin) | Experimental: prefer the highest verified complete local video quality on fullscreen startup; leave manual switching and unsupported builds alone. [Details and Android testing](docs/cached-fullscreen-quality.md). |
-| [Cache First · 缓存优先播放](plugins/ayu_cache_first_playback.plugin) | Independent v0.1.0 preview for AyuGram 20261104 Full: prefer complete cached video at startup. Disable the older cached fullscreen plugin before enabling this one. [Details](docs/cache-first-playback.md). |
+| [Cache First · 缓存优先播放](plugins/ayu_cache_first_playback.plugin) | Independent v0.1.0 preview for AyuGram 20261104 Full: prefer complete cached video at startup. If the retired cached fullscreen plugin is installed, uninstall or disable it first. [Details](docs/cache-first-playback.md). |
 
 **Compatibility:** use a plugin-capable AyuGram **Full** build, not Lite. The
 2026-11-04 Full release is based on exteraGram 13.1.1. Source review and Python
-tests are not a substitute for Android runtime testing. Both plugins are a
+tests are not a substitute for Android runtime testing. The plugins are a
 **device-test preview**. This project is not affiliated with AyuGram, exteraGram,
 or Telegram.
 
@@ -22,7 +21,7 @@ or Telegram.
 
 1. In the repository's **Releases** section, open the newest test release and
    download the individual `.plugin` asset, not the source ZIP. If a release
-   hasn't been published, install a raw `.plugin` from the table above.
+   does not include the current plugin, use the catalog or the raw `.plugin` above.
 2. In AyuGram Full use **Settings → Plugins → Install from file** if available;
    otherwise open the downloaded `.plugin` in AyuGram. Review the source and
    the security report before confirming. A Git-based repository can require

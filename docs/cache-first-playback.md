@@ -1,8 +1,8 @@
 # 缓存优先播放 · Cache First
 
-新插件 ID：ayu_cache_first_playback，首版 v0.1.0。针对 AyuGram 20261104 Full（基于 exteraGram 13.1.1）设计，尚未取得该 Full APK 或完成真机测试。
+新插件 ID：ayu_cache_first_playback，首版 v0.1.0。针对 AyuGram 20261104 Full（基于 exteraGram 13.1.1）设计。已有用户反馈：该版本能选中已缓存的中档并在断网时直接播放。是否能阻止原生后台额外下载，尚未验证。
 
-安装 plugins/ayu_cache_first_playback.plugin 前，禁用旧的 ayu_cached_fullscreen_quality，避免两个插件同时修改起播选择。两者有独立 ID，不会互相覆盖；不要删除缓存。
+旧的 `ayu_cached_fullscreen_quality` 已从当前分支和订阅目录下架。若手机已安装旧插件，请在插件页卸载或禁用，避免两个插件同时修改起播选择。不需要清理缓存。
 
 ## 实现
 

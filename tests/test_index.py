@@ -14,9 +14,9 @@ class IndexTests(unittest.TestCase):
     def test_relative_hashed_catalog_assets(self):
         index = json.loads((ROOT / "extera-plugins.json").read_text(encoding="utf-8"))
         self.assertEqual(index["schema"], 1)
-        self.assertEqual(len(index["plugins"]), 4)
+        self.assertEqual(len(index["plugins"]), 3)
         self.assertEqual({entry["id"] for entry in index["plugins"]},
-                         {"ayu_batch_download", "media_organizer", "ayu_cached_fullscreen_quality", "ayu_cache_first_playback"})
+                         {"ayu_batch_download", "media_organizer", "ayu_cache_first_playback"})
         for entry in index["plugins"]:
             rel = Path(entry["file"])
             self.assertFalse(rel.is_absolute())

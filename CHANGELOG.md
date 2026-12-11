@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Unreleased — Retire the old playback plugin / 下架旧播放插件
+
+- Remove Cached fullscreen quality from the current branch and catalog. Keep the independent Cache First plugin and both other plugins unchanged.
+- 下架旧版全屏缓存画质，保留新版缓存优先播放、批量缓存和媒体整理。历史标签保留。
+
 ## 0.1.19 — Isolate cached-quality checks / 修复缓存检查中断
 
 - Read native lists with their Java accessors and isolate unavailable rendition checks. Verify the selected URI against its native path and complete private file.
