@@ -1,0 +1,226 @@
+"""Cache-first startup for ordinary multi-quality videos (AyuGram Full)."""
+from collections import Counter
+from base_plugin import BasePlugin, MethodHook
+from java import jclass, jlong
+from ui.settings import Divider, Text
+
+__id__ = "ayu_cache_first_playback"
+__name__ = "缓存优先播放 · Cache First"
+__description__ = "优先完整缓存的最高画质，不干预手动切档 / Prefer the highest complete cached quality at startup."
+__author__ = "ayugram-plugins contributors"
+__version__ = "0.1.0"
+__category__ = ["media"]
+
+P = "org.telegram.ui.Components.VideoPlayer"
+M = "org.telegram.messenger."
+TL = "org.telegram.tgnet.TLRPC$"
+
+
+def items(values):
+    for i in range(values.size()):
+        yield values.get(i)
+
+
+def eligible(msg):
+    # Only ordinary, unrestricted video messages. No exports or downloads.
+    if msg is None or not msg.isVideo() or msg.isRoundVideo() or msg.isGif():
+        return False
+    raw = msg.messageOwner
+    if raw is None or str(raw.getClass().getName()) != TL + "TL_message":
+        return False
+    media = raw.media
+    if media is None or str(media.getClass().getName()) != TL + "TL_messageMediaDocument":
+        return False
+    if (raw.id <= 0 or raw.send_state or raw.noforwards
+            or getattr(raw, "ayuNoforwards", False)
+            or getattr(raw, "deleted", False) or getattr(raw, "ayuDeleted", False)
+            or getattr(msg, "deleted", False)
+            or raw.ttl or raw.ttl_period or media.ttl_seconds
+            or not raw.restriction_reason.isEmpty()
+            or not media.extended_media.isEmpty()
+            or media.document is None or media.document.key is not None
+            or msg.isSecretMedia() or msg.needDrawBluredPreview()
+            or msg.isEphemeral() or msg.isLivePhoto()
+            or not msg.canForwardMessage()):
+        return False
+    account = int(msg.currentAccount)
+    if account != int(jclass(M + "UserConfig").selectedAccount):
+        return False
+    did = int(msg.getDialogId())
+    if not did or jclass(M + "DialogObject").isEncryptedDialog(jlong(did)):
+        return False
+    controller = jclass(M + "MessagesController").getInstance(account)
+    if controller.isPeerNoForwards(jlong(did)):
+        return False
+    if did < 0:
+        chat = controller.getChat(jlong(-did))
+        if chat is None or chat.noforwards or getattr(chat, "ayuNoforwards", False):
+            return False
+    else:
+        full = controller.getUserFull(jlong(did))
+        if full is not None and (full.noforwards_peer_enabled or full.noforwards_my_enabled
+                                 or getattr(full, "ayuNoforwards", False)):
+            return False
+    return True
+
+
+def complete(source, msg):
+    if source is None or not source.isCached():
+        return False
+    doc = source.document
+    if (doc is None or doc.key is not None or source.currentAccount != msg.currentAccount
+            or source.fileVideoOffset or doc.size <= 0 or source.size != doc.size
+            or source.docId != doc.id):
+        return False
+    media = msg.messageOwner.media
+    # Compare native document IDs, not Python wrapper identity.
+    if not any(d.id == doc.id and d.dc_id == doc.dc_id
+               for d in [media.document, *items(media.alt_documents)]):
+        return False
+    uri = source.uri
+    if (uri is None or str(uri.getScheme()).lower() != "file"
+            or uri.getAuthority() or uri.getQuery() or uri.getFragment()):
+        return False
+    path = uri.getPath()
+    if not path:
+        return False
+    file = jclass("java.io.File")(path)
+    return file.isFile() and int(file.length()) == int(doc.size)
+
+
+def candidate(quality, msg):
+    """Return (native source, verified URI), leaving the list unchanged."""
+    selected = quality.getDownloadUri()
+    if complete(selected, msg):
+        return selected, selected.uri
+    # A stale local URI takes precedence in getDownloadUri. Do not replace
+    # it with another codec or guess which source the player would consume.
+    if selected is not None and selected.isCached():
+        return None
+    for source in items(quality.uris):
+        if source.isCached():
+            continue
+        before, manifest = source.uri, source.m3u8uri
+        try:
+            # Native lookup only; updateCached does not start a download.
+            source.updateCached(True)
+            selected = quality.getDownloadUri()
+            if complete(selected, msg) and selected.equals(source):
+                return source, source.uri
+        finally:
+            # Never leave an unverified partial URI or changed manifest behind.
+            source.uri = before
+            source.m3u8uri = manifest
+    return None
+
+
+def select_cached(choices, native, msg, counts):
+    best = None
+    best_rank = None
+    for quality in items(choices):
+        try:
+            w, h = int(quality.width), int(quality.height)
+            if min(w, h) <= 0:
+                continue
+            found = candidate(quality, msg)
+            if found is None:
+                counts["未完整缓存"] += 1
+                continue
+            counts["完整档位"] += 1
+            rank = (w * h, min(w, h), native is not None and quality.equals(native))
+            if best_rank is None or rank > best_rank:
+                best = (quality, *found)
+                best_rank = rank
+        except Exception as exc:
+            counts["候选异常 " + type(exc).__name__] += 1
+    return best
+
+
+class StartupHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        p = self.plugin
+        if not p.active:
+            return
+        p.counts["原生查档"] += 1
+        try:
+            if param.hasThrowable():
+                return
+            choices, msg = param.args
+            if choices is None or choices.size() < 2:
+                p.counts["非多档"] += 1
+                return
+            if not eligible(msg):
+                p.counts["非适用消息"] += 1
+                return
+            native = param.getResult()
+            best = select_cached(choices, native, msg, p.counts)
+            if best is None:
+                p.counts["保留原生"] += 1
+                return
+            quality, source, local = best
+            original_uri = source.uri
+            try:
+                source.uri = local
+                # Verify again against exactly what native startup will consume.
+                if not complete(quality.getDownloadUri(), msg):
+                    source.uri = original_uri
+                    p.counts["最终检查失败"] += 1
+                    return
+                param.setResult(quality)
+            except Exception:
+                source.uri = original_uri
+                raise
+            p.counts["命中缓存"] += 1
+            p.counts["已选 " + str(min(quality.width, quality.height)) + "p"] += 1
+        except Exception as exc:
+            p.counts["查档异常 " + type(exc).__name__] += 1
+
+
+class CacheFirstPlayback(BasePlugin):
+    active = False
+    handle = None
+
+    def on_plugin_load(self):
+        if self.active:
+            return
+        self.counts = Counter()
+        self.status = "未挂钩"
+        try:
+            matches = []
+            for method in jclass(P).getClass().getDeclaredMethods():
+                if (str(method.getName()) == "getSavedQuality"
+                        and int(method.getModifiers()) & 8
+                        and tuple(str(t.getName()) for t in method.getParameterTypes())
+                        == ("java.util.ArrayList", M + "MessageObject")
+                        and str(method.getReturnType().getName()) == P + "$Quality"):
+                    matches.append(method)
+            if len(matches) != 1:
+                raise LookupError("getSavedQuality")
+            self.handle = self.hook_method(matches[0], StartupHook(self))
+            if self.handle is None:
+                raise RuntimeError("hook")
+            self.active = True
+            self.status = "已挂钩 · D6"
+        except Exception as exc:
+            self.status = "挂钩失败 · " + type(exc).__name__
+
+    def on_plugin_unload(self):
+        self.active = False
+        if self.handle is not None:
+            self.unhook_method(self.handle)
+            self.handle = None
+
+    def _status(self):
+        return [Divider(text=self.status)] + [
+            Divider(text=f"{key}: {value}")
+            for key, value in self.counts.items()
+        ]
+
+    def create_settings(self):
+        return [
+            Divider(text="AyuGram 20261104 Full · v" + __version__),
+            Text(text="查看播放结果", create_sub_fragment=self._status),
+        ]
