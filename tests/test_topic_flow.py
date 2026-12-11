@@ -13,7 +13,7 @@ class Vector(list):
 
 
 class TopicFlowTest(unittest.TestCase):
-    def flow(self, topic, modern=True, forum=True, change=None, before=None, retry=False):
+    def flow(self, topic, modern=True, forum=True, change=None, before=None, retry=False, outcome="success"):
         module, _ = sdk.OrganizerSDKImportTest().load([])
         p = module.MediaOrganizer()
         p.active, p.busy, p.epoch, p.pickers = True, False, object(), []
@@ -22,7 +22,15 @@ class TopicFlowTest(unittest.TestCase):
         p._log = Mock()
         screen = lambda: NS(getCurrentAccount=lambda: 2, getParentActivity=object)
         chat, picker, topics = screen(), screen(), screen()
-        chat.presentFragment = Mock(return_value=True)
+        stack = Vector([chat])
+        layout = NS(getFragmentStack=lambda: stack, getLastFragment=lambda: stack[-1],
+                    getBackgroundFragment=lambda: stack[-2])
+        chat.presentFragment = Mock(side_effect=lambda fragment: stack.append(fragment) or True)
+        for f in (chat, picker, topics):
+            f.getParentLayout = lambda: layout
+            f.finishFragment = lambda animated: stack.pop() and True
+        picker.removeSelfFromStack = lambda: stack.remove(picker)
+        p.stack = stack
         picker.setDelegate = Mock()
         args, builder = Mock(), Mock()
         p._builder, p._shown = Mock(return_value=builder), Mock()
@@ -40,6 +48,16 @@ class TopicFlowTest(unittest.TestCase):
 
         def capture(packet, callback, flags):
             packets.append(packet)
+            self.assertIs(stack[-1], topics if topic else picker)
+            if len(packets) == 2 and outcome == "partial":
+                callback.run(None, NS(code=400, text="CHAT_WRITE_FORBIDDEN"))
+                return
+            if len(packets) == 2 and outcome == "navigated":
+                stack.append(screen())
+            if len(packets) == 2 and outcome == "account":
+                p.classes["User"].selectedAccount = 3
+            if len(packets) == 2 and outcome == "owner":
+                stack[1] = screen()
             if retry and len(packets) == 1:
                 callback.run(None, NS(code=400, text="FILE_REFERENCE_EXPIRED"))
             else:
@@ -50,7 +68,7 @@ class TopicFlowTest(unittest.TestCase):
             return NS(flags=0, **fields, **kw)
 
         p.classes = dict(Dialogs=lambda _: picker, Controllers=NS(getInstance=lambda _: controller),
-                         User=NS(getInstance=lambda _: NS(getClientUserId=lambda: 3)),
+                         User=NS(selectedAccount=2, getInstance=lambda _: NS(getClientUserId=lambda: 3)),
                          Chats=rights, DialogsType=NS(isEncryptedDialog=lambda _: False),
                          InputPeerEmpty=type(None), One=request, Many=lambda: request(multi_media=Vector()),
                          Single=NS, DocMedia=NS, InputDocument=NS,
@@ -66,6 +84,8 @@ class TopicFlowTest(unittest.TestCase):
         if retry:
             p._refresh_copy_chunk = lambda *args: args[-1](args[-3])
         def java(name):
+            if name.endswith("LaunchActivity"):
+                return layout
             return NS if name.endswith("TL_inputReplyToMessage") else type(None)
         with patch.multiple(module, jclass=java, run_on_ui_thread=lambda fn, *_: fn(),
                             Bundle=lambda: args, WeakReference=lambda obj: NS(get=lambda: obj),
@@ -77,13 +97,26 @@ class TopicFlowTest(unittest.TestCase):
             if before:
                 before(group, selected, rights, controller)
             key = Vector([NS(dialogId=-42, topicId=topic)])
-            tail = (True, 0, 0, topics) if modern else (topics,)
+            context = topics if topic else None
+            if topic:
+                stack.append(topics)
+            initial_stack = list(stack)
+            tail = (True, 0, 0, context) if modern else (context,)
             delegate.didSelectDialogs(picker, key, None, False, *tail)
             self.assertEqual(packets, [])
-            if builder.set_positive_button.called:
+            if builder.set_positive_button.called and outcome != "cancel":
                 if change:
                     change(group, selected, rights, controller)
                 builder.set_positive_button.call_args.args[1]()
+        if packets and outcome == "success":
+            self.assertEqual(stack, [chat])
+        elif outcome == "navigated":
+            self.assertEqual(stack[:-1], initial_stack)
+        elif outcome == "owner":
+            self.assertEqual(stack[2:], initial_stack[2:])
+            self.assertEqual(len(stack), len(initial_stack))
+        else:
+            self.assertEqual(stack, initial_stack)
         return p, packets, builder, lookup
 
     def test_ordinary_general_and_specific_topic_keep_plan(self):
@@ -106,6 +139,15 @@ class TopicFlowTest(unittest.TestCase):
                             reply = packet.reply_to if modern else packet
                             self.assertEqual(reply.reply_to_msg_id, topic)
                     self.assertEqual(lookup.call_count, 3 if topic else 0)
+
+    def test_picker_retained_on_cancel_partial_failure_or_navigation_change(self):
+        for outcome in ("cancel", "partial", "navigated", "account", "owner"):
+            for topic in (0, 428):
+                with self.subTest(topic=topic, outcome=outcome):
+                    p, packets, _, _ = self.flow(topic, forum=bool(topic), outcome=outcome)
+                    self.assertEqual(len(packets), 0 if outcome == "cancel" else 2)
+                    if outcome == "partial":
+                        self.assertIn("1/2", p._alert.call_args.args[1])
 
     def test_reference_retry_keeps_album_ids_and_topic(self):
         p, packets, _, _ = self.flow(428, retry=True)

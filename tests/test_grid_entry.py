@@ -80,40 +80,53 @@ class GridEntryTest(unittest.TestCase):
             listing, = scroll.children
             layout = listing.addOnLayoutChangeListener.call_args.args[0]
             layout.onLayoutChange(listing, 0, 0, 320, 500, 0, 0, 0, 0)
-            rows = listing.children[1:4]
-            self.assertEqual([len(row.children) for row in rows], [4, 4, 2])
-            for row in rows:
-                for tile in row.children:
-                    self.assertEqual(tile.params.args, (77, 77))
-            source = rows[0].children[0]
+            first_grid, second_grid = listing.children[1], listing.children[3]
+            cells = first_grid.children[:-1]
+            self.assertEqual([c.params.topMargin for c in cells], [0]*4 + [80]*4 + [160]*2)
+            self.assertEqual([c.params.leftMargin for c in cells[:4]], [0, 80, 160, 240])
+            self.assertTrue(all(c.params.args == (77, 77, 51) for c in cells))
+            source = cells[0]
             source.setOnClickListener.call_args.args[0](source)
-            self.assertEqual(builder.set_title.call_args.args, (entries[0].name,))
+            self.assertEqual(builder.set_items.call_args.args[0], ["Move / split…", "Remove"])
             listener = scroll.setOnDragListener.call_args.args[0]
-            scroll.getScrollY.return_value = 0
-            for offset, row in enumerate(rows):
-                row.getTop.return_value = 30 + offset * 80
-                for i, tile in enumerate(row.children):
-                    tile.getTop.return_value = 0
-                    tile.getLeft.return_value = i * 80
-                    tile.getHeight.return_value = tile.getWidth.return_value = 77
+            scroll.getScrollY.return_value = 20
+            scroll.getHeight.return_value = 440
+            listing.getHeight.return_value = 500
+            for view, top in zip(listing.children, (0, 30, 270, 300, 380, 410)):
+                view.getTop.return_value = top
+
+            def drag(action, x=0, y=0):
+                return listener.onDrag(scroll, NS(getAction=lambda: action, getX=lambda: x, getY=lambda: y))
+
             start = source.setOnLongClickListener.call_args.args[0]
-            for cancel in (True, False):
-                self.assertTrue(start(source))
-                if cancel:
-                    listener.onDrag(scroll, NS(getAction=lambda: 4))
-                else:
-                    self.assertTrue(listener.onDrag(scroll, NS(getAction=lambda: 3,
-                                                               getX=lambda: 146, getY=lambda: 45)))
-            self.assertEqual(source.startDrag.call_count, 2)
+            self.assertTrue(start(source))
+            for x, y, marker_x in ((5, 257, 0), (34, 310, 0), (45, 310, 80), (305, 310, 80)):
+                self.assertTrue(drag(2, x, y))
+                second_grid.children[-1].setTranslationX.assert_called_with(float(marker_x))
+                second_grid.children[-1].setVisibility.assert_called_with(Widget.VISIBLE)
+                self.assertIs(listing.children[1].children[0], source)
+            drag(6)
+            second_grid.children[-1].setVisibility.assert_called_with(Widget.INVISIBLE)
+            source.setAlpha.assert_called_with(1.0)
+            self.assertFalse(drag(3, 322, 310))
+            self.assertTrue(start(source))
+            drag(2, 121, 45)
+            first_grid.children[-1].setTranslationX.assert_called_with(80.0)
+            cells[1].animate.return_value.translationX.assert_called_with(-80.0)
+            drag(4)
+            self.assertIs(first_grid.children[0], source)
+            self.assertTrue(start(source))
+            drag(2, 121, 45)
+            self.assertTrue(drag(3, 121, 45))
+            self.assertEqual(source.startDrag.call_count, 3)
             p._destinations.assert_not_called()
             share = builder.set_positive_button.call_args_list[0].args[1]
             share()
             plan = p._destinations.call_args.args[2]
             self.assertEqual(plan, ((entries[1], entries[0], *entries[2:10]), (entries[10],)))
-            # Non-drag path: tap preview → Actions → Move / split → New group.
+            # Non-drag path: tap → Move / split → New group.
             first = listing.children[1].children[0]
             first.setOnClickListener.call_args.args[0](first)
-            builder.set_positive_button.call_args.args[1]()
             builder.set_items.call_args.args[1](None, 0)
             labels, pick = builder.set_items.call_args.args
             self.assertEqual(labels[-1], "New group")
@@ -132,6 +145,22 @@ class GridEntryTest(unittest.TestCase):
             self.assertEqual(tuple(map(len, regrouped)), (5, 5, 1))
             self.assertEqual(tuple(e for group in regrouped for e in group),
                              (*plan[0][1:], *plan[1], entries[1]))
+            # Commit across groups into an unused final-row slot on modern Android.
+            m.Build.VERSION.SDK_INT = 24
+            for view, top in zip(listing.children, (0, 30, 190, 220, 380, 410, 490, 520)):
+                view.getTop.return_value = top
+            cross = listing.children[1].children[1]
+            self.assertTrue(cross.setOnLongClickListener.call_args.args[0](cross))
+            cross.startDragAndDrop.assert_called_once()
+            drag(2, 285, 325)
+            marker = listing.children[3].children[-1]
+            marker.setTranslationX.assert_called_with(80.0)
+            marker.setTranslationY.assert_called_with(80.0)
+            self.assertTrue(drag(3, 285, 325))
+            share()
+            self.assertEqual(p._destinations.call_args.args[2],
+                             ((regrouped[0][0], *regrouped[0][2:]),
+                              (*regrouped[1], regrouped[0][1]), regrouped[2]))
             attachment = wrap.addOnAttachStateChangeListener.call_args.args[0]
             attachment.onViewDetachedFromWindow(wrap)
             self.assertFalse(start(source))

@@ -3,7 +3,7 @@ __id__ = "media_organizer"
 __name__ = "Media Organizer"
 __description__ = "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.9"
+__version__ = "0.1.10"
 __category__ = ["chats", "tools"]
 
 from dataclasses import dataclass
@@ -773,17 +773,17 @@ class MediaOrganizer(BasePlugin):
             wrapper.addView(view)
         return view
 
-    def _thumbnail(self, ctx, account, entry, preview=False):
+    def _thumbnail(self, ctx, account, entry):
         # Request an app-native thumbnail only, not the media file.
         view = self.classes["Thumb"](ctx)
         view.getImageReceiver().setCurrentAccount(account)
         view.setRoundRadius(self._dp(6))
-        view.setAspectFit(bool(preview))
+        view.setAspectFit(False)
         thumb = None
-        cap = 640 if preview else 320
+        cap = 320
         icons = jclass("android.R$drawable")
         icon = int(icons.ic_menu_gallery if entry.kind in ("photo", "video") else icons.ic_menu_agenda)
-        if not getattr(entry.media, "spoiler", True):
+        if entry.kind in ("photo", "video") and not getattr(entry.media, "spoiler", True):
             ref = entry.media.photo if entry.kind == "photo" else entry.media.document
             sizes = ref.sizes if entry.kind == "photo" else ref.thumbs
             if sizes is not None:
@@ -800,33 +800,11 @@ class MediaOrganizer(BasePlugin):
                     else:
                         thumb = self.classes["Location"].getForDocument(chosen, ref)
         if thumb is not None:
-            view.setImage(thumb, "240_240" if preview else "96_96",
+            view.setImage(thumb, "96_96",
                           ctx.getDrawable(icon), entry.message)
         else:
             view.setImageResource(icon)
         return view
-
-    def _show_thumbnail(self, chat, account, entry, actions):
-        try:
-            builder = self._builder(chat)
-            builder.set_title(entry.name)
-            panel = LinearLayout(chat.getParentActivity())
-            panel.setOrientation(1)
-            try:
-                image = self._thumbnail(panel.getContext(), account, entry, True)
-            except Exception:
-                image = self._label(panel.getContext(), chat, self._t("No preview", "无预览"))
-            panel.addView(image, LinearLayout.LayoutParams(-1, self._dp(230)))
-            amount = f"{entry.size / 1048576:.2f} MiB" if entry.size else self._t("Unknown size", "大小未知")
-            if entry.kind == "video" and entry.duration:
-                amount += f" · {entry.duration // 60}:{entry.duration % 60:02d}"
-            panel.addView(self._label(panel.getContext(), chat, amount, 13))
-            builder.set_view(panel)
-            builder.set_negative_button(self._t("Close", "关闭"), None)
-            builder.set_positive_button(self._t("Actions…", "操作…"), lambda *_: actions())
-            self._shown(builder)
-        except Exception as exc:
-            self._log("thumbnail preview unavailable", exc)
 
     def _editor(self, chat, account, entries, skipped, skip_details=()):
         ctx = chat.getParentActivity()
@@ -854,8 +832,10 @@ class MediaOrganizer(BasePlugin):
         listing.setOrientation(1)
         scroll.addView(listing, LinearLayout.LayoutParams(-1, -2))
         width = 0
-        targets = []
-        source = highlight = pointer = None
+        panels = []  # (header, grid, cells, placeholder), including the new-group target
+        columns = side = 0
+        source = highlighted = anchor = pointer = proposal = None
+        offsets = {}
         drag_token = None
         closed = scrolling = False
         gutter = dp(3)
@@ -908,12 +888,7 @@ class MediaOrganizer(BasePlugin):
                 else:
                     remaining = group[:idx] + group[idx+1:]
                     update(groups[:gi] + ((remaining,) if remaining else ()) + groups[gi+1:])
-            options(group[idx].name, [t("Move / split…", "移动 / 拆组…"), t("Remove", "移除")], select)
-
-        def preview(pos):
-            if live():
-                entry = groups[pos[0]][pos[1]]
-                self._show_thumbnail(chat, account, entry, lambda: item_actions(pos))
+            options(t(f"Group {gi+1} · item {idx+1}", f"第 {gi+1} 组 · 第 {idx+1} 项"), [t("Move / split…", "移动 / 拆组…"), t("Remove", "移除")], select)
 
         def more():
             def select(i):
@@ -941,70 +916,144 @@ class MediaOrganizer(BasePlugin):
                 labels.append(t("Excluded items", "排除原因"))
             options(t("More", "更多"), labels, select)
 
-        def clear_mark():
-            nonlocal highlight
-            if highlight is not None:
-                highlight.setVisibility(View.INVISIBLE)
-                highlight = None
+        def position(slot):
+            return (slot % columns * (side + gutter), slot // columns * (side + gutter))
+
+        def capacity(grid, count):
+            height = position(count - 1)[1] + side if count else 0
+            params = grid.getLayoutParams()
+            if params.height != height:
+                params.height = height
+                grid.setLayoutParams(params)
+
+        def shift(cell, dx, dy, animate):
+            try:
+                animator = cell.animate()
+                animator.cancel()
+                if animate:
+                    animator.translationX(float(dx)).translationY(float(dy)).setDuration(110).start()
+                    return
+            except Exception:
+                pass
+            cell.setTranslationX(float(dx))
+            cell.setTranslationY(float(dy))
+
+        def project(dest):
+            nonlocal highlighted
+            if highlighted == dest:
+                return
+            sg, si = source
+            changed = {sg}
+            if highlighted is not None:
+                changed.add(highlighted[0])
+            if dest is not None:
+                tg, gap = dest
+                slot = gap - int(tg == sg and si < gap)
+                changed.add(tg)
+            for gi in changed:
+                _, _, cells, marker = panels[gi]
+                marker.setVisibility(View.INVISIBLE)
+                for idx, cell in enumerate(cells):
+                    if (gi, idx) == source:
+                        cell.setAlpha(0.0 if dest is not None else 1.0)
+                        continue
+                    target = idx
+                    if dest is not None:
+                        target -= int(gi == sg and si < idx)
+                        target += int(gi == tg and target >= slot)
+                    x, y = position(idx)
+                    tx, ty = position(target)
+                    delta = (tx - x, ty - y)
+                    key = (gi, idx)
+                    if delta != offsets.get(key, (0, 0)) or (dest is None and key in offsets):
+                        shift(cell, *delta, dest is not None)
+                        offsets[key] = delta
+                if dest is not None and gi == tg:
+                    x, y = position(slot)
+                    marker.setTranslationX(float(x))
+                    marker.setTranslationY(float(y))
+                    marker.setVisibility(View.VISIBLE)
+            highlighted = dest
 
         def finish():
-            nonlocal source, drag_token, pointer, scrolling
-            clear_mark()
-            source = drag_token = pointer = None
+            nonlocal source, drag_token, pointer, scrolling, proposal, anchor
+            project(None)
+            offsets.clear()
+            if source is not None:
+                for _, grid, cells, _ in panels:
+                    capacity(grid, len(cells))
+            source = drag_token = pointer = anchor = proposal = None
             scrolling = False
             info.setText(summary())
 
         def start(view, pos):
             nonlocal source, drag_token
-            if not live():
+            if not live() or source is not None:
                 return False
             source, drag_token = pos, object()
             try:
                 method = view.startDragAndDrop if int(Build.VERSION.SDK_INT) >= 24 else view.startDrag
                 if method(ClipData.newPlainText("", ""), View.DragShadowBuilder(view), None, 0):
+                    # Reserve overflow once so hovering cannot move a group boundary.
+                    for gi, (_, grid, cells, _) in enumerate(panels):
+                        if gi == pos[0] or len(cells) % columns:
+                            continue
+                        group = groups[gi] if gi < len(groups) else ()
+                        if len(_plan(group + (groups[pos[0]][pos[1]],), _MAX_ALBUM)) == 1:
+                            capacity(grid, len(cells) + 1)
                     return True
             except Exception as exc:
                 self._log("drag unavailable", exc)
             finish()
             return False
 
-        def hit(x, y):
-            y += scroll.getScrollY()
-            for view, row, marker, gi, idx in targets:
-                top = view.getTop() + (row.getTop() if row is not None else 0)
-                if not top <= y < top + view.getHeight():
-                    continue
-                left = view.getLeft()
-                if left <= x < left + view.getWidth():
-                    after = row is not None and x - left >= view.getWidth() / 2
-                    return marker, (gi, idx + int(after)), after
-            return None
-
         def locate():
-            nonlocal highlight
-            clear_mark()
-            target = hit(*pointer) if pointer else None
-            if target is None:
-                info.setText(summary())
-                return None
-            marker, dest, after = target
-            proposal = _grid_move(groups, source, dest)
-            if proposal is None:
-                info.setText(t("Group full or incompatible type", "组已满或类型不兼容"))
-                return None
-            params = marker.getLayoutParams()
-            params.gravity = 5 if after else 3
-            marker.setLayoutParams(params)
-            marker.setVisibility(View.VISIBLE)
-            highlight = marker
-            gi, gap = dest
-            group_no = gi + 1 - int(source[0] < gi and len(groups[source[0]]) == 1)
-            slot = gap + 1 - int(source[0] == gi and source[1] < gap)
-            info.setText(t(f"Group {group_no} · position {slot}", f"第 {group_no} 组 · 第 {slot} 项"))
+            nonlocal proposal, anchor
+            x, y = pointer
+            content_y = y + scroll.getScrollY()
+            dest = None
+            if (0 <= x < width and 0 <= y < scroll.getHeight()
+                    and 0 <= content_y < listing.getHeight()):
+                # Headers own the boundary. Use layout slots, never translated tile bounds.
+                lo, hi = 0, len(panels)
+                while lo + 1 < hi:
+                    mid = (lo + hi) // 2
+                    if panels[mid][0].getTop() <= content_y:
+                        lo = mid
+                    else:
+                        hi = mid
+                _, grid, cells, _ = panels[lo]
+                local_y = content_y - grid.getTop()
+                gap = 0
+                if local_y >= 0 and cells:
+                    stride = side + gutter
+                    row = int((local_y + gutter / 2) // stride)
+                    col = min(columns - 1, int((x + gutter / 2) // stride))
+                    gap = min(len(cells), row * columns + col + int(x - col * stride >= side / 2))
+                dest = (lo, gap)
+            if dest == highlighted and dest is not None:
+                anchor = (x, content_y)
+                return proposal
+            candidate = _grid_move(groups, source, dest)
+            if (candidate is not None and highlighted is not None and dest[0] == highlighted[0]
+                    and anchor and max(abs(x - anchor[0]), abs(content_y - anchor[1])) < dp(5)):
+                return proposal
+            proposal = candidate
+            if candidate is None:
+                project(None)
+                anchor = None
+                info.setText(summary() if dest is None else t("Group full or incompatible type", "组已满或类型不兼容"))
+            else:
+                project(dest)
+                anchor = (x, content_y)
+                gi, gap = dest
+                number = gi + 1 - int(source[0] < gi and len(groups[source[0]]) == 1)
+                slot = gap + 1 - int(source[0] == gi and source[1] < gap)
+                info.setText(t(f"Group {number} · position {slot}", f"第 {number} 组 · 第 {slot} 项"))
             return proposal
 
         def edge():
-            if pointer is None:
+            if pointer is None or not (0 <= pointer[0] < width and 0 <= pointer[1] < scroll.getHeight()):
                 return 0
             y = pointer[1]
             return -1 if y < dp(32) else int(y > scroll.getHeight() - dp(32))
@@ -1022,17 +1071,17 @@ class MediaOrganizer(BasePlugin):
                 scrolling = False
 
         def drag(view, event):
-            nonlocal pointer, scrolling
+            nonlocal pointer, scrolling, anchor, proposal
             if source is None or not live():
                 return False
             action = event.getAction()
             if action in (DragEvent.ACTION_DRAG_LOCATION, DragEvent.ACTION_DROP):
                 pointer = (event.getX(), event.getY())
-                proposal = locate()
+                result = locate()
                 if action == DragEvent.ACTION_DROP:
                     finish()
-                    if proposal is not None:
-                        update(proposal)
+                    if result is not None:
+                        update(result)
                         return True
                     return False
                 if edge() and not scrolling:
@@ -1040,33 +1089,19 @@ class MediaOrganizer(BasePlugin):
                     tick(drag_token)
             elif action == DragEvent.ACTION_DRAG_EXITED:
                 pointer = None
-                clear_mark()
+                project(None)
+                anchor = proposal = None
                 info.setText(summary())
             elif action == DragEvent.ACTION_DRAG_ENDED:
                 finish()
             return True
 
-        def mark(frame, row, gi, idx):
-            marker = View(ctx)
-            marker.setBackgroundColor(accent)
-            marker.setVisibility(View.INVISIBLE)
-            frame.addView(marker, Frame.LayoutParams(dp(4) if row is not None else -1,
-                                                     -1 if row is not None else dp(3)))
-            targets.append((frame, row, marker, gi, idx))
-
-        def strip(text, gi, idx):
-            frame = Frame(ctx)
-            label = self._label(ctx, chat, text, 13, button=True)
-            frame.addView(label)
-            listing.addView(frame, LinearLayout.LayoutParams(-1, -2))
-            mark(frame, None, gi, idx)
-
-        def tile(row, gi, idx, entry, side, column):
+        def tile(grid, gi, idx, entry):
             pos = (gi, idx)
             cell = Frame(ctx)
-            params = LinearLayout.LayoutParams(side, side)
-            params.setMargins(gutter if column else 0, 0, 0, 0)
-            row.addView(cell, params)
+            params = Frame.LayoutParams(side, side, 51)
+            params.leftMargin, params.topMargin = position(idx)
+            grid.addView(cell, params)
             try:
                 thumb = self._thumbnail(ctx, account, entry)
                 cell.addView(thumb, Frame.LayoutParams(-1, -1))
@@ -1075,46 +1110,52 @@ class MediaOrganizer(BasePlugin):
                 cell.addView(self._label(ctx, chat, t("No preview", "无预览"), 12))
             if entry.kind != "photo":
                 video = entry.kind == "video"
-                text = f"{entry.duration//60}:{entry.duration%60:02d}" if video else entry.name[:22]
+                text = f"{entry.duration//60}:{entry.duration%60:02d}" if video else entry.kind.upper()
+                if not video:
+                    _, dot, ext = entry.name.rpartition(".")
+                    if dot and 0 < len(ext) <= 10 and ext.isalnum():
+                        text = ext.upper()
                 badge = self._label(ctx, chat, text, 11)
                 badge.setMaxLines(1)
                 badge.setPadding(dp(3), 0, dp(3), 0)
                 badge.setTextColor(theme.getColor(theme.key_chat_mediaTimeText, chat.getResourceProvider()))
                 badge.setBackgroundColor(theme.getColor(theme.key_chat_mediaTimeBackground, chat.getResourceProvider()))
-                cell.addView(badge, Frame.LayoutParams(-2 if video else -1, -2, 85))
-            cell.setContentDescription(entry.name)
-            cell.setOnClickListener(OnClickListener(lambda _: preview(pos)))
+                cell.addView(badge, Frame.LayoutParams(-2, -2, 85))
+            cell.setContentDescription(t(f"Group {gi+1} · {entry.kind} {idx+1}", f"第 {gi+1} 组 · 第 {idx+1} 项"))
+            cell.setOnClickListener(OnClickListener(lambda _: item_actions(pos) if live() else None))
             cell.setOnLongClickListener(OnLongClickListener(lambda v: start(v, pos)))
-            mark(cell, row, gi, idx)
+            return cell
 
         def render():
-            if not live() or width <= 0:
+            nonlocal columns, side
+            if not live() or width <= 0 or source is not None:
                 return
-            finish()
-            targets.clear()
+            panels.clear()
             listing.removeAllViews()
             columns, side = _grid_dimensions(width, dp(48), gutter)
-            for gi, group in enumerate(groups):
-                title = t(f"Group {gi+1} · {len(group)} items", f"第 {gi+1} 组 · {len(group)} 项")
+            for gi, group in enumerate((*groups, ())):
+                title = (t(f"Group {gi+1} · {len(group)} items", f"第 {gi+1} 组 · {len(group)} 项")
+                         if group else t("Drop here to create a group", "拖到这里新建组"))
                 header = self._label(ctx, chat, title)
                 header.setPadding(0, dp(6), 0, dp(4))
                 listing.addView(header)
-                for idx, entry in enumerate(group):
-                    column = idx % columns
-                    if not column:
-                        row = LinearLayout(ctx)
-                        row.setLayoutDirection(View.LAYOUT_DIRECTION_LTR)
-                        params = LinearLayout.LayoutParams(-1, side)
-                        params.setMargins(0, gutter, 0, 0)
-                        listing.addView(row, params)
-                    tile(row, gi, idx, entry, side, column)
-                strip(t("Drop at end of group", "拖到组末尾"), gi, len(group))
-            strip(t("Drop here to create a group", "拖到这里新建组"), len(groups), 0)
+                grid = Frame(ctx)
+                listing.addView(grid, LinearLayout.LayoutParams(-1, 0))
+                capacity(grid, len(group))
+                cells = [tile(grid, gi, idx, entry) for idx, entry in enumerate(group)]
+                marker = View(ctx)
+                marker.setBackgroundColor(accent)
+                marker.setAlpha(0.38)
+                marker.setVisibility(View.INVISIBLE)
+                grid.addView(marker, Frame.LayoutParams(side, side, 51))
+                panels.append((header, grid, cells, marker))
+            info.setText(summary())
 
         def resize(view, left, top, right, bottom):
             nonlocal width
             measured = right - left - view.getPaddingLeft() - view.getPaddingRight()
             if live() and measured > 0 and width != measured:
+                finish()
                 width = measured
                 run_on_ui_thread(render)
 
@@ -1122,7 +1163,7 @@ class MediaOrganizer(BasePlugin):
             nonlocal closed
             closed = True
             finish()
-            targets.clear()
+            panels.clear()
             scroll.setOnDragListener(None)
             listing.removeOnLayoutChangeListener(layout)
             wrap.removeOnAttachStateChangeListener(attachment)
@@ -1181,7 +1222,7 @@ class MediaOrganizer(BasePlugin):
 
             def selected(fragment, dids, topics=None, options=False):
                 try:
-                    if not self.active or epoch is not self.epoch or int(fragment.getCurrentAccount()) != account:
+                    if not self.active or epoch is not self.epoch or fragment != picker or int(fragment.getCurrentAccount()) != account:
                         return False
                     if options:
                         self._alert(fragment, self._t("Choose a destination without a comment, schedule or silent send.",
@@ -1194,7 +1235,7 @@ class MediaOrganizer(BasePlugin):
                     did, topic = int(key.dialogId), int(key.topicId)
                     context = topics if topics is not None else fragment
                     # The picker remains visible during an explicit send confirmation.
-                    run_on_ui_thread(lambda: self._preview(chat, account, did, plan, epoch, context, topic))
+                    run_on_ui_thread(lambda: self._preview(chat, account, did, plan, epoch, context, topic, picker))
                     return False
                 except Exception as exc:
                     self._log("recipient rejected", exc)
@@ -1304,7 +1345,7 @@ class MediaOrganizer(BasePlugin):
             reject("Cannot resolve the target peer.", "无法解析目标聊天。")
         return name[:200], peer
 
-    def _preview(self, chat, account, did, plan, epoch, picker=None, topic=0):
+    def _preview(self, chat, account, did, plan, epoch, picker=None, topic=0, owner=None):
         context = picker if picker is not None else chat
         if not self.active or epoch is not self.epoch or self.busy or context.getParentActivity() is None:
             return
@@ -1320,7 +1361,7 @@ class MediaOrganizer(BasePlugin):
                                         f"将 {count} 项（{len(plan)} 组）发送到「{target}」？"))
             builder.set_negative_button(self._t("Cancel", "取消"), None)
             builder.set_positive_button(self._t("Send", "确认发送"), lambda *_: run_on_ui_thread(
-                lambda: self._send_confirmed(chat, context, account, did, plan, epoch, topic), 80))
+                lambda: self._send_confirmed(chat, context, account, did, plan, epoch, topic, owner), 80))
             self._shown(builder)
         except _DestinationError as exc:
             self._alert(context, str(exc))
@@ -1481,7 +1522,32 @@ class MediaOrganizer(BasePlugin):
                 done(None, stage)
         next_entry()
 
-    def _send_confirmed(self, chat, context, account, did, plan, epoch, topic=0):
+    def _close_picker(self, chat, owner, context, account):
+        if owner is None:
+            return False
+        try:
+            path = (chat, owner) if context == owner else (chat, owner, context)
+            layout = chat.getParentLayout()
+            if (int(self.classes["User"].selectedAccount) != account or layout is None
+                    or not any(ref.get() == owner for ref in self.pickers)
+                    or any(f.getParentLayout() != layout or int(f.getCurrentAccount()) != account
+                           for f in path) or layout.getLastFragment() != context
+                    or jclass(_JAVA + "ui.LaunchActivity").getLastFragment() != context):
+                return False
+            stack = layout.getFragmentStack()
+            start = int(stack.size()) - len(path)
+            if start < 0 or any(stack.get(start + i) != f for i, f in enumerate(path)):
+                return False
+            if context != owner:
+                owner.removeSelfFromStack()
+                if layout.getLastFragment() != context or layout.getBackgroundFragment() != chat:
+                    return False
+            return bool(context.finishFragment(True))
+        except Exception as exc:
+            self._log("picker cleanup unavailable", exc)
+            return False
+
+    def _send_confirmed(self, chat, context, account, did, plan, epoch, topic=0, owner=None):
         if not self.active or epoch is not self.epoch or self.busy:
             return
         self.busy = True
@@ -1520,7 +1586,8 @@ class MediaOrganizer(BasePlugin):
                 result += self._t(" Reopen the target if the messages are missing.", "如果没显示，请重新打开目标聊天。")
             if reason is None:
                 self._clear_sent_selection(chat, account, plan[0][0].selection)
-                self._success_notice(context, result)
+                closed = n > 0 and n == len(plan) and self._close_picker(chat, owner, context, account)
+                self._success_notice(chat if closed else context, result)
             else:
                 self._alert(context, result)
 

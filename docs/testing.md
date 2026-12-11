@@ -1,6 +1,6 @@
 # Android test checklist / 安卓真机测试
 
-Status: **v0.1.9 Android test preview / v0.1.9 真机待复测**. Use your own media in
+Status: **v0.1.10 Android test preview / v0.1.10 真机待复测**. Use your own media in
 Saved Messages and a private test chat. Start with one plugin enabled.
 
 ## Batch Download / 批量缓存
@@ -29,24 +29,26 @@ Saved Messages and a private test chat. Start with one plugin enabled.
    Check separate numbered headers and counts. On a regular phone ten square tiles should wrap
    4+4+2, flush left. In split screen check four columns while four 48dp tiles plus gutters fit,
    then three, then two. Test landscape, large text, light and dark themes.
-2. Tap a tile to preview; long-press and hover over either half of a tile. Check the insertion
-   marker and projected group/position. Drop within and across albums, on the group-end strip
-   and on the new-group strip. Move a group's last item out. Try a full ten-item album, mixed
-   families and GIFs. Drop in a gutter and cancel outside. Only accepted drops should change order.
-3. Hold the drag near both scroll edges, including with a stationary finger. Rotate, dismiss
-   and disable the plugin during a drag. Reopen and check fresh groups, responsive scrolling
-   and no lingering highlights. Exercise both Android 24+ and the pre-24 startDrag path on a
-   supported host if available. In preview use Actions to move, split or remove; in More test
-   all sort fields and restore. Verify the video duration badge, plain-file icon and shortened
-   name, and spoiler placeholder. With auto-download off, compare native transfer state
-   before and after opening large uncached media. The editor should request only thumbnails.
-   Open Share, choose a destination and cancel at confirmation. Verify the displayed counts.
-   Group contents, order and reference-only packets are checked by local send doubles.
+2. Short-tap a tile and use Move / split or Remove. Check the duration on a video and the
+   icon and extension on a document. Check dark and light dialogs and spoiler placeholders.
+   With auto-download off, compare native transfer state before and after opening the editor.
+3. Long-press and move across a card center, a gutter, a group header and unused slots
+   in the last row. Check the square placeholder, neighboring tiles and position label.
+   Release and compare the resulting sequence with the last preview. Try both sides of
+   a group boundary, full and incompatible groups, a singleton and the new-group target.
+   Hold near the top and bottom to scroll, exit, cancel, rotate and reopen. Check that
+   rejected drops preserve order and all tiles are visible after cancellation.
+   Exercise Android 24+ and pre-24 drag APIs on supported hosts.
 4. With a second account or a disposable group, check a read-only destination and
    protected, TTL, or paid examples that you are authorized to inspect. The action
    must be refused even if AyuGram exposes other forwarding options. Don't use
    real private material to probe this.
-5. Enable both plugins and verify the buttons do not collide. Individually
+5. Open Share from the edited grid. Cancel the send confirmation and check the picker
+   stays usable. In an authorized device test, check an ordinary target and a specific
+   forum topic. Only after the last group is acknowledged should the picker return to
+   the originating chat. Verify retained UI on partial failure, failed preflight,
+   account switch and navigation to another page while waiting.
+6. Enable both plugins and verify the buttons do not collide. Individually
    disable/uninstall them and reopen the chat. The built-in UI should be intact.
 
 Report mismatches with the AyuGram Full build, plugin version, Android version,
@@ -56,8 +58,8 @@ step number, and a sanitized error. No private conversation content is required.
 
 先只启用「批量缓存」，拿收藏消息中的自有视频试下载、断网和拖到中段播放。
 再从聊天多选栏打开「媒体整理」。选中自己的两组相册与一条单独媒体，比较拖动前后的组号和数量。
-短按格子可预览；预览的「操作」可选目标位置、新建组或移除。拖动时格子左半边插在前面，右半边插在后面；
-组末和新建组有独立落点。需要一次性分组时，在「更多 → 按数量分组」选择每组上限。在「分享至…」选择目标，到确认页取消即可完成真机编辑器走查。
+短按格子可选「移动 / 拆组」或「移除」。拖动时格子左半边插在前面，右半边插在后面；
+末行空位表示追加，下一组标题表示插在该组开头，底部标题用于新建组。需要一次性分组时，在「更多 → 按数量分组」选择每组上限。在「分享至…」选择目标，到确认页取消即可完成真机编辑器走查。
 
 ## 本地回归与真机复测 / Local coverage
 
@@ -66,6 +68,12 @@ step number, and a sanitized error. No private conversation content is required.
 缺少话题、付费、慢速、关闭和权限变更。缓存测试从多选点击进入，覆盖改名的完整文件、
 不同画质的封面文档、残留活动标记、流式部分文件、真正已入队、受限媒体及 Wi-Fi 限制。
 这些是源码与测试替身验证；未连接手机，也未向真实聊天发送消息。
+
+The picker regression uses the pinned [DialogsActivity](https://github.com/AyuGram/AyuGram4A/blob/7013145676d36d82ee13c02a89f72097b7490dcd/TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java#L6526-L6535)
+and [TopicsFragment](https://github.com/AyuGram/AyuGram4A/blob/7013145676d36d82ee13c02a89f72097b7490dcd/TMessagesProj/src/main/java/org/telegram/ui/TopicsFragment.java#L843)
+callback path. Local doubles cover both delegate signatures, exact stack identities,
+last-group success, partial failure and a confirmation that submits no request.
+Android animation, bridge behavior and native navigation remain pending.
 
 On Android, record the Full build and plugin versions when retesting. Test Wi-Fi
 loss during a batch. Wi-Fi-only guards enqueue time; native transfers can continue

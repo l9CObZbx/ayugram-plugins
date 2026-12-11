@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## 0.1.10 — Android test preview / 安卓待测
+
+- Short-tap an organizer tile for move, split and remove actions. Drag over a card,
+  group header or unused slot to preview insertion with a square placeholder.
+- 全部组获服务器确认后，普通目标与话题目标按原选择器身份返回分享前页面。
+  Batch Download 仅同步版本号。真机待测项目见[测试清单](docs/testing.md)。
+
 ## 0.1.9 — Android grid editor preview / 安卓网格编辑器待测
 
 - Media Organizer opens a four-column gallery with explicit album boundaries. Drag to insert,
