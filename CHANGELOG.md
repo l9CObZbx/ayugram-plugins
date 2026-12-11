@@ -1,5 +1,11 @@
 # Changelog / 更新日志
 
+## 0.1.8 — Media Organizer diagnostics / 媒体整理诊断
+
+- Media Organizer reports short, localized MO codes for selection exclusions, including
+  mixed selections. Existing checks and sending behavior are unchanged.
+- 媒体整理细分选中项的排除原因。真实的转发限制照常拦截，批量缓存仅同步版本号。
+
 ## 0.1.7 — Android test preview / 安卓待测
 
 - Media Organizer carries the native forum selection into the send confirmation,

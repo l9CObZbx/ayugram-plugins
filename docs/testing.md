@@ -1,6 +1,6 @@
 # Android test checklist / 安卓真机测试
 
-Status: **v0.1.7 device retest pending / v0.1.7 真机待复测**. Use your own media in
+Status: **v0.1.8 device retest pending / v0.1.8 真机待复测**. Use your own media in
 Saved Messages and a private test chat. Start with one plugin enabled.
 
 ## Batch Download / 批量缓存
@@ -65,3 +65,17 @@ On Android, record the Full build and plugin versions when retesting. Test Wi-Fi
 loss during a batch. Wi-Fi-only guards enqueue time; native transfers can continue
 after a network change. With Wi-Fi-only off, one tap can use mobile data for the
 whole selection, including files of unknown size.
+
+
+### Media Organizer selection codes / 媒体整理排除码
+
+With v0.1.8, try the **same** forwarded copy that native forwarding accepts.
+When nothing is eligible, the dialog shows a short MO code and reason. When
+only part of a selection is eligible, open **Why items were excluded** in
+the editor. A group with genuine forwarding protection must still be rejected.
+No send, edit, or download is needed to see these diagnostics.
+
+单测报告请只提供 AyuGram Full 构建号和 MO 编号，不需要发聊天内容。
+重点区分 MO02（副本禁止转发）、MO03（AyuGram 保留标记）、MO07（媒体特殊封装）、
+MO08（要求模糊预览）、MO11（所在聊天禁止转发）和 MO14（无法核实聊天设置）。
+MO 编号是插件本地诊断，不是 Telegram 服务端错误。普通转发成功不能代替重组发送的授权校验。

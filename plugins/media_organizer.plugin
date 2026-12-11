@@ -3,7 +3,7 @@ __id__ = "media_organizer"
 __name__ = "Media Organizer"
 __description__ = "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.7"
+__version__ = "0.1.8"
 __category__ = ["chats", "tools"]
 
 from dataclasses import dataclass
@@ -17,12 +17,27 @@ _TL = _JAVA + "tgnet.TLRPC$"
 
 
 _SELECTION_REASONS = {
-    "native": ("The client disallows forwarding the selected copy.", "客户端不允许转发所选副本。"),
-    "policy": ("The copy or its chat has a content or access restriction.", "副本或其所在聊天存在内容或访问限制。"),
-    "scope": ("Could not verify the copy's account or chat.", "无法确认副本所属的账号或聊天。"),
-    "peer": ("Sharing settings for the copy's chat are unavailable.", "无法核实副本所在聊天的共享设置。"),
-    "media": ("The media type is unsupported or its attachment ID is missing.", "媒体类型不支持，或缺少附件标识。"),
-    "api": ("The client could not read the selection.", "客户端无法读取选中项。"),
+    "MO01": ("The client disallows forwarding the selected copy.", "客户端不允许转发所选副本。"),
+    "MO02": ("This copy has a no-forward flag.", "这条副本标记了禁止转发。"),
+    "MO03": ("AyuGram retained a no-forward flag on this copy.", "AyuGram 在这条副本上保留了禁止转发标记。"),
+    "MO04": ("The client flagged this message as restricted.", "客户端将这条消息标记为受限。"),
+    "MO05": ("The message is marked deleted.", "这条消息被标记为已删除。"),
+    "MO06": ("This timed or disappearing media is not supported.", "不支持限时或阅后即焚媒体。"),
+    "MO07": ("The media is wrapped, or its wrapper could not be read.", "媒体带有特殊封装，或无法读取封装状态。"),
+    "MO08": ("The client requires a blurred preview for this item.", "客户端要求这条媒体使用模糊预览。"),
+    "MO09": ("A scheduled message has not been sent yet.", "这条定时消息尚未发送。"),
+    "MO10": ("Secret media or secret chats are not supported.", "不支持秘密聊天或秘密媒体。"),
+    "MO11": ("The chat containing this copy has forwarding protection.", "副本所在聊天禁止转发。"),
+    "MO12": ("The chat containing this copy is restricted by the client.", "副本所在聊天被客户端标记为受限。"),
+    "MO13": ("The chat is left, revoked, or no longer active.", "已退出、被移出该聊天，或聊天已停用。"),
+    "MO14": ("Cannot verify the sharing settings of the current chat.", "无法核实副本所在聊天的共享设置。"),
+    "MO15": ("Cannot match the copy to the displayed account or chat.", "副本与当前账号或聊天未能匹配。"),
+    "MO16": ("This chat type or unsent message is not supported.", "不支持此聊天类型或尚未发送的消息。"),
+    "MO17": ("This media type is not supported.", "不支持这种媒体类型。"),
+    "MO18": ("The attachment ID is missing.", "缺少媒体附件编号。"),
+    "MO19": ("The media reference is missing and its copy cannot be looked up.", "媒体引用不完整，且无法定位副本来刷新引用。"),
+    "MO20": ("The client could not read this selected item.", "客户端接口无法读取该选中项。"),
+    "MO21": ("No selected items were read from the client.", "没有从客户端读到选中的消息。"),
 }
 
 
@@ -109,24 +124,35 @@ def _move(entries, start, end):
     return True
 
 
+def _chat_restriction(chat):
+    if chat.noforwards or getattr(chat, "ayuNoforwards", False):
+        return "MO11"
+    if getattr(chat, "restricted", False):
+        return "MO12"
+    if any(getattr(chat, flag, False) for flag in ("left", "kicked", "deactivated")):
+        return "MO13"
+    return None
+
+
 def _chat_protected(chat):
-    # AyuGram can preserve an original server flag in ayuNoforwards.
-    return bool(chat.noforwards or getattr(chat, "ayuNoforwards", False)
-                or getattr(chat, "restricted", False)
-                or getattr(chat, "left", False) or getattr(chat, "kicked", False)
-                or getattr(chat, "deactivated", False))
+    return _chat_restriction(chat) is not None
 
 
-def _message_blocked(owner, media):
+def _message_restriction(owner, media):
     extended = getattr(media, "extended_media", None)
     if extended is not None:
         size = getattr(extended, "size", None)
         if not callable(size) or int(size()) != 0:
-            return True
-    return bool(owner.noforwards or getattr(owner, "ayuNoforwards", False)
-                or getattr(owner, "ayuDeleted", False) or getattr(owner, "deleted", False)
-                or owner.ttl or owner.ttl_period or media.ttl_seconds
-                or getattr(owner, "ephemeral_receiver_bot_id", 0))
+            return "MO07"
+    if owner.noforwards:
+        return "MO02"
+    if getattr(owner, "ayuNoforwards", False):
+        return "MO03"
+    if getattr(owner, "ayuDeleted", False) or getattr(owner, "deleted", False):
+        return "MO05"
+    if owner.ttl or owner.ttl_period or media.ttl_seconds or getattr(owner, "ephemeral_receiver_bot_id", 0):
+        return "MO06"
+    return None
 
 
 def _same_source_media(a, b):
@@ -458,66 +484,83 @@ class MediaOrganizer(BasePlugin):
 
     def _source_rejection(self, chat, controller, message, owner, media):
         if not self._ordinary(chat):
-            return "scope"
+            return "MO16"
         if not message.canForwardMessage():
-            return "native"
+            return "MO01"
         if not isinstance(owner, self.classes["TLMessage"]) or int(message.getId()) <= 0:
-            return "scope"
-        if (getattr(message, "deleted", False) or getattr(message, "isRestrictedMessage", False)
-                or message.scheduled or message.isSecretMedia() or _message_blocked(owner, media)
-                or message.needDrawBluredPreview()):
-            return "policy"
+            return "MO16"
+        if getattr(message, "deleted", False):
+            return "MO05"
+        if getattr(message, "isRestrictedMessage", False):
+            return "MO04"
+        if message.scheduled:
+            return "MO09"
+        if message.isSecretMedia():
+            return "MO10"
+        reason = _message_restriction(owner, media)
+        if reason:
+            return reason
+        if message.needDrawBluredPreview():
+            return "MO08"
         source = int(message.getDialogId())
-        if not source or self.classes["DialogsType"].isEncryptedDialog(source):
-            return "scope"
+        if not source:
+            return "MO15"
+        if self.classes["DialogsType"].isEncryptedDialog(source):
+            return "MO10"
         account = int(chat.getCurrentAccount())
         if int(message.currentAccount) != account:
-            return "scope"
+            return "MO15"
         self_id = int(self.classes["User"].getInstance(account).getClientUserId())
         saved_topic = int(chat.getChatMode()) != 0  # _ordinary admitted only MODE_SAVED.
         if saved_topic and (source != self_id or int(owner.peer_id.user_id) != self_id):
-            return "scope"
+            return "MO15"
         displayed = int(chat.getDialogId())
         if not saved_topic and source != displayed:
             # Only the old basic group in a verified migration can share this view.
             if source >= 0 or displayed >= 0 or int(owner.peer_id.chat_id) != -source:
-                return "scope"
+                return "MO15"
             old_group = controller.getChat(Long(-source))
             migration = getattr(old_group, "migrated_to", None)
             if migration is None or int(migration.channel_id) != -displayed:
-                return "scope"
+                return "MO15"
         dialogs = {source} if saved_topic else {source, displayed}
         for did in {i for i in dialogs if i > 0 and i != self_id}:
             peer_user = controller.getUser(Long(did))
             full = controller.getUserFull(did)
             if peer_user is None or full is None:
-                return "peer"
-            if peer_user.restricted or peer_user.deleted:
-                return "policy"
+                return "MO14"
+            if peer_user.restricted:
+                return "MO12"
+            if peer_user.deleted:
+                return "MO13"
             if (getattr(full, "noforwards_peer_enabled", False)
                     or getattr(full, "noforwards_my_enabled", False)
                     or getattr(full, "ayuNoforwards", False)):
-                return "policy"
+                return "MO11"
             peer_guard = getattr(controller, "isPeerNoForwards", None)
             if peer_guard is not None and peer_guard(did):
-                return "policy"
+                return "MO11"
         # Check both the actual source (including a migrated selection) and the displayed chat.
         shown = None if saved_topic else chat.getCurrentChat()
-        if shown is not None and (_chat_protected(shown) or controller.isChatNoForwards(shown)):
-            return "policy"
+        if shown is not None:
+            reason = _chat_restriction(shown)
+            if reason or controller.isChatNoForwards(shown):
+                return reason or "MO11"
         peers = {did for did in dialogs if did < 0}
         for did in peers:
             origin = controller.getChat(Long(-did))
             if origin is None or origin.min:
-                return "peer"
-            if _chat_protected(origin) or controller.isChatNoForwards(origin):
-                return "policy"
+                return "MO14"
+            reason = _chat_restriction(origin)
+            if reason or controller.isChatNoForwards(origin):
+                return reason or "MO11"
             if origin.migrated_to is not None:
                 migrated = controller.getChat(Long(int(origin.migrated_to.channel_id)))
                 if migrated is None or migrated.min:
-                    return "peer"
-                if _chat_protected(migrated) or controller.isChatNoForwards(migrated):
-                    return "policy"
+                    return "MO14"
+                reason = _chat_restriction(migrated)
+                if reason or controller.isChatNoForwards(migrated):
+                    return reason or "MO11"
         return None
 
     def _entry(self, chat, controller, message, reasons=None):
@@ -528,28 +571,28 @@ class MediaOrganizer(BasePlugin):
 
         owner = message.messageOwner
         if owner is None or owner.media is None:
-            return skip("media")
+            return skip("MO17")
         media = owner.media
         if isinstance(media, self.classes["Photo"]):
             kind, reference = "photo", media.photo
         elif isinstance(media, self.classes["Document"]):
             if message.isSticker() or message.isAnimatedSticker() or message.isRoundVideo() or message.isVoice():
-                return skip("media")
+                return skip("MO17")
             kind = ("gif" if message.isGif() else "video" if message.isVideo() else
                     "music" if message.isMusic() else "file")
             reference = media.document
         else:
-            return skip("media")
+            return skip("MO17")
         reason = self._source_rejection(chat, controller, message, owner, media)
         if reason:
             return skip(reason)
         if reference is None or not int(reference.id):
-            return skip("media")
+            return skip("MO18")
         key = (int(message.getDialogId()), int(message.getId()))
         reference = _Reference.snapshot(reference)
         if not reference.access_hash or not reference.file_reference:
             if self._copy_channel_id(message, key) is None:
-                return skip("scope")
+                return skip("MO19")
         labels = {"photo": ("Photo", "图片"), "video": ("Video", "视频"), "file": ("File", "文件"), "music": ("Audio", "音频"), "gif": ("GIF", "动图")}
         name = (str(message.getDocumentName() or "") if kind != "photo" else "") or self._t(*labels[kind])
         return _Entry(message, media, reference, key, kind, name[:250], max(0, int(message.getSize())),
@@ -570,7 +613,7 @@ class MediaOrganizer(BasePlugin):
                 try:
                     entry = self._entry(chat, controller, selection.valueAt(i), reasons)
                 except Exception as exc:
-                    reasons.add("api")
+                    reasons.add("MO20")
                     self._log("skipped incompatible selection entry", exc)
                     entry = None
                 if entry is None:
@@ -582,7 +625,7 @@ class MediaOrganizer(BasePlugin):
             self._log("selection skipped: " + reason)
         if not entries:
             message = self._t("No eligible media.", "没有可整理的媒体。")
-            details = [self._t(*_SELECTION_REASONS[reason]) for reason in sorted(reasons)]
+            details = self._selection_details(reasons or {"MO21"})
             self._alert(chat, "\n".join([message, *details]))
             return
         try:
@@ -591,7 +634,10 @@ class MediaOrganizer(BasePlugin):
                 entry.selection = self._selection
         except Exception as exc:
             self._log("selection cleanup unavailable", exc)
-        self._editor(chat, account, _original_order(entries), skipped)
+        self._editor(chat, account, _original_order(entries), skipped, self._selection_details(reasons))
+
+    def _selection_details(self, reasons):
+        return [f"{code} · {self._t(*_SELECTION_REASONS[code])}" for code in sorted(reasons)]
 
     @staticmethod
     def _selection_keys(maps):
@@ -719,7 +765,7 @@ class MediaOrganizer(BasePlugin):
         except Exception as exc:
             self._log("thumbnail preview unavailable", exc)
 
-    def _editor(self, chat, account, entries, skipped):
+    def _editor(self, chat, account, entries, skipped, skip_details=()):
         ctx = chat.getParentActivity()
         if ctx is None:
             return
@@ -733,6 +779,9 @@ class MediaOrganizer(BasePlugin):
         info = self._label(ctx, chat, "")
         info.setPadding(self._dp(5), self._dp(3), self._dp(5), self._dp(8))
         wrap.addView(info)
+        if skip_details:
+            self._button(wrap, chat, self._t("Why items were excluded", "查看排除原因"),
+                         lambda: self._alert(chat, "\n".join(skip_details)))
         scroll = ScrollView(ctx)
         screen_dp = int(ctx.getResources().getConfiguration().screenHeightDp)
         wrap.addView(scroll, LinearLayout.LayoutParams(-1, self._dp(max(140, min(520, screen_dp - 240)))))

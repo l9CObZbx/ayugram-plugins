@@ -134,6 +134,23 @@ class AuthorizationsTest(unittest.TestCase):
         self.source.migrated_to = NS(channel_id=43)
         self.assertFalse(self.allowed())
 
+    def test_diagnostics_distinguish_copy_flags_from_chat_flags(self):
+        cases = [
+            (self.owner, "ayuNoforwards", True, "MO03"),
+            (self.message, "isRestrictedMessage", True, "MO04"),
+            (self.owner, "ayuDeleted", True, "MO05"),
+            (self.media, "ttl_seconds", 1, "MO06"),
+            (self.media, "extended_media", NS(size=lambda: 1), "MO07"),
+            (self.message, "needDrawBluredPreview", lambda: True, "MO08"),
+            (self.source, "ayuNoforwards", True, "MO11"),
+            (self.source, "restricted", True, "MO12"),
+            (self.source, "left", True, "MO13"),
+        ]
+        for obj, field, value, code in cases:
+            with self.subTest(code=code), patch.object(obj, field, value, create=True):
+                self.assertEqual(self.p._source_rejection(
+                    self.chat, self.controller, self.message, self.owner, self.media), code)
+
     def test_unknown_or_nonempty_extended_media_is_not_eligible(self):
         for field, expected in ((None, True), (NS(size=lambda: 0), True), (NS(size=lambda: 1), False), (object(), False)):
             self.media.extended_media = field
@@ -169,7 +186,7 @@ class AuthorizationsTest(unittest.TestCase):
         self.owner.peer_id = NS(user_id=0, channel_id=0, chat_id=42)
         self.chat.getDialogId = lambda: -43
         self.assertEqual(self.p._source_rejection(self.chat, self.controller, self.message, self.owner, self.media),
-                         "scope")
+                         "MO15")
 
     def test_forwarded_group_copy_with_empty_reference_reaches_editor(self):
         class Photo:
@@ -205,18 +222,33 @@ class AuthorizationsTest(unittest.TestCase):
         self.message.canForwardMessage = lambda: False
         p._open(self.chat)
         p._editor.assert_not_called()
-        self.assertIn("客户端不允许转发所选副本", p._alert.call_args.args[1])
+        self.assertIn("MO01 · 客户端不允许转发所选副本", p._alert.call_args.args[1])
         self.message.canForwardMessage = lambda: True
         self.owner.noforwards = True
         p._open(self.chat)
         p._editor.assert_not_called()
-        self.assertIn("内容或访问限制", p._alert.call_args.args[1])
+        self.assertIn("MO02 · 这条副本标记了禁止转发", p._alert.call_args.args[1])
         self.owner.noforwards = False
         self.controller.getChat.return_value = None
         self.controller.getChat.side_effect = None
         p._open(self.chat)
         p._editor.assert_not_called()
-        self.assertIn("无法核实副本所在聊天", p._alert.call_args.args[1])
+        self.assertIn("MO14 · 无法核实副本所在聊天", p._alert.call_args.args[1])
+
+        p._editor.reset_mock()
+        p._alert.reset_mock()
+        self.controller.getChat.return_value = self.source
+        blocked_owner = NS(**dict(vars(self.owner), noforwards=True))
+        blocked = NS(**dict(vars(self.message), messageOwner=blocked_owner))
+        p._selection_maps = lambda _: [NS(size=lambda: 2, keyAt=lambda i: 12 + i,
+                                         valueAt=lambda i: [self.message, blocked][i])]
+        with patch.dict(fixture, {"WeakReference": lambda chat: NS(get=lambda: chat)}):
+            p._open(self.chat)
+        self.assertEqual(len(p._editor.call_args.args[2]), 1)
+        self.assertEqual(p._editor.call_args.args[3], 1)
+        self.assertEqual(p._editor.call_args.args[4], ["MO02 · 这条副本标记了禁止转发。"])
+        p._alert.assert_not_called()
+
 
 
 class PacketTest(unittest.TestCase):

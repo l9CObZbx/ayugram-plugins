@@ -16,7 +16,7 @@ __id__ = "ayu_batch_download"
 __name__ = "Batch Download"
 __description__ = "Queue selected chat media in the native cache / 批量缓存选中的聊天媒体"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.7"
+__version__ = "0.1.8"
 __category__ = ["media", "chats", "tools"]
 
 ITEM = 0x61797501
