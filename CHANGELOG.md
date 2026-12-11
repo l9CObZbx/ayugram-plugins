@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## 0.1.19 — Isolate cached-quality checks / 修复缓存检查中断
+
+- Read native lists with their Java accessors and isolate unavailable rendition checks. Verify the selected URI against its native path and complete private file.
+- 单个画质检查异常不再中断扫描。真机待验证，其余两个插件仅同步版本号。
+
 ## 0.1.18 — Correct ordinary-video eligibility / 修正普通视频误跳过
 
 - Permit eligible forwarded copies, verify incoming private-chat identities, and handle the absence of a full profile in verified Saved Messages. Explicit content protections and cache checks remain in place.

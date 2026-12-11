@@ -84,7 +84,9 @@ def method(name, args, result, flags):
                getReturnType=const(Obj(getName=const(result))))
 
 def java_file(path):
-    return Obj(getAbsolutePath=const(str(path)))
+    path = Path(path)
+    return Obj(getAbsolutePath=const(str(path)), getCanonicalPath=lambda: str(path.resolve()),
+               isDirectory=path.is_dir, isFile=path.is_file, length=lambda: path.stat().st_size)
 
 class Entry(unittest.TestCase):
     def setUp(self):
@@ -130,6 +132,18 @@ class Entry(unittest.TestCase):
             "android.os.Environment": Obj(getExternalStorageDirectory=const(java_file(self.root/"sd"))),
             p.M+"FileLoader": Obj(MEDIA_DIR_VIDEO=1, MEDIA_DIR_CACHE=0,
                 checkDirectory=self.folders.get, getAttachFileName=lambda d: f"{d.dc_id}_{d.id}.mp4")})
+        classes["java.io.File"] = java_file
+        self.loader = classes[p.M+"FileLoader"]
+        self.loader.getInstance = lambda account: self.loader if account == 0 else None
+        self.mapped = {}
+        def resolve(doc, ext, force_cache, queue):
+            self.assertIsNone(ext)
+            self.assertIs(queue, True)
+            if not force_cache and doc.id in self.mapped:
+                return java_file(self.mapped[doc.id])
+            folder = (None if force_cache else self.folders[1]) or self.folders[0]
+            return java_file(Path(folder.getAbsolutePath()) / self.loader.getAttachFileName(doc))
+        self.loader.getPathToAttach = resolve
         self.hi = self.quality(12, 1920, 1080, True)
         self.lo = self.quality(13, 1280, 720, False)
         self.media = typed(p.TL+"TL_messageMediaDocument", document=self.hi.uris[0].document,
@@ -506,6 +520,95 @@ class Entry(unittest.TestCase):
         self.assertFalse(any(m.getName() in ("chooseQuality", "setSelectedQuality")
                              for m, _ in self.plugin.hooks))
 
+    def test_d6_java_lists_only_expose_indexed_access(self):
+        class JavaList:
+            def __init__(self, items):
+                self.size = items.size
+                self.get = items.get
+                self.isEmpty = items.isEmpty
+
+        self.d6_setup()
+        self.lo.uris.append(self.lo.getDownloadUri())  # Also exercise the manifest scan.
+        for quality in self.choices:
+            quality.uris = JavaList(quality.uris)
+        self.choices = self.ui.args[0] = JavaList(self.choices)
+        self.media.alt_documents = JavaList(self.media.alt_documents)
+        self.short.before_hooked_method(self.ui)
+        self.lookup()
+        self.assertIs(self.prepared(), self.lo)
+        self.short.after_hooked_method(self.ui)
+        self.assertEqual((self.plugin.complete, self.plugin.changed, self.plugin.errors), (1, 1, 0))
+
+    def test_android_nofollow_stat_when_python_lstat_unavailable(self):
+        path = self.save(self.lo)
+        info = os.lstat(path)
+        # Only the Android bridge is used for canonicalization on-device.
+        classes["java.io.File"] = lambda path: Obj(getCanonicalPath=const(str(path)))
+        classes["android.system.Os"] = Obj(lstat=lambda target: info if target == str(path) else None)
+        with patch.object(os, "lstat", side_effect=NotImplementedError):
+            self.fire(self.lo)
+
+    def test_d6_incompatible_first_quality_does_not_hide_middle(self):
+        self.d6_setup()
+        del self.hi.uris  # The old eager whole-list codec pass raised here.
+        self.short.before_hooked_method(self.ui)
+        self.lookup()
+        self.assertIs(self.prepared(), self.lo)
+        self.short.after_hooked_method(self.ui)
+        self.assertEqual((self.plugin.complete, self.plugin.changed, self.plugin.errors), (1, 1, 1))
+        self.assertIn("source · AttributeError", [r.text for r in self.plugin._selection_rows(True)])
+
+    def test_native_account_getter_for_mapped_file(self):
+        path = self.cache / "middle.webm"
+        self.lo.uris[0].uri.getPath = const(str(path))
+        self.save(self.lo)
+        self.loader.getPathToAttachForAccount = lambda doc: java_file(
+            path if doc is self.lo.getDownloadUri().document else self.cache / "absent")
+        self.fire(self.lo)
+
+    def test_assignment_failure_retains_native_choice(self):
+        class ReadOnlyArgs(list):
+            def __setitem__(self, index, value):
+                raise TypeError("private information")
+        self.d6_setup()
+        self.short.before_hooked_method(self.ui)
+        self.lookup()
+        args = ReadOnlyArgs([self.choices, None])
+        self.prepare.before_hooked_method(Obj(thisObject=self.player, args=args, hasThrowable=const(False)))
+        self.short.after_hooked_method(self.ui)
+        self.assertIsNone(args[1])
+        self.assertEqual((self.plugin.complete, self.plugin.changed, self.plugin.errors), (1, 0, 1))
+        self.assertEqual(self.plugin.last_file_error, ("assignment", "TypeError"))
+
+    def test_no_complete_after_first_bridge_error(self):
+        self.d6_setup()
+        del self.hi.getDownloadUri
+        self.save(self.lo, 7)
+        self.short.before_hooked_method(self.ui)
+        self.lookup()
+        self.assertIsNone(self.prepared())
+        self.short.after_hooked_method(self.ui)
+        self.assertEqual((self.plugin.complete, self.plugin.changed, self.plugin.errors), (0, 0, 1))
+
+    def test_unavailable_external_root_and_video_directory(self):
+        def unavailable(*args):
+            raise RuntimeError("private information")
+        classes["android.os.Environment"].getExternalStorageDirectory = unavailable
+        self.loader.checkDirectory = lambda k: self.folders[0] if k == 0 else unavailable()
+        self.save(self.lo)
+        self.fire(self.lo, errors=2)
+        self.assertNotIn("private information", str(self.plugin._selection_rows(False)))
+
+    def test_force_cache_after_normal_resolver_error(self):
+        resolve = self.loader.getPathToAttach
+        def only_cache(doc, ext, force_cache, queue):
+            if not force_cache:
+                raise TypeError("normal overload")
+            return resolve(doc, ext, True, queue)
+        self.loader.getPathToAttach = only_cache
+        self.save(self.lo)
+        self.fire(self.lo, errors=2)
+
     def test_selection_snapshot_reads_counts_on_open(self):
         self.d6_setup()
         report = next(row for row in self.plugin.create_settings()
@@ -542,9 +645,7 @@ class Entry(unittest.TestCase):
         folder.mkdir(parents=True)
         path = folder / "cached.webm"
         self.lo.uris[0].uri.getPath = const(str(path))
-        db = Obj(getPath=lambda doc, dc, kind, queue: str(path)
-                 if (doc, dc, kind, queue) == (13, 2, 1, True) else None)
-        classes[p.M+"FileLoader"].getInstance = lambda a: Obj(getFileDatabase=const(db))
+        self.mapped[13] = path
         for length, expected in ((7, None), (8, self.lo)):
             path.write_bytes(b"x" * length)
             self.viewer_player = None
@@ -691,10 +792,9 @@ class Entry(unittest.TestCase):
         path = str(self.cache/"medium (1).mp4")
         u.uri.getPath = const(path)
         self.save(self.lo)
-        db = Obj(getPath=lambda n,dc,kind,queue: path if (n,dc,kind,queue)==(13,2,1,True) else None)
-        classes[p.M+"FileLoader"].getInstance = lambda a: Obj(getFileDatabase=const(db)) if a==0 else None
+        self.mapped[13] = path
         self.fire(self.lo)
-        db.getPath = const(str(self.cache/"different.mp4"))
+        self.mapped[13] = self.cache/"different.mp4"
         self.fire()
 
     def test_partial_install_rollback(self):
@@ -758,7 +858,7 @@ class Entry(unittest.TestCase):
         self.lo.uris.append(self.lo.uris[0])
         self.lo.uris[0].m3u8uri = Obj()
         self.save(self.lo)
-        self.fire()
+        self.fire(errors=1)
         self.assertEqual(self.plugin.skips["codec"],1)
 
 # Each mutation passes through the installed after-hook against a valid complete file.

@@ -11,7 +11,7 @@ __id__ = "ayu_cached_fullscreen_quality"
 __name__ = "Cached fullscreen quality · 全屏缓存画质"
 __description__ = "Experimental: prefer the highest complete local video quality / 实验功能：首次播放优先最高完整缓存画质"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.18"
+__version__ = "0.1.19"
 __category__ = ["media"]
 
 M = "org.telegram.messenger."
@@ -197,67 +197,91 @@ def allowed_media(msg):
     return media, None
 
 
-def directories():
-    # Construct private prefixes without Context getters that may create directories.
+def directories(on_error):
     ctx = jclass(M + "ApplicationLoader").applicationContext
-    data = str(ctx.getApplicationInfo().dataDir)
-    external = str(jclass("android.os.Environment").getExternalStorageDirectory().getAbsolutePath())
-    app = os.path.join(external, "Android", "data", str(ctx.getPackageName()))
-    roots = [(os.path.join(base, leaf), anchor) for base, anchor in ((data, data), (app, external))
-             for leaf in ("files", "cache")]
+    roots = []
+    try:
+        try:
+            data = str(ctx.getDataDir().getAbsolutePath())
+        except AttributeError:  # Context.getDataDir was added in API 24.
+            data = str(ctx.getApplicationInfo().dataDir)
+        roots.append((data, data))
+    except Exception as exc:
+        on_error("internal-root", exc)
+    try:
+        external = str(jclass("android.os.Environment").getExternalStorageDirectory().getAbsolutePath())
+        roots.append((os.path.join(external, "Android", "data", str(ctx.getPackageName())), external))
+    except Exception as exc:
+        on_error("external-root", exc)
+
+    # getPathToAttach calls getDirectory, which can mkdirs on legacy builds.
+    # Probe each destination independently and only resolve against existing dirs.
     loader = jclass(M + "FileLoader")
-    allowed = set()
-    for kind in (loader.MEDIA_DIR_VIDEO, loader.MEDIA_DIR_CACHE):
-        directory = loader.checkDirectory(kind)
-        if directory is None:
-            continue
-        path = str(directory.getAbsolutePath())
-        if path != os.path.normpath(path) or not os.path.isabs(path):
-            continue
-        if private_directory(path, roots):
-            allowed.add(path)
-    return allowed, roots
+    def existing(field):
+        try:
+            directory = loader.checkDirectory(getattr(loader, field))
+            return None if directory is None else directory.isDirectory()
+        except Exception as exc:
+            on_error("directory", exc)
+            return False
+
+    video = existing("MEDIA_DIR_VIDEO")
+    cache = existing("MEDIA_DIR_CACHE")
+    if video is None:  # Native video -> cache fallback.
+        video = cache
+    destinations = [force for force, exists in ((False, video), (True, cache)) if exists]
+    return roots, destinations
 
 
-def private_directory(path, roots):
+def private_file(path, roots):
     if not os.path.isabs(path) or path != os.path.normpath(path):
         return False
-    return any((path == root or path.startswith(root + "/")) and
-               os.path.realpath(path) == os.path.join(os.path.realpath(anchor),
-                                                      os.path.relpath(path, anchor))
-               for root, anchor in roots)
+    file = jclass("java.io.File")
+    for base, anchor in roots:
+        if not os.path.isabs(base) or not any(path.startswith(os.path.join(base, leaf) + "/")
+                                              for leaf in ("files", "cache")):
+            continue
+        # Allow Android's trusted storage anchor to be an alias, but reject
+        # symlinks anywhere below it, including the final filename.
+        expected = os.path.join(str(file(anchor).getCanonicalPath()), os.path.relpath(path, anchor))
+        return str(file(path).getCanonicalPath()) == expected
+    return False
 
 
-def direct_multicodec(player, choices, fresh_lookup):
-    if not any(q.uris.size() > 1 for q in choices):
-        return False
-    # makeManifest returns null when the entire list lacks manifests. Otherwise
-    # check the actual selector, before a fresh ExoPlayer has prepared any source.
-    if all(u.m3u8uri is None for q in choices for u in q.uris):
-        return True
+def list_items(items):
+    # Chaquopy JavaObject (ArrayList) has size/get. JavaArray implements __iter__.
+    return (items.get(i) for i in range(items.size()))
+
+
+def direct_multicodec(player, choices, fresh_lookup, on_error):
+    try:
+        if all(u.m3u8uri is None for q in list_items(choices) for u in list_items(q.uris)):
+            return True
+    except Exception as exc:
+        on_error("manifest", exc)
     try:
         field = jclass(P).getClass().getDeclaredField("trackSelector")
         field.setAccessible(True)
         selector = field.get(player)
         return selector is not None and selector.getCurrentMappedTrackInfo() is None
-    except Exception:
-        # At the paired viewer D6/D5 call site the freshly constructed player
-        # owns a new DefaultTrackSelector. Its first source has not been set.
+    except Exception as exc:
+        if not fresh_lookup:
+            on_error("selector", exc)
         return fresh_lookup
 
 
-def cached_rank(q, media, account, folders, direct_multi, skips):
-    if q.uris.size() > 1 and not direct_multi:
-        skips["codec"] += 1
-        return None
+def cached_source(q, media, account, skips):
     if q.uris.isEmpty():
         skips["uri"] += 1
         return None
     u = q.getDownloadUri()
-    if u is not None and u.currentAccount != account:
+    if u is None:
+        skips["uri"] += 1
+        return None
+    if u.currentAccount != account:
         skips["account"] += 1
         return None
-    if (not any(same(u, member) for member in q.uris) or u.fileVideoOffset
+    if (not any(same(u, member) for member in list_items(q.uris)) or u.fileVideoOffset
             or u.uri is None or str(u.uri.getScheme()) != "file" or u.uri.getAuthority()
             or u.uri.getQuery() is not None or u.uri.getFragment() is not None):
         skips["uri"] += 1
@@ -270,7 +294,7 @@ def cached_rank(q, media, account, folders, direct_multi, skips):
         return None
     original = same(doc, media.document)
     if (q.original != original or u.original != original
-            or (not original and not any(same(doc, alt) for alt in media.alt_documents))):
+            or (not original and not any(same(doc, alt) for alt in list_items(media.alt_documents)))):
         skips["document"] += 1
         return None
     w, h = int(q.width), int(q.height)
@@ -278,31 +302,62 @@ def cached_rank(q, media, account, folders, direct_multi, skips):
         skips["dimensions"] += 1
         return None
     path = str(u.uri.getPath())
-    parent, name = os.path.split(path)
-    native_dirs, roots = folders
-    if parent not in native_dirs and not private_directory(parent, roots):
+    return doc, path, (w * h, min(w, h))
+
+
+def cached_rank(source, account, folders, skips, on_error):
+    doc, path, rank = source
+    roots, destinations = folders
+    if not private_file(path, roots):
         skips["folder"] += 1
         return None
-    key = str(jclass(M + "FileLoader").getAttachFileName(doc))
+    name = os.path.basename(path)
+    loader = jclass(M + "FileLoader")
+    key = str(loader.getAttachFileName(doc))
     prefix = f"{doc.dc_id}_{doc.id}"
     extensions = (".mp4", ".m4v", ".webm", ".mkv", ".mov")
     if not name.lower().endswith(extensions) and not (name == key == prefix):
         skips["extension"] += 1
         return None
-    if parent not in native_dirs or name != key or os.path.splitext(name)[0] != prefix:
-        loader = jclass(M + "FileLoader")
+    instance = loader.getInstance(account)
+    for force_cache in destinations:
         try:
-            db = loader.getInstance(account).getFileDatabase()
-            mapped = db.getPath(jlong(doc.id), doc.dc_id, loader.MEDIA_DIR_VIDEO, True)
-        except Exception:
-            mapped = None
-        if mapped is None or str(mapped) != path:
-            skips["mapping"] += 1
+            if force_cache and (name != key or os.path.splitext(name)[0] != prefix):
+                continue
+            # Same normal/force-cache lookup used by VideoUri.of and Batch Download.
+            # The four-argument overload uses selectedAccount for database access.
+            if account != jclass(M + "UserConfig").selectedAccount:
+                skips["account"] += 1
+                return None
+            target = None
+            if not force_cache:
+                try:
+                    target = instance.getPathToAttachForAccount(doc)
+                except AttributeError:
+                    pass  # Older builds expose only the Batch Download overload.
+                except Exception as exc:
+                    on_error("account-path", exc)
+            if target is None:
+                target = instance.getPathToAttach(doc, None, force_cache, True)
+            if target is None or str(target.getAbsolutePath()) != path:
+                continue
+            if not target.isFile():
+                skips["missing"] += 1
+                return None
+            if int(target.length()) == doc.size:
+                # File.isFile/length follow links. Verify the leaf without following
+                # it in a single stat, even if it changed since canonicalization.
+                try:
+                    info = os.lstat(path)
+                except (AttributeError, NotImplementedError, TypeError):
+                    info = jclass("android.system.Os").lstat(path)
+                if stat.S_ISREG(info.st_mode) and info.st_size == doc.size:
+                    return rank
+            skips["length"] += 1
             return None
-    info = os.stat(path, follow_symlinks=False)
-    if stat.S_ISREG(info.st_mode) and info.st_size == doc.size:
-        return (w * h, min(w, h))
-    skips["length"] += 1
+        except Exception as exc:
+            on_error("cache-file" if force_cache else "video-file", exc)
+    skips["mapping"] += 1
     return None
 
 
@@ -465,31 +520,48 @@ class _Prepare(MethodHook):
                 p.skips[reason] += 1
                 return
             p.calls += 1
-            stage = "file-api"
-            folders = directories()
-            direct_multi = direct_multicodec(player, choices, frame.ready)
+            stage = "directories"
+            account = int(msg.currentAccount)
+            folders = directories(p._file_error)
+            direct_multi = None
             best, best_rank = None, None
-            for q in choices:
+            for i in range(choices.size()):
+                stage = "source"
                 try:
-                    rank = cached_rank(q, media, msg.currentAccount, folders, direct_multi, p.skips)
-                except OSError:
-                    p.skips["missing"] += 1
-                    continue
-                if rank is not None:
-                    p.complete += 1
-                    if (best_rank is None or rank > best_rank
-                            or (rank == best_rank and same(q, native))):
-                        best, best_rank = q, rank
+                    q = choices.get(i)
+                    if q.uris.size() > 1:
+                        if direct_multi is None:
+                            direct_multi = direct_multicodec(player, choices, frame.ready, p._file_error)
+                        if not direct_multi:
+                            p.skips["codec"] += 1
+                            continue
+                    source = cached_source(q, media, account, p.skips)
+                    if source is None:
+                        continue
+                    stage = "file"
+                    rank = cached_rank(source, account, folders, p.skips, p._file_error)
+                    if rank is not None:
+                        p.complete += 1
+                        if (best_rank is None or rank > best_rank
+                                or (rank == best_rank and same(q, native))):
+                            best, best_rank = q, rank
+                except Exception as exc:
+                    p._file_error(stage, exc)
+            stage = "assignment"
             if best is None:
                 p.skips["empty"] += 1
             elif same(best, native):
                 p.skips["selected"] += 1
-            elif p.callback is self and p.get_setting("enabled", True):
+            elif (p.callback is self and p.get_setting("enabled", True)
+                  and account == jclass(M + "UserConfig").selectedAccount):
                 param.args[1] = best
                 p.changed += 1
-        except Exception:
-            p.errors += 1
-            p.skips[stage] += 1
+        except Exception as exc:
+            if stage in ("directories", "assignment"):
+                p._file_error(stage, exc)
+            else:
+                p.errors += 1
+                p.skips[stage] += 1
 
 
 # (label, lookup arguments). The menu and lower player controls are optional.
@@ -592,6 +664,7 @@ class CachedFullscreenQuality(BasePlugin):
         if self.callback is not None or self.probe is not None:
             return
         self.calls = self.complete = self.changed = self.errors = 0
+        self.last_file_error = None
         self.lookups = self.captures = 0
         self.frames, self.skips, self.handles = {}, Counter(), []
         if self.get_setting("playback_probe", False):
@@ -686,6 +759,11 @@ class CachedFullscreenQuality(BasePlugin):
                             "D6 raw calls · correlated capture off"))
         return rows
 
+    def _file_error(self, stage, exc):
+        self.errors += 1
+        self.skips["file-api"] += 1
+        self.last_file_error = (stage, type(exc).__name__)
+
     def _selection_rows(self, zh):
         # Open from the same main row before and after playback.
         if self.probe is not None:
@@ -700,6 +778,8 @@ class CachedFullscreenQuality(BasePlugin):
         for i in range(0, len(labels), 2):
             rows.append(Divider(text=" · ".join(f"{k} {v}" for k, v in
                                                 zip(labels[i:i+2], values[i:i+2]))))
+        if self.last_file_error:
+            rows.append(Divider(text=" · ".join(self.last_file_error)))
         return rows + self._skip_rows(zh)
 
     def create_settings(self):
