@@ -1,6 +1,6 @@
 # Android test checklist / 安卓真机测试
 
-Status: **v0.1.11 Android test preview / v0.1.11 真机待复测**. Use your own media in
+Status: **v0.1.12 Android test preview / v0.1.12 真机待复测**. Use your own media in
 Saved Messages and a private test chat. Start with one plugin enabled.
 
 ## Batch Download / 批量缓存

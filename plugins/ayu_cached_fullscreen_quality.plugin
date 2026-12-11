@@ -1,16 +1,17 @@
 """Prefer a complete native quality on fullscreen video startup."""
+from collections import Counter
 import os
 import stat
 
 from base_plugin import BasePlugin, MethodHook
 from java import jclass, jlong
-from ui.settings import Switch
+from ui.settings import Divider, Switch
 
 __id__ = "ayu_cached_fullscreen_quality"
 __name__ = "Cached fullscreen quality · 全屏缓存画质"
 __description__ = "Experimental: prefer the highest complete local video quality / 实验功能：首次播放优先最高完整缓存画质"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.11"
+__version__ = "0.1.12"
 __category__ = ["media"]
 
 M = "org.telegram.messenger."
@@ -39,16 +40,25 @@ def same(a, b):
     return a is not None and b is not None and a.equals(b)
 
 
-def fullscreen_call():
-    # Only inspect class/method labels until the nearest Telegram caller.
-    for frame in jclass("java.lang.Thread").currentThread().getStackTrace():
-        cls = str(frame.getClassName())
-        if cls.startswith("org.telegram."):
-            fn = str(frame.getMethodName())
-            if cls == P and fn == "getSavedQuality":
-                continue
-            return cls == V and fn == "preparePlayer"
-    return False
+URI = "android.net.Uri"
+SHORT = (AL, URI, "boolean", "boolean", "boolean")
+LONG = SHORT[:4] + (M + "MediaController$SavedFilterState", "boolean", "long")
+
+
+def viewer_methods():
+    # The two private instance descriptors are unique in the pinned PhotoViewer.
+    matches = {SHORT: [], LONG: []}
+    for method in jclass(V).getClass().getDeclaredMethods():
+        args = tuple(str(x.getName()) for x in method.getParameterTypes())
+        flags = method.getModifiers()
+        if (args in matches and flags & 2 and not flags & (8 | 0x1000)
+                and str(method.getReturnType().getName()) == "void"):
+            matches[args].append(method)
+    return [methods[0] for methods in matches.values() if len(methods) == 1]
+
+
+def thread_id():
+    return int(jclass("java.lang.Thread").currentThread().getId())
 
 
 def allowed_media(msg):
@@ -123,105 +133,223 @@ def directories():
     return allowed
 
 
-def cached_rank(q, media, account, folders):
-    if q.uris.size() != 1:
+def direct_multicodec(player, choices):
+    if not any(q.uris.size() > 1 for q in choices):
+        return False
+    # makeManifest returns null when the entire list lacks manifests. Otherwise
+    # check the actual selector, before a fresh ExoPlayer has prepared any source.
+    if all(u.m3u8uri is None for q in choices for u in q.uris):
+        return True
+    try:
+        field = jclass(P).getClass().getDeclaredField("trackSelector")
+        field.setAccessible(True)
+        selector = field.get(player)
+        return selector is not None and selector.getCurrentMappedTrackInfo() is None
+    except Exception:
+        return False
+
+
+def cached_rank(q, media, account, folders, direct_multi, skips):
+    if q.uris.size() > 1 and not direct_multi:
+        skips["codec"] += 1
+        return None
+    if q.uris.isEmpty():
+        skips["uri"] += 1
         return None
     u = q.getDownloadUri()
-    if (not same(u, q.uris.get(0)) or u.currentAccount != account or u.fileVideoOffset
+    if (not any(same(u, member) for member in q.uris) or u.currentAccount != account or u.fileVideoOffset
             or u.uri is None or str(u.uri.getScheme()) != "file" or u.uri.getAuthority()
             or u.uri.getQuery() is not None or u.uri.getFragment() is not None):
+        skips["uri"] += 1
         return None
     doc = u.document
     if (doc is None or doc.key is not None or doc.localPath or doc.dc_id <= 0
             or doc.id == 0 or u.docId != doc.id or u.size != doc.size or doc.size <= 0
             or not str(doc.mime_type).startswith("video/") or not jclass(MSG).isVideoDocument(doc)):
+        skips["document"] += 1
         return None
     original = same(doc, media.document)
-    if q.original != original or u.original != original:
-        return None
-    if not original and not any(same(doc, alt) for alt in media.alt_documents):
+    if (q.original != original or u.original != original
+            or (not original and not any(same(doc, alt) for alt in media.alt_documents))):
+        skips["document"] += 1
         return None
     w, h = int(q.width), int(q.height)
     if min(w, h) <= 0 or w != u.width or h != u.height:
+        skips["dimensions"] += 1
         return None
     path = str(u.uri.getPath())
     parent, name = os.path.split(path)
     if parent not in folders:
+        skips["folder"] += 1
         return None
     key = str(jclass(M + "FileLoader").getAttachFileName(doc))
     prefix = f"{doc.dc_id}_{doc.id}"
-    if name != key or name.lower() not in {prefix+s for s in (".mp4", ".m4v", ".webm", ".mkv", ".mov")}:
+    extensions = (".mp4", ".m4v", ".webm", ".mkv", ".mov")
+    if not name.lower().endswith(extensions):
+        skips["extension"] += 1
         return None
+    if name != key or os.path.splitext(name)[0] != prefix:
+        loader = jclass(M + "FileLoader")
+        try:
+            db = loader.getInstance(account).getFileDatabase()
+            mapped = db.getPath(jlong(doc.id), doc.dc_id, loader.MEDIA_DIR_VIDEO, True)
+        except Exception:
+            mapped = None
+        if mapped is None or str(mapped) != path:
+            skips["mapping"] += 1
+            return None
     info = os.stat(path, follow_symlinks=False)
     if stat.S_ISREG(info.st_mode) and info.st_size == doc.size:
         return (w * h, min(w, h))
+    skips["length"] += 1
     return None
 
 
-class _After(MethodHook):
+class _Viewer(MethodHook):
     def __init__(self, owner):
         self.owner = owner
+        self.entries = 0
+
+    def before_hooked_method(self, param):
+        p = self.owner
+        self.entries += 1
+        if p.scope is not self:
+            return
+        stack = p.frames.setdefault(thread_id(), [])
+        stack.append(None)  # An ineligible nested call must shadow its caller.
+        try:
+            args = param.args
+            long_form = len(args) == len(LONG)
+            if (args[0] is None or args[3] or args[5 if long_form else 4]
+                    or (long_form and (args[4] is not None or args[6] != 0))):
+                p.skips["mode"] += 1
+                return
+            viewer = param.thisObject
+            msg = viewer.getCurrentMessageObject()
+            if msg is not None:
+                identities = jclass("java.util.IdentityHashMap")()
+                identities.put(args[0], args[0])
+                stack[-1] = (viewer, msg, identities)
+        except Exception:
+            p.errors += 1
 
     def after_hooked_method(self, param):
         p = self.owner
+        if p.scope is self:
+            tid = thread_id()
+            stack = p.frames.get(tid)
+            if stack:
+                stack.pop()
+                if not stack:
+                    del p.frames[tid]
+
+
+class _Prepare(MethodHook):
+    def __init__(self, owner):
+        self.owner = owner
+        self.entries = 0
+
+    def before_hooked_method(self, param):
+        p = self.owner
+        self.entries += 1
         if p.callback is not self:
             return
         try:
-            if param.hasThrowable() or not p.get_setting("enabled", True) or not fullscreen_call():
+            if param.hasThrowable():
+                p.skips["throw"] += 1
                 return
-            choices, msg = param.args
-            if choices is None or choices.size() < 2:
+            if not p.get_setting("enabled", True):
+                p.skips["off"] += 1
                 return
-            p.calls += 1
+            choices, native = param.args
+            stack = p.frames.get(thread_id())
+            if not stack or stack[-1] is None:
+                p.skips["scope"] += 1
+                return
+            viewer, msg, identities = stack[-1]
+            player = param.thisObject
+            if (not identities.containsKey(choices) or not same(player, viewer.getVideoPlayer())
+                    or not same(msg, viewer.getCurrentMessageObject())):
+                p.skips["context"] += 1
+                return
+            if choices.size() < 2 or player.player is not None:
+                p.skips["startup"] += 1
+                return
             media = allowed_media(msg)
             if media is None:
+                p.skips["media"] += 1
                 return
-            native = param.getResult()
+            p.calls += 1
             folders = directories()
+            direct_multi = direct_multicodec(player, choices)
             best, best_rank = None, None
             for q in choices:
                 try:
-                    rank = cached_rank(q, media, msg.currentAccount, folders)
+                    rank = cached_rank(q, media, msg.currentAccount, folders, direct_multi, p.skips)
                 except OSError:
+                    p.skips["missing"] += 1
                     continue
-                if rank is not None and (best_rank is None or rank > best_rank
-                                         or (rank == best_rank and same(q, native))):
-                    best, best_rank = q, rank
-            if best is not None and not same(best, native) and p.callback is self:
-                param.setResult(best)
+                if rank is not None:
+                    p.complete += 1
+                    if (best_rank is None or rank > best_rank
+                            or (rank == best_rank and same(q, native))):
+                        best, best_rank = q, rank
+            if best is None:
+                p.skips["empty"] += 1
+            elif same(best, native):
+                p.skips["selected"] += 1
+            elif p.callback is self and p.get_setting("enabled", True):
+                param.args[1] = best
                 p.changed += 1
         except Exception:
             p.errors += 1
 
 
 class CachedFullscreenQuality(BasePlugin):
-    callback = None
-    handle = None
-    calls = changed = errors = 0
+    scope = callback = None
+    calls = complete = changed = errors = 0
+
+    @property
+    def ui_calls(self):
+        return self.scope.entries if self.scope is not None else 0
+
+    @property
+    def entries(self):
+        return self.callback.entries if self.callback is not None else 0
 
     def on_plugin_load(self):
         if self.callback is not None:
             return
-        self.calls = self.changed = self.errors = 0
+        self.calls = self.complete = self.changed = self.errors = 0
+        self.frames, self.skips, self.handles = {}, Counter(), []
         try:
-            method = signature(P, "getSavedQuality", (AL, MSG), Q, True)
-            signature(P, "preparePlayer", (AL, Q), "void", False)
+            methods = viewer_methods()
+            if not methods:
+                raise LookupError(V)
+            signature(V, "getVideoPlayer", (), P, False)
+            signature(V, "getCurrentMessageObject", (), MSG, False)
             signature(Q, "getDownloadUri", (), U, False)
-            callback = _After(self)
-            self.handle = self.hook_method(method, callback)
-            if self.handle is not None:
-                self.callback = callback
+            prepare = signature(P, "preparePlayer", (AL, Q), "void", False)
+            scope, callback = _Viewer(self), _Prepare(self)
+            for method, hook in [(m, scope) for m in methods] + [(prepare, callback)]:
+                handle = self.hook_method(method, hook)
+                if handle is None:
+                    raise LookupError("hook")
+                self.handles.append(handle)
+            self.scope, self.callback = scope, callback
         except Exception:
             self.errors += 1
+            self.on_plugin_unload()
 
     def on_plugin_unload(self):
-        self.callback = None
-        handle, self.handle = self.handle, None
-        if handle is not None:
+        self.scope = self.callback = None
+        self.frames = {}
+        for handle in reversed(getattr(self, "handles", ())):
             try:
                 self.unhook_method(handle)
             except Exception:
                 self.errors += 1
+        self.handles = []
 
     def create_settings(self):
         zh = str(jclass("java.util.Locale").getDefault().getLanguage()) == "zh"
@@ -229,9 +357,20 @@ class CachedFullscreenQuality(BasePlugin):
         if zh:
             state = "已挂钩" if active else "无可用挂钩"
             label = "全屏首次播放优先完整缓存"
-            detail = f"{state} · 检查 {self.calls} · 改选 {self.changed} · 错误 {self.errors}"
+            detail = (f"{state} · 查看器 {self.ui_calls} · 起播 {self.entries} · 检查 {self.calls}"
+                      f" · 完整 {self.complete} · 改选 {self.changed} · 错误 {self.errors}")
         else:
             state = "Hook installed" if active else "No usable hook"
             label = "Prefer complete cache on fullscreen open"
-            detail = f"{state} · Checked {self.calls} · Changed {self.changed} · Errors {self.errors}"
-        return [Switch(key="enabled", text=label, subtext=detail, default=True)]
+            detail = (f"{state} · Viewer {self.ui_calls} · Prepare {self.entries} · Checked {self.calls}"
+                      f" · Complete {self.complete} · Changed {self.changed} · Errors {self.errors}")
+        reasons = {"document": "文档不匹配", "dimensions": "分辨率不匹配", "extension": "非成品格式",
+                   "uri": "非可信本地资源", "mode": "预览或非普通入口", "throw": "原生异常", "off": "已禁用",
+                   "scope": "无查看器上下文", "context": "对象不匹配", "startup": "非多档首次起播",
+                   "media": "消息或保护状态", "folder": "非可信目录", "mapping": "文档映射不符",
+                   "length": "类型或长度不符", "missing": "文件不可用", "empty": "无完整候选",
+                   "selected": "原生已选", "codec": "多编码来源未核实"}
+        rows = [Switch(key="enabled", text=label, subtext=state, default=True), Divider(text=detail)]
+        for key, count in sorted(getattr(self, "skips", {}).items()):
+            rows.append(Divider(text=f"{reasons[key] if zh else key} {count}"))
+        return rows

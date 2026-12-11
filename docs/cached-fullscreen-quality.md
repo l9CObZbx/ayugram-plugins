@@ -1,28 +1,23 @@
-# 全屏缓存画质 / Cached fullscreen quality (experimental)
+# 全屏缓存画质（实验）
 
-独立实验插件 ID 为 `ayu_cached_fullscreen_quality`。在支持 Python 插件的 AyuGram Full 中，用插件安装器打开同名 .plugin，启用后查看设置。开关默认开启，设置页按系统语言显示中英文。重新打开设置页可刷新本次加载以来的检查、改选、错误计数。“无可用挂钩”表示该版本的播放器或插件 SDK 未通过入口检测。
+在支持 Python 插件的 AyuGram Full 中安装并启用 `ayu_cached_fullscreen_quality`。v0.1.12 对普通视频首次全屏起播，从当前消息的原生档位中选像素数最高的完整私有成品。像素数相同时比较短边，再优先保留原生已选档。找不到合格档时继续原生起播。仅在起播前传入一个原列表中的 Quality，菜单、播放中手动切换、全局设置及消息保持原生行为。
 
-## 选择规则
+## 入口与兼容范围
 
-仅在 PhotoViewer.preparePlayer 首次选档时读取当前账号的普通视频消息。比较传入的原生 Quality，以像素总数、短边长度排序；相同分辨率保留原生已选的合格档，否则取列表中的首个最高档。多 URI 档、转发消息、受保护或临时内容、未知保护状态都跳过。私聊需已有原生 UserFull 保护资料。选档缺少必要 API 时保留原生返回值。
+固定 exteraGram 源码中，PhotoViewer.onActionClick 为多档普通视频构建 Quality 列表，再调用五参准备方法；五参转入七参，其他调用者也可直接进入七参。七参方法在 newPlayerCreated 分支内先调用 getSavedQuality(list, currentMessageObject)，再将返回值传给 VideoPlayer.preparePlayer(list, select)。播放器在该方法内设置初始索引、选择媒体源并开始 prepare。画质菜单调用 setSelectedQuality。见 [PhotoViewer 入口](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java#L21974-L22101)、[查看器准备方法](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java#L11216-L11586)、[播放器起播](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java#L457-L492)。
 
-候选必须是该消息原画或 alt_documents 的同一 Java 文档，且只有一个播放器实际选用的 file URI。仅接受主存储应用专属 files/cache 或内部 files/cache 下由 FileLoader.checkDirectory 返回的视频或缓存目录，文件名须与 FileLoader.getAttachFileName 及原生文档编号相符。支持 mp4、m4v、webm、mkv、mov。仅检查普通文件的元数据和正数字节数，不读取媒体内容；相同大小的损坏文件无法由长度判断识别。数据库重命名的文件、副存储卷及不能确认的路径均保留原生选择。缓存若在检查后被清理，结果取决于原生播放器。
+插件按声明类、私有实例修饰符、完整参数类型和 void 返回值识别两个查看器入口，仅安装各自唯一匹配的签名。任一个保留即可建立同步调用范围，重命名无需匹配栈帧文字。起播回调同时核对 Java 线程、同一个列表（引用相等）、查看器当前消息和播放器实例，要求 ExoPlayer 尚未创建。预览、编辑、已创建的播放器、非多档、无可信上下文、消息或保护状态不明时跳过。若两个描述符都被内联或更改，或构建改用其他播放器，无法证明关联。仓库固定的 [AyuGram 公开树](https://github.com/AyuGram/AyuGram4A/tree/7013145676d36d82ee13c02a89f72097b7490dcd) 无此多档起播接口；上述 exteraGram 路径仍需在具体 Full APK 验证。
 
-插件只持有一处 after-hook，运行时只在需要改选时返回原列表中的对象。手动切换仍走客户端原有流程。诊断仅在设置页显示计数。禁用或卸载后，已打开播放器的现有状态由原生继续管理。
+## 缓存判定
 
-## 复核
+只检查原生 getDownloadUri() 选中的资源。多编码档要求全列表无清单，或能读取新播放器的 trackSelector 并确认没有已映射轨道，才能确定原生会直接采用该 URI。另一个编码可离线播放并不足以判定整档。资源必须属于当前账号、同一消息的原画或替代文档，播放器所见分辨率和字节数须匹配。见 [原生选源与手动切档](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java#L776-L854)、[清单构建](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java#L1137-L1179)、[编码与本地 URI 选择](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java#L1296-L1439)。
 
-在项目根目录运行：
+仅接受原生视频或缓存目录中、位于应用内部或主存储应用专属 files/cache 下的常规文件。支持 mp4、m4v、webm、mkv 和 mov。文件名须符合原生文档键；若已重命名，当前账号原生 FilePathDatabase 的文档 ID、数据中心和视频目录类型必须映射到播放器 URI 的精确路径。只查元数据和正数长度，不读媒体内容，不创建缓存或替换 URI。公开目录、软链接、部分文件、tg URI 均回退。同长度损坏及检查后文件被移除仍须由原生播放器处理。见 [FileLoader 文档路径映射](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java#L1388-L1480)。
 
-    python3 -m unittest discover -s tests -p test_cached_fullscreen_quality.py
+## 真机复测（待验证）
 
-测试通过模拟 SDK 安装的回调进入真实插件，对临时目录中的真实文件执行校验。覆盖 720p 与未缓存原画、两档完整、部分文件、假本地 URI、保护状态、同大小不同文档、多 codec、账户、开关、卸载重载和签名回退。模拟不覆盖 ART、Chaquopy/Xposed 的真实调用栈、Android 文件系统布局或实际解码。
+1. 使用已有的高、中、低三档普通视频，其中只有中档已缓存。保持离线，先记下插件设置计数，退出并重新打开全屏。
+2. 在点画质菜单切换之前，确认初始档显示“中等”，拖至中段和接近结尾继续播放。再手动换档，确认菜单响应且插件改选数没有因手动操作增加。关闭插件并重开同一条视频，对照原生起播。
+3. 每轮重新打开设置查看增量。查看器统计两个重载，单次打开可能增加两次。起播计数在任何资格检查前增加，检查是进入本地缓存判定的次数，完整按档累计，改选按实际写入累计。查看器增加而起播为零，表示该次未经过已安装的播放器入口；起播增加而检查为零，可看禁用、无上下文、对象不匹配、保护状态等计数。检查增加而完整为零，可看 URI、目录、映射、长度等原因。只需记录构建号与计数，无需提供媒体或路径。
 
-真机尚未验证。任选自己的非保护普通聊天测试视频，确认有 720p 和原画，设置原生“优先原画”。先只完整下载 720p，退出播放器，开启飞行模式并关闭 Wi-Fi，重新打开视频，核对画质，拖至中段、接近结尾继续播放。重新打开插件设置核对改选计数。第二轮联网完整缓存更高档，退出后断网重开，核对更高档；测试中手动切换一次。关闭插件后重开同一视频，对照原生结果。若显示已挂钩但检查数一直为零，该构建的调用路径尚未得到证实。
-
-## 源码依据
-
-- SDK 与生命周期基线：https://github.com/l9CObZbx/ayugram-plugins/tree/v0.1.9
-- 固定 PhotoViewer：https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java#L11582-L11586
-- 固定 VideoPlayer：https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java#L829-L837
-- 原生文件命名与目录：https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java
+本地回归命令为 `python -m unittest discover -s tests -p test_cached_fullscreen_quality.py`。测试模拟 SDK 注册、嵌套 UI 和 Java 起播回调，并对临时目录中的文件进行校验。ART 装载、设备目录、离线解码和菜单显示仍待真机验证。

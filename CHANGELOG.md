@@ -1,5 +1,9 @@
 # Changelog / 更新日志
 
+## 0.1.12 — Fullscreen cached startup / 全屏缓存起播
+
+- Select a verified local quality at native player startup within the active PhotoViewer call. Add per-stage settings counters and offline regression coverage. Android test preview.
+
 ## 0.1.11 — Cached fullscreen quality in the catalog / 全屏缓存画质加入目录
 
 - Adds the experimental Cached fullscreen quality plugin to the catalog and release.

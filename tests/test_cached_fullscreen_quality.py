@@ -38,7 +38,7 @@ bridge = {}
 for name, attrs in [
     ("base_plugin", dict(BasePlugin=SDK, MethodHook=object)),
     ("java", dict(jclass=classes.__getitem__, jlong=int)),
-    ("ui.settings", dict(Switch=Obj)),
+    ("ui.settings", dict(Switch=Obj, Divider=Obj)),
 ]:
     module = types.ModuleType(name)
     vars(module).update(attrs)
@@ -73,15 +73,26 @@ class Entry(unittest.TestCase):
                         method("preparePlayer", (p.AL, p.Q), "void", 1)]
         def reflective(methods):
             return Obj(getClass=const(Obj(getDeclaredMethods=const(methods))))
-        self.stack = [Obj(getClassName=const(p.P), getMethodName=const("getSavedQuality")),
-                      Obj(getClassName=const(p.V), getMethodName=const("preparePlayer"))]
+        self.views = [method("r8$short", p.SHORT, "void", 2),
+                      method("r8$long", p.LONG, "void", 2),
+                      method("getCurrentMessageObject", (), p.MSG, 1),
+                      method("getVideoPlayer", (), p.P, 1)]
+        self.player = Obj(player=None)
+        self.viewer = Obj(getVideoPlayer=lambda: self.player, getCurrentMessageObject=lambda: self.msg)
+        self.tid = 3
+        class IdentityMap:
+            def put(self, key, value):
+                self.key = key
+            def containsKey(self, key):
+                return self.key is key
         self.peer = Obj(id=5, noforwards=False, min=False, migrated_to=None, restriction_reason=Items())
         self.full = Obj(id=5, noforwards_peer_enabled=False, noforwards_my_enabled=False)
         self.ctl = Obj(isPeerNoForwards=const(False), getChat=const(self.peer), getUserFull=const(self.full))
         self.folders = {0: java_file(self.cache), 1: None}
         classes.update({
             p.P: reflective(self.methods), p.Q: reflective([method("getDownloadUri", (), p.U, 1)]),
-            "java.lang.Thread": Obj(currentThread=const(Obj(getStackTrace=const(self.stack)))),
+            p.V: reflective(self.views), "java.util.IdentityHashMap": IdentityMap,
+            "java.lang.Thread": Obj(currentThread=const(Obj(getId=lambda: self.tid))),
             "java.util.Locale": Obj(getDefault=const(Obj(getLanguage=const("en")))),
             p.M+"MessagesController": Obj(getInstance=const(self.ctl)),
             p.M+"DialogObject": Obj(isEncryptedDialog=const(False)),
@@ -113,7 +124,6 @@ class Entry(unittest.TestCase):
         self.plugin.hooks, self.plugin.removed = [], []
         self.plugin.on_plugin_load()
         self.cb = self.plugin.callback
-        self.writes = []
 
     def quality(self, n, w, h, original):
         doc = Obj(id=n, dc_id=2, size=8, key=None, localPath=None, mime_type="video/mp4")
@@ -121,7 +131,7 @@ class Entry(unittest.TestCase):
         uri = Obj(getScheme=const("file"), getPath=const(str(file)), getAuthority=const(""),
                   getQuery=const(None), getFragment=const(None))
         u = Obj(document=doc, docId=n, size=8, width=w, height=h, original=original, uri=uri,
-                fileVideoOffset=0, currentAccount=0)
+                fileVideoOffset=0, currentAccount=0, m3u8uri=None)
         return Obj(uris=Items([u]), getDownloadUri=const(u), width=w, height=h, original=original)
 
     def save(self, q, size=8):
@@ -129,13 +139,26 @@ class Entry(unittest.TestCase):
         path.write_bytes(b"x"*size)
         return path
 
-    def fire(self, expected=None):
-        self.cb.after_hooked_method(Obj(args=(self.choices, self.msg), hasThrowable=lambda:self.throw,
-            getResult=lambda:self.native, setResult=self.writes.append))
-        self.assertEqual(len(self.writes), int(expected is not None))
-        if expected is not None:
-            self.assertIs(self.writes[0], expected)
-        self.assertEqual(self.plugin.errors, 0)
+    def fire(self, expected=None, errors=0):
+        # Replay installed hooks in Java order, including both nested viewer
+        # overloads. Capture what the native prepare body actually receives.
+        short, long, prepare = [hook for method, hook in self.plugin.hooks[:3]]
+        ui = Obj(thisObject=self.viewer, args=[self.choices, None, True, False, False])
+        inner = Obj(thisObject=self.viewer, args=[self.choices, None, True, False, None, False, 0])
+        call = Obj(thisObject=self.player, args=[self.choices, self.native], hasThrowable=lambda:self.throw)
+        short.before_hooked_method(ui)
+        try:
+            long.before_hooked_method(inner)
+            try:
+                prepare.before_hooked_method(call)
+                self.assertIs(call.args[0], self.choices)
+                self.assertIs(call.args[1], self.native if expected is None else expected)
+            finally:
+                long.after_hooked_method(inner)
+        finally:
+            short.after_hooked_method(ui)
+        self.assertFalse(self.plugin.frames)
+        self.assertEqual(self.plugin.errors, errors)
 
     def test_original_remote(self):
         self.save(self.lo)
@@ -201,40 +224,164 @@ class Entry(unittest.TestCase):
     def test_foreign_document_same_ids(self):
         self.media.alt_documents[0]=Obj(**vars(self.lo.uris[0].document)); self.save(self.lo); self.fire()
     def test_other_codec(self):
-        self.lo.uris.append(self.lo.uris[0]); self.save(self.lo); self.fire()
+        other = self.quality(14, 1280, 720, False).uris[0]
+        self.lo.uris.insert(0, other)
+        self.media.alt_documents.append(other.document)
+        Path(self.lo.getDownloadUri().uri.getPath()).write_bytes(b"x"*8)
+        self.fire(self.lo)
     def test_different_download_uri(self):
         self.lo.getDownloadUri=const(self.hi.uris[0]); self.save(self.lo); self.fire()
     def test_manual_caller(self):
-        self.stack[-1].getMethodName=const("setSelectedQuality"); self.save(self.lo); self.fire()
+        self.save(self.lo)
+        self.fire(self.lo)
+        manual = Obj(args=[self.choices, self.hi], thisObject=self.player, hasThrowable=const(False))
+        self.cb.before_hooked_method(manual)  # Retry outside the viewer, even on the same player.
+        self.assertIs(manual.args[1], self.hi)
+        self.assertEqual(self.plugin.skips["scope"], 1)
+        self.assertFalse(any(m.getName() == "setSelectedQuality" for m, _ in self.plugin.hooks))
     def test_disabled(self):
         self.plugin.enabled=False; self.save(self.lo); self.fire()
+        self.assertEqual((self.plugin.entries,self.plugin.calls,self.plugin.skips["off"]), (1,0,1))
     def test_throwable(self):
         self.throw=True; self.save(self.lo); self.fire()
+        self.assertEqual((self.plugin.entries,self.plugin.calls,self.plugin.skips["throw"]), (1,0,1))
     def test_unload_reload(self):
-        self.plugin.on_plugin_unload(); self.assertEqual(self.plugin.removed,[self.cb])
+        handles = [cb for m,cb in self.plugin.hooks]
+        self.plugin.on_plugin_unload()
+        self.assertEqual(self.plugin.removed, handles[::-1])
         self.plugin.on_plugin_load(); self.save(self.lo); self.fire()
+        del self.plugin.hooks[:3]
+        self.fire(self.lo)
     def test_exact_hook(self):
         self.plugin.on_plugin_load()
-        self.assertEqual(len(self.plugin.hooks),1)
-        self.assertIs(self.plugin.hooks[0][0], self.methods[1])
+        self.assertEqual([m for m, cb in self.plugin.hooks], self.views[:2] + self.methods[2:])
     def test_missing_overload(self):
-        self.plugin.on_plugin_unload(); self.methods.pop(1); self.plugin.on_plugin_load()
+        self.plugin.on_plugin_unload(); self.methods.pop(2); self.plugin.on_plugin_load()
         self.assertIsNone(self.plugin.callback)
         self.assertIn("No usable hook", self.plugin.create_settings()[0].subtext)
     def test_wrong_return(self):
-        self.plugin.on_plugin_unload(); self.methods[1].getReturnType=const(Obj(getName=const("int")))
+        self.plugin.on_plugin_unload(); self.methods[2].getReturnType=const(Obj(getName=const("int")))
         self.plugin.on_plugin_load(); self.assertIsNone(self.plugin.callback)
-    def test_nonstatic(self):
-        self.plugin.on_plugin_unload(); self.methods[1].getModifiers=const(1)
+    def test_static_prepare(self):
+        self.plugin.on_plugin_unload(); self.methods[2].getModifiers=const(9)
         self.plugin.on_plugin_load(); self.assertIsNone(self.plugin.callback)
     def test_settings_zh(self):
         classes["java.util.Locale"].getDefault=const(Obj(getLanguage=const("zh")))
         self.assertIn("已挂钩", self.plugin.create_settings()[0].subtext)
     def test_broken_api(self):
         del self.msg.canForwardMessage
-        self.cb.after_hooked_method(Obj(args=(self.choices,self.msg), hasThrowable=const(False),
-                                       setResult=self.writes.append))
-        self.assertEqual(self.writes,[]); self.assertEqual(self.plugin.errors,1)
+        self.fire(errors=1)
+        self.assertEqual(self.plugin.changed, 0)
+        self.assertEqual(self.plugin.errors, 1)
+
+    def test_auto_three_qualities(self):
+        low = self.quality(14,640,360,False)
+        self.media.alt_documents.append(low.uris[0].document)
+        self.choices.append(low)
+        self.native = None
+        self.save(self.lo)
+        self.fire(self.lo)
+        self.assertEqual((self.plugin.ui_calls, self.plugin.entries, self.plugin.calls,
+                          self.plugin.complete, self.plugin.changed), (2,1,1,1,1))
+
+    def test_unrelated_nested_player_or_message(self):
+        self.save(self.lo)
+        ui = Obj(thisObject=self.viewer, args=[self.choices, None, True, False, False])
+        self.plugin.scope.before_hooked_method(ui)
+        original = self.msg
+        for receiver, choices, msg, tid in [(Obj(player=None),self.choices,original,3),
+                (self.player,Items(self.choices),original,3), (self.player,self.choices,Obj(),3),
+                (self.player,self.choices,original,4)]:
+            self.msg, self.tid = msg, tid
+            call = Obj(thisObject=receiver, args=[choices,None], hasThrowable=const(False))
+            self.cb.before_hooked_method(call)
+            self.assertIsNone(call.args[1])
+        self.tid = 3
+        self.plugin.scope.after_hooked_method(ui)
+        self.assertEqual((self.plugin.skips["context"],self.plugin.skips["scope"]), (3,1))
+        self.assertFalse(self.plugin.frames)
+
+    def test_viewer_returns_before_prepare(self):
+        ui = Obj(thisObject=self.viewer, args=[self.choices,None,True,False,False])
+        self.plugin.scope.before_hooked_method(ui)
+        self.plugin.scope.after_hooked_method(ui)
+        self.assertEqual((self.plugin.ui_calls,self.plugin.entries,self.plugin.calls), (1,0,0))
+        self.assertFalse(self.plugin.frames)
+
+    def test_database_renamed(self):
+        u = self.lo.uris[0]
+        path = str(self.cache/"medium (1).mp4")
+        u.uri.getPath = const(path)
+        self.save(self.lo)
+        db = Obj(getPath=lambda n,dc,kind,queue: path if (n,dc,kind,queue)==(13,2,1,True) else None)
+        classes[p.M+"FileLoader"].getInstance = lambda a: Obj(getFileDatabase=const(db)) if a==0 else None
+        self.fire(self.lo)
+        db.getPath = const(str(self.cache/"different.mp4"))
+        self.fire()
+
+    def test_partial_install_rollback(self):
+        self.plugin.on_plugin_unload()
+        self.plugin.removed.clear()
+        install = self.plugin.hook_method
+        self.plugin.hook_method = lambda m,c: None if m is self.methods[2] else install(m,c)
+        self.plugin.on_plugin_load()
+        self.assertIsNone(self.plugin.scope)
+        self.assertIsNone(self.plugin.callback)
+        self.assertEqual(len(self.plugin.removed), 2)
+
+    def test_remaining_viewer_descriptor(self):
+        self.plugin.on_plugin_unload()
+        self.views.pop(0)
+        self.plugin.hooks.clear()
+        self.plugin.on_plugin_load()
+        self.assertEqual(len(self.plugin.hooks), 2)
+        self.save(self.lo)
+        ui = Obj(thisObject=self.viewer, args=[self.choices,None,True,False,None,False,0])
+        call = Obj(thisObject=self.player, args=[self.choices,None], hasThrowable=const(False))
+        self.plugin.scope.before_hooked_method(ui)
+        self.cb = self.plugin.callback
+        self.cb.before_hooked_method(call)
+        self.plugin.scope.after_hooked_method(ui)
+        self.assertIs(call.args[1], self.lo)
+
+    def test_ambiguous_viewer_descriptor(self):
+        self.plugin.on_plugin_unload()
+        self.views[:2] = [method("x",p.SHORT,"void",2), method("y",p.SHORT,"void",2)]
+        self.plugin.on_plugin_load()
+        self.assertIsNone(self.plugin.scope)
+
+    def test_preview_shadows_outer(self):
+        self.save(self.lo)
+        ui = Obj(thisObject=self.viewer, args=[self.choices,None,True,False,False])
+        preview = Obj(thisObject=self.viewer, args=[self.choices,None,True,True,None,False,0])
+        call = Obj(thisObject=self.player, args=[self.choices,None], hasThrowable=const(False))
+        scope = self.plugin.scope
+        scope.before_hooked_method(ui)
+        scope.before_hooked_method(preview)
+        self.cb.before_hooked_method(call)
+        scope.after_hooked_method(preview)
+        self.assertIsNone(call.args[1])
+        self.cb.before_hooked_method(call)
+        self.assertIs(call.args[1], self.lo)
+        scope.after_hooked_method(ui)
+
+    def test_manifest_multi_verified_selector(self):
+        self.lo.uris.append(self.lo.uris[0])
+        self.lo.uris[0].m3u8uri = Obj()
+        selector = Obj(getCurrentMappedTrackInfo=const(None))
+        field = Obj(setAccessible=const(None), get=lambda obj: selector if obj is self.player else None)
+        classes[p.P].getClass().getDeclaredField = lambda name: field if name == "trackSelector" else None
+        self.save(self.lo)
+        self.fire(self.lo)
+        selector.getCurrentMappedTrackInfo = const(Obj())
+        self.fire()
+
+    def test_manifest_multi_unverified(self):
+        self.lo.uris.append(self.lo.uris[0])
+        self.lo.uris[0].m3u8uri = Obj()
+        self.save(self.lo)
+        self.fire()
+        self.assertEqual(self.plugin.skips["codec"],1)
 
 # Each mutation passes through the installed after-hook against a valid complete file.
 def rejection_test(mutate):
