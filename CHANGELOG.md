@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## 0.1.16 — Fresh playback counters / 实时读取起播计数
+
+- Tap Show current counts to read the same live probe session without relying on cached settings rows. Playback is unchanged.
+- 修正探针计数可能显示旧值。不是自动选档修复；其他插件仅同步版本号。
+
 ## 0.1.15 — Passive playback diagnostics / 只读起播诊断
 
 - Optional in-memory counters compare native fullscreen startup with a manual quality change. Diagnostic mode pauses automatic cache selection and does not inspect media.

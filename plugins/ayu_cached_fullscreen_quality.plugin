@@ -5,13 +5,13 @@ import stat
 
 from base_plugin import BasePlugin, MethodHook
 from java import jclass, jlong
-from ui.settings import Divider, Switch
+from ui.settings import Divider, Switch, Text
 
 __id__ = "ayu_cached_fullscreen_quality"
 __name__ = "Cached fullscreen quality · 全屏缓存画质"
 __description__ = "Experimental: prefer the highest complete local video quality / 实验功能：首次播放优先最高完整缓存画质"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.15"
+__version__ = "0.1.16"
 __category__ = ["media"]
 
 M = "org.telegram.messenger."
@@ -595,26 +595,33 @@ class CachedFullscreenQuality(BasePlugin):
                 self.errors += 1
         self.handles = []
 
+    def _live_probe_rows(self, zh):
+        # The host can cache the main settings rows. Read the session only on tap.
+        probe = self.probe
+        if probe is None or not probe.active:
+            return [Divider(text="探针未开启" if zh else "Probe is off")]
+        legend = ("已注册 前/后 · — 无唯一匹配 · ? 查询失败 · ! 注册失败" if zh else
+                  "Installed before/after · — no match · ? lookup error · ! hook failed")
+        rows = [Divider(text=f"v{__version__} · {legend}")]
+        for labels in (("Menu", "Set"), ("V5", "V7"), ("D5", "D6"),
+                       ("U2", "U4"), ("Make", "Src")):
+            rows.append(Divider(text="   ·   ".join(probe.cell(k) for k in labels)))
+        prior = ("等待切档" if zh else "awaiting control") if probe.prior is None else (
+            " ".join(probe.prior) or ("无" if zh else "none"))
+        rows.append(Divider(text=("切档前命中 · " if zh else "Before first control · ") + prior))
+        rows.append(Divider(text="D6 仅原始调用 · 关联捕获已停用" if zh else
+                            "D6 raw calls · correlated capture off"))
+        return rows
+
     def create_settings(self):
         zh = str(jclass("java.util.Locale").getDefault().getLanguage()) == "zh"
         toggle = Switch(key="playback_probe", default=False, on_change=self._change_probe,
                         text="只读播放探针" if zh else "Passive playback probe",
-                        subtext="暂停缓存改选；重开设置查看" if zh else
-                                "Pauses cache selection. Reopen settings for counts.")
+                        subtext="暂停缓存改选；点「查看本次计数」读取最新值" if zh else
+                                "Pauses cache selection. Tap Show current counts for a fresh snapshot.")
         if self.probe is not None:
-            probe = self.probe
-            legend = ("已注册 前/后 · — 无唯一匹配 · ? 查询失败 · ! 注册失败" if zh else
-                      "Installed before/after · — no match · ? lookup error · ! hook failed")
-            rows = [toggle, Divider(text=f"v{__version__} · {legend}")]
-            for labels in (("Menu", "Set"), ("V5", "V7"), ("D5", "D6"),
-                           ("U2", "U4"), ("Make", "Src")):
-                rows.append(Divider(text="   ·   ".join(probe.cell(k) for k in labels)))
-            prior = ("等待切档" if zh else "awaiting control") if probe.prior is None else (
-                " ".join(probe.prior) or ("无" if zh else "none"))
-            rows.append(Divider(text=("切档前命中 · " if zh else "Before first control · ") + prior))
-            rows.append(Divider(text="D6 仅原始调用 · 关联捕获已停用" if zh else
-                                "D6 raw calls · correlated capture off"))
-            return rows
+            return [toggle, Text(text="查看本次计数" if zh else "Show current counts",
+                                 create_sub_fragment=lambda: self._live_probe_rows(zh))]
         active = self.callback is not None
         if zh:
             state = "已挂钩" if active else "无可用挂钩"

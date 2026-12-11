@@ -63,7 +63,7 @@ bridge = {}
 for name, attrs in [
     ("base_plugin", dict(BasePlugin=SDK, MethodHook=MethodHook)),
     ("java", dict(jclass=classes.__getitem__, jlong=int)),
-    ("ui.settings", dict(Switch=Obj, Divider=Obj)),
+    ("ui.settings", dict(Switch=Obj, Divider=Obj, Text=Obj)),
 ]:
     module = types.ModuleType(name)
     vars(module).update(attrs)
@@ -294,12 +294,20 @@ class Entry(unittest.TestCase):
         probe = self.plugin.probe
         labels = ["V5", "V7", "Menu", "Set", "D5", "D6", "U2", "U4", "Make", "Src"]
         self.assertEqual(list(probe.registered), labels)
+        # Act on the same main settings row before and after playback.
+        report = next(r for r in self.plugin.create_settings()
+                      if getattr(r, "text", "") == "Show current counts")
+        first = report.create_sub_fragment()
+        self.assertIn("Menu 0/0   ·   Set 0/0", [r.text for r in first])
         for label in ("D6", "D5", "Make", "Menu", "Set", "Src"):
             hook = probe.registered[label]
             self.assertIsNone(sdk_phase(hook, "before"))
             self.assertIsNone(sdk_phase(hook, "after"))
         sdk_phase(probe.registered["U4"], "after")
-        rows = [r.text for r in self.plugin.create_settings()]
+        rows = [r.text for r in report.create_sub_fragment()]
+        self.assertIn("Menu 1/1   ·   Set 1/1", rows)
+        self.assertIn("Menu 0/0   ·   Set 0/0", [r.text for r in first])
+        self.assertIs(self.plugin.probe, probe)
         self.assertIn("U2 0/0   ·   U4 0/1", rows)
         self.assertIn("D5 1/1   ·   D6 1/1", rows)
         self.assertIn("Before first control · D5 D6 Make", rows)
@@ -309,6 +317,7 @@ class Entry(unittest.TestCase):
         toggle.on_change(False)
         self.assertEqual(self.plugin.removed[-len(handles):], handles[::-1])
         self.assertIsNotNone(self.plugin.callback)
+        self.assertEqual([row.text for row in report.create_sub_fragment()], ["Probe is off"])
         for phase in ("before", "after"):
             sdk_phase(probe.registered["Set"], phase)
         self.assertEqual(probe.cell("Set"), "Set 1/1")
