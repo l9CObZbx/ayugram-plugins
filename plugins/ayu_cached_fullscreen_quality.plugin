@@ -11,7 +11,7 @@ __id__ = "ayu_cached_fullscreen_quality"
 __name__ = "Cached fullscreen quality · 全屏缓存画质"
 __description__ = "Experimental: prefer the highest complete local video quality / 实验功能：首次播放优先最高完整缓存画质"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.13"
+__version__ = "0.1.14"
 __category__ = ["media"]
 
 M = "org.telegram.messenger."
@@ -259,6 +259,16 @@ def cached_rank(q, media, account, folders, direct_multi, skips):
     return None
 
 
+class _Frame:
+    def __init__(self, viewer, choices, msg):
+        self.viewer = viewer
+        self.identities = jclass("java.util.IdentityHashMap")()
+        self.identities.put(choices, choices)
+        self.msg = msg
+        self.saved = None
+        self.ready = False
+
+
 class _Viewer(MethodHook):
     def __init__(self, owner):
         self.owner = owner
@@ -279,11 +289,9 @@ class _Viewer(MethodHook):
                 p.skips["mode"] += 1
                 return
             viewer = param.thisObject
-            msg = viewer.getCurrentMessageObject()
-            if msg is not None:
-                identities = jclass("java.util.IdentityHashMap")()
-                identities.put(args[0], args[0])
-                stack[-1] = (viewer, msg, identities)
+            msg = viewer.getCurrentMessageObject() if p.capture is None else None
+            if p.capture is not None or msg is not None:
+                stack[-1] = _Frame(viewer, args[0], msg)
         except Exception:
             p.errors += 1
 
@@ -298,6 +306,47 @@ class _Viewer(MethodHook):
                     del p.frames[tid]
 
 
+class _Saved(MethodHook):
+    def __init__(self, owner):
+        self.owner = owner
+
+    def before_hooked_method(self, param):
+        p = self.owner
+        if p.capture is not self:
+            return
+        stack = p.frames.get(thread_id())
+        if stack and stack[-1] is not None:
+            frame = stack[-1]
+            # One native lookup per frame. Ambiguous or failed calls stay inert.
+            stack[-1] = None
+            try:
+                choices, msg = param.args
+                if frame.msg is None and msg is not None and frame.identities.containsKey(choices):
+                    frame.msg = msg
+                    stack[-1] = frame
+            except Exception:
+                p.errors += 1
+
+    def after_hooked_method(self, param):
+        p = self.owner
+        if p.capture is not self:
+            return
+        stack = p.frames.get(thread_id())
+        if stack and stack[-1] is not None:
+            frame = stack[-1]
+            stack[-1] = None
+            try:
+                choices, msg = param.args
+                if (not frame.ready and not param.hasThrowable() and same(frame.msg, msg)
+                        and frame.identities.containsKey(choices)):
+                    frame.saved = param.getResult()
+                    frame.ready = True
+                    stack[-1] = frame
+                    p.captures += 1
+            except Exception:
+                p.errors += 1
+
+
 class _Prepare(MethodHook):
     def __init__(self, owner):
         self.owner = owner
@@ -309,6 +358,10 @@ class _Prepare(MethodHook):
         if p.callback is not self:
             return
         try:
+            stack = p.frames.get(thread_id())
+            frame = stack[-1] if stack else None
+            if frame is not None and p.capture is not None:
+                stack[-1] = None  # Consume even if this prepare fails a later check.
             if param.hasThrowable():
                 p.skips["throw"] += 1
                 return
@@ -316,14 +369,21 @@ class _Prepare(MethodHook):
                 p.skips["off"] += 1
                 return
             choices, native = param.args
-            stack = p.frames.get(thread_id())
-            if not stack or stack[-1] is None:
+            if frame is None:
                 p.skips["scope"] += 1
                 return
-            viewer, msg, identities = stack[-1]
+            viewer, msg = frame.viewer, frame.msg
             player = param.thisObject
-            if (not identities.containsKey(choices) or not same(player, viewer.getVideoPlayer())
-                    or not same(msg, viewer.getCurrentMessageObject())):
+            if (msg is None or not frame.identities.containsKey(choices)
+                    or not same(player, viewer.getVideoPlayer())):
+                p.skips["context"] += 1
+                return
+            if p.capture is None:
+                matched = same(msg, viewer.getCurrentMessageObject())
+            else:
+                matched = frame.ready and ((native is None and frame.saved is None)
+                                           or same(native, frame.saved))
+            if not matched:
                 p.skips["context"] += 1
                 return
             if choices.size() < 2 or player.player is not None:
@@ -360,7 +420,8 @@ class _Prepare(MethodHook):
 
 
 class CachedFullscreenQuality(BasePlugin):
-    scope = callback = None
+    scope = callback = capture = None
+    captures = 0
     calls = complete = changed = errors = 0
     load_stage, load_error = "not-loaded", ""
 
@@ -376,15 +437,27 @@ class CachedFullscreenQuality(BasePlugin):
         if self.callback is not None:
             return
         self.calls = self.complete = self.changed = self.errors = 0
+        self.captures = 0
         self.frames, self.skips, self.handles = {}, Counter(), []
         self.load_stage, self.load_error = "D1", ""
         try:
             methods = viewer_methods()
             if not methods:
                 raise LookupError(V)
+            missing_d3 = False
             for code, owner, name, args, result, static in PROBES[:4]:
                 self.load_stage = code
-                prepare = signature(owner, name, args, result, static)
+                try:
+                    prepare = signature(owner, name, args, result, static)
+                except LookupError:
+                    if code != "D3":
+                        raise
+                    missing_d3 = True
+            capture = None
+            if missing_d3:
+                self.load_stage = "D6"
+                saved = signature(*PROBES[-1][1:])
+                capture = _Saved(self)
             scope, callback = _Viewer(self), _Prepare(self)
             for i, method in enumerate(methods, 1):
                 self.load_stage = f"H-V{i}"
@@ -397,7 +470,13 @@ class CachedFullscreenQuality(BasePlugin):
             if handle is None:
                 raise LookupError("hook")
             self.handles.append(handle)
-            self.scope, self.callback = scope, callback
+            if capture is not None:
+                self.load_stage = "H-S"
+                handle = self.hook_method(saved, capture)
+                if handle is None:
+                    raise LookupError("hook")
+                self.handles.append(handle)
+            self.scope, self.callback, self.capture = scope, callback, capture
             self.load_stage = "OK"
         except Exception as exc:
             self.errors += 1
@@ -405,7 +484,7 @@ class CachedFullscreenQuality(BasePlugin):
             self.on_plugin_unload()
 
     def on_plugin_unload(self):
-        self.scope = self.callback = None
+        self.scope = self.callback = self.capture = None
         self.frames = {}
         for handle in reversed(getattr(self, "handles", ())):
             try:
@@ -434,7 +513,10 @@ class CachedFullscreenQuality(BasePlugin):
                    "length": "类型或长度不符", "missing": "文件不可用", "empty": "无完整候选",
                    "selected": "原生已选", "codec": "多编码来源未核实"}
         rows = [Switch(key="enabled", text=label, subtext=state, default=True), Divider(text=detail)]
-        rows.append(Divider(text="v0.1.13 · " + ("只读接口诊断" if zh else "Read-only API diagnostics")))
+        rows.append(Divider(text="v0.1.14 · " + ("只读接口诊断" if zh else "Read-only API diagnostics")))
+        path = ("D6" if self.capture is not None else "D3") if active else "—"
+        rows.append(Divider(text=(f"路径 {path} · D6 捕获 {self.captures}" if zh else
+                                  f"Path {path} · D6 captures {self.captures}")))
         rows.extend(Divider(text=row) for row in diagnostics(self.load_stage, self.load_error))
         for key, count in sorted(getattr(self, "skips", {}).items()):
             rows.append(Divider(text=f"{reasons[key] if zh else key} {count}"))

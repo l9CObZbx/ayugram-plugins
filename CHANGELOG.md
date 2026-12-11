@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## 0.1.14 — Fullscreen cache selection / 全屏缓存选档
+
+- Android test preview. When the viewer message getter is absent, bind the native saved-quality lookup to its scoped startup call. Settings show the active path and capture count.
+- 其他两个插件仅同步版本号。20261104 Full 离线起播与手动切档待真机复测。
+
 ## 0.1.13 — Read-only player diagnostics / 播放器只读诊断
 
 - Adds startup failure stages and read-only Java declaration checks to the cache-quality settings.

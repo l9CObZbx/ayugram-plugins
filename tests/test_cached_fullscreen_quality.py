@@ -265,10 +265,108 @@ class Entry(unittest.TestCase):
                           method("getVideoPlayer", (), p.P, 1)]
         self.plugin.on_plugin_load()
         rows = [row.text for row in self.plugin.create_settings()]
-        self.assertIn("D0 · D3 / LookupError", rows)
+        self.assertIn("D0 · OK", rows)
+        self.assertIn("D3 · getCurrentMessageObject LookupError", rows)
         self.assertIn("D5 · preparePlayer OK", rows)
         self.assertIn("D6 · getSavedQuality OK", rows)
         self.assertTrue(any("msgObfuscated" in row for row in rows))
+
+    def d6_setup(self):
+        self.plugin.on_plugin_unload()
+        self.plugin.hooks.clear()
+        self.views.pop(2)
+        del self.viewer.getCurrentMessageObject
+        self.plugin.on_plugin_load()
+        self.assertEqual([m for m, _ in self.plugin.hooks],
+                         self.views[:2] + [self.methods[2], self.methods[1]])
+        self.short, self.long, self.prepare, self.saved = [h for _, h in self.plugin.hooks]
+        self.ui = Obj(thisObject=self.viewer, args=[self.choices, None, True, False, False])
+        self.inner = Obj(thisObject=self.viewer, args=[self.choices, None, True, False, None, False, 0])
+        low = self.quality(14, 640, 360, False)
+        self.choices.append(low)
+        self.media.alt_documents.append(low.uris[0].document)
+        self.save(self.lo)
+
+    def lookup(self, choices=None, fail=False, native=None):
+        call = Obj(args=[self.choices if choices is None else choices, self.msg],
+                   hasThrowable=const(fail), getResult=const(native))
+        self.saved.before_hooked_method(call)
+        self.saved.after_hooked_method(call)
+
+    def prepared(self, choices=None, player=None, native=None):
+        call = Obj(thisObject=self.player if player is None else player,
+                   args=[self.choices if choices is None else choices, native], hasThrowable=const(False))
+        self.prepare.before_hooked_method(call)
+        return call.args[1]
+
+    def test_d6_three_levels_and_nested_one_shot(self):
+        self.d6_setup()
+        self.short.before_hooked_method(self.ui)
+        self.long.before_hooked_method(self.inner)
+        self.lookup(native=self.hi)
+        self.assertIs(self.prepared(native=self.hi), self.lo)
+        self.assertIsNone(self.prepared())
+        self.long.after_hooked_method(self.inner)
+        self.assertIsNone(self.prepared())  # inner capture cannot escape to short
+        self.short.after_hooked_method(self.ui)
+        self.assertFalse(self.plugin.frames)
+        rows = [r.text for r in self.plugin.create_settings()]
+        self.assertIn("Path D6 · D6 captures 1", rows)
+        self.assertEqual((self.plugin.complete, self.plugin.changed), (1, 1))
+
+    def test_d6_inner_cannot_borrow_outer(self):
+        self.d6_setup()
+        self.short.before_hooked_method(self.ui)
+        self.lookup()
+        self.long.before_hooked_method(self.inner)
+        self.assertIsNone(self.prepared())
+        self.long.after_hooked_method(self.inner)
+        self.assertIs(self.prepared(), self.lo)
+        self.short.after_hooked_method(self.ui)
+
+    def test_d6_rejects_stale_or_unrelated_calls(self):
+        self.d6_setup()
+        for case in ("absent", "lookup-thread", "prepare-thread", "lookup-list", "prepare-list",
+                     "player", "saved-result", "repeat-lookup", "throw", "expired", "unload",
+                     "account", "protected"):
+            with self.subTest(case=case):
+                self.short.before_hooked_method(self.ui)
+                self.tid = 4 if case == "lookup-thread" else 3
+                if case != "absent":
+                    self.lookup(Items(self.choices) if case == "lookup-list" else None,
+                                fail=case == "throw", native=self.hi if case == "saved-result" else None)
+                if case == "repeat-lookup":
+                    self.lookup()
+                if case == "expired":
+                    self.short.after_hooked_method(self.ui)
+                    self.short.before_hooked_method(self.ui)
+                if case == "unload":
+                    self.plugin.on_plugin_unload()
+                    self.plugin.on_plugin_load()
+                    self.lookup()  # callbacks from prior installation
+                self.msg.currentAccount = int(case == "account")
+                self.raw.noforwards = case == "protected"
+                self.tid = 4 if case == "prepare-thread" else 3
+                self.assertIsNone(self.prepared(Items(self.choices) if case == "prepare-list" else None,
+                                                Obj(player=None) if case == "player" else None))
+                self.tid = 3
+                self.msg.currentAccount = 0
+                self.raw.noforwards = False
+                if case != "prepare-thread":
+                    self.assertIsNone(self.prepared())
+                self.short.after_hooked_method(self.ui)
+                self.assertFalse(self.plugin.frames)
+                if case == "unload":
+                    self.short, self.long, self.prepare, self.saved = [h for _, h in self.plugin.hooks[-4:]]
+        self.assertEqual(self.plugin.changed, 0)
+
+    def test_d6_wrong_signature_without_d3(self):
+        self.plugin.on_plugin_unload()
+        self.views.pop(2)
+        self.methods[1].getModifiers = const(1)
+        self.plugin.on_plugin_load()
+        self.assertIsNone(self.plugin.callback)
+        self.assertEqual((self.plugin.load_stage, self.plugin.load_error), ("D6", "LookupError"))
 
     def test_viewer_probe_reports_nonmatching_shape_without_hook(self):
         self.plugin.on_plugin_unload()
