@@ -106,10 +106,12 @@ class Entry(unittest.TestCase):
         self.viewer = Obj(getVideoPlayer=lambda: self.player, getCurrentMessageObject=lambda: self.msg)
         self.tid = 3
         class IdentityMap:
+            def __init__(self):
+                self.keys = []
             def put(self, key, value):
-                self.key = key
+                self.keys.append(key)
             def containsKey(self, key):
-                return self.key is key
+                return any(item is key for item in self.keys)
         self.peer = Obj(id=5, noforwards=False, min=False, migrated_to=None, restriction_reason=Items())
         self.full = Obj(id=5, noforwards_peer_enabled=False, noforwards_my_enabled=False)
         self.ctl = Obj(isPeerNoForwards=const(False), getChat=const(self.peer), getUserFull=const(self.full))
@@ -221,6 +223,14 @@ class Entry(unittest.TestCase):
         f=self.root/"sd/Android/data/demo/files/Video"; f.mkdir(parents=True)
         self.folders[1]=java_file(f); self.lo.uris[0].uri.getPath=const(str(f/"2_13.mp4"))
         self.save(self.lo); self.fire(self.lo)
+    def test_native_extensionless_key(self):
+        u = self.lo.getDownloadUri()
+        u.document.mime_type = "video/webm"
+        classes[p.M+"FileLoader"].getAttachFileName = lambda d: f"{d.dc_id}_{d.id}"
+        u.uri.getPath = const(str(self.cache / "2_13"))
+        self.save(self.lo)
+        self.fire(self.lo)
+
     def test_temp_uri(self):
         u=self.lo.uris[0]
         u.uri.getPath=const(str(self.cache/"2_13.mp4.temp"))
@@ -366,6 +376,8 @@ class Entry(unittest.TestCase):
         self.plugin.on_plugin_unload()
         self.plugin.hooks.clear()
         self.views.pop(2)
+        self.viewer_player = None
+        self.viewer.getVideoPlayer = lambda: self.viewer_player
         del self.viewer.getCurrentMessageObject
         self.plugin.on_plugin_load()
         self.assertEqual([m for m, _ in self.plugin.hooks],
@@ -379,6 +391,7 @@ class Entry(unittest.TestCase):
         self.save(self.lo)
 
     def lookup(self, choices=None, fail=False, native=None):
+        self.viewer_player = self.player
         call = Obj(args=[self.choices if choices is None else choices, self.msg],
                    hasThrowable=const(fail), getResult=const(native))
         self.saved.before_hooked_method(call)
@@ -405,6 +418,85 @@ class Entry(unittest.TestCase):
         self.assertIn("Path D6 · D6 captures 1", rows)
         self.assertEqual((self.plugin.complete, self.plugin.changed), (1, 1))
 
+    def test_d6_fresh_selector_and_manual_source(self):
+        self.d6_setup()
+        # Medium has a manifest and two codecs. Native getDownloadUri returns
+        # the first cached one. Only that file has all eight bytes.
+        other = self.quality(15, 1280, 720, False).uris[0]
+        self.lo.uris.insert(0, other)
+        other.m3u8uri = Obj()
+        self.media.alt_documents.append(other.document)
+        self.short.before_hooked_method(self.ui)
+        self.long.before_hooked_method(self.inner)
+        self.lookup()
+        selected = self.prepared()
+        self.assertIs(selected, self.lo)
+        self.assertEqual(Path(selected.getDownloadUri().uri.getPath()).stat().st_size, 8)
+        self.assertIs(self.prepared(native=self.hi), self.hi)
+        self.long.after_hooked_method(self.inner)
+        self.short.after_hooked_method(self.ui)
+        self.assertFalse(any(m.getName() in ("chooseQuality", "setSelectedQuality")
+                             for m, _ in self.plugin.hooks))
+
+    def test_selection_snapshot_reads_counts_on_open(self):
+        self.d6_setup()
+        report = next(row for row in self.plugin.create_settings()
+                      if row.text == "Show current selection counts")
+        def snapshot():
+            return [row.text for row in report.create_sub_fragment()]
+        self.assertIn("Changed 0 · Errors 0", snapshot())
+        self.short.before_hooked_method(self.ui)
+        self.lookup()
+        self.assertIs(self.prepared(), self.lo)
+        self.short.after_hooked_method(self.ui)
+        self.assertIn("Changed 1 · Errors 0", snapshot())
+        self.assertIn("Lookup 1 · Captured 1", snapshot())
+        self.assertIn("missing 2", snapshot())
+
+    def test_d6_reused_swapped_or_prepared_player(self):
+        self.d6_setup()
+        for case in ("reuse", "swap", "prepared", "ambiguous-source"):
+            with self.subTest(case=case):
+                self.viewer_player = self.player if case == "reuse" else None
+                self.ui.args[1] = Obj() if case == "ambiguous-source" else None
+                self.short.before_hooked_method(self.ui)
+                self.lookup()
+                if case == "swap":
+                    self.viewer_player = Obj(player=None)
+                self.player.player = Obj() if case == "prepared" else None
+                self.assertIsNone(self.prepared(player=self.viewer_player))
+                self.short.after_hooked_method(self.ui)
+        self.assertEqual(self.plugin.calls, 0)
+
+    def test_d6_private_mapped_source_and_partial_file(self):
+        self.d6_setup()
+        folder = self.root / "data/files/Media"
+        folder.mkdir(parents=True)
+        path = folder / "cached.webm"
+        self.lo.uris[0].uri.getPath = const(str(path))
+        db = Obj(getPath=lambda doc, dc, kind, queue: str(path)
+                 if (doc, dc, kind, queue) == (13, 2, 1, True) else None)
+        classes[p.M+"FileLoader"].getInstance = lambda a: Obj(getFileDatabase=const(db))
+        for length, expected in ((7, None), (8, self.lo)):
+            path.write_bytes(b"x" * length)
+            self.viewer_player = None
+            self.short.before_hooked_method(self.ui)
+            self.lookup()
+            self.assertIs(self.prepared(), expected)
+            self.short.after_hooked_method(self.ui)
+        self.assertEqual(self.plugin.changed, 1)
+
+    def test_distinct_message_with_equal_dialog_and_id(self):
+        self.msg.equals = const(True)  # MessageObject.equals(MessageObject)
+        self.save(self.lo)
+        ui = Obj(thisObject=self.viewer, args=[self.choices, None, True, False, False])
+        self.plugin.scope.before_hooked_method(ui)
+        self.msg = Obj(**vars(self.msg))
+        call = Obj(thisObject=self.player, args=[self.choices, None], hasThrowable=const(False))
+        self.cb.before_hooked_method(call)
+        self.assertIsNone(call.args[1])
+        self.plugin.scope.after_hooked_method(ui)
+
     def test_d6_inner_cannot_borrow_outer(self):
         self.d6_setup()
         self.short.before_hooked_method(self.ui)
@@ -421,6 +513,7 @@ class Entry(unittest.TestCase):
                      "player", "saved-result", "repeat-lookup", "throw", "expired", "unload",
                      "account", "protected"):
             with self.subTest(case=case):
+                self.viewer_player = None
                 self.short.before_hooked_method(self.ui)
                 self.tid = 4 if case == "lookup-thread" else 3
                 if case != "absent":

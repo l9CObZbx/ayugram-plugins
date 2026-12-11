@@ -10,9 +10,9 @@
 
 ## 缓存判定
 
-只检查原生 getDownloadUri() 选中的资源。多编码档要求全列表无清单，或能读取新播放器的 trackSelector 并确认没有已映射轨道，才能确定原生会直接采用该 URI。另一个编码可离线播放并不足以判定整档。资源必须属于当前账号、同一消息的原画或替代文档，播放器所见分辨率和字节数须匹配。见 [原生选源与手动切档](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java#L776-L854)、[清单构建](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java#L1137-L1179)、[编码与本地 URI 选择](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java#L1296-L1439)。
+只检查原生 getDownloadUri() 选中的资源。多编码档要求全列表无清单，或能确认没有已映射轨道。若无法读取私有 trackSelector，D6 路径仅在查看器进入后换成新播放器、D6 和 D5 对应同一播放器且尚未准备时使用固定源码的新选择器语义。另一个编码可离线播放并不足以判定整档。资源必须属于当前账号、同一消息的原画或替代文档，播放器所见分辨率和字节数须匹配。见 [原生选源与手动切档](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java#L776-L854)、[清单构建](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java#L1137-L1179)、[编码与本地 URI 选择](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java#L1296-L1439)。
 
-仅接受原生视频或缓存目录中、位于应用内部或主存储应用专属 files/cache 下的常规文件。支持 mp4、m4v、webm、mkv 和 mov。文件名须符合原生文档键；若已重命名，当前账号原生 FilePathDatabase 的文档 ID、数据中心和视频目录类型必须映射到播放器 URI 的精确路径。只查元数据和正数长度，不读媒体内容，不创建缓存或替换 URI。公开目录、软链接、部分文件、tg URI 均回退。同长度损坏及检查后文件被移除仍须由原生播放器处理。见 [FileLoader 文档路径映射](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java#L1388-L1480)。
+标准文档键可以位于原生视频或缓存目录内；其他私有目录中的文件要求当前账号文件数据库精确匹配。两者均限应用内部或主存储应用专属 files/cache 中的常规文件。支持 mp4、m4v、webm、mkv 和 mov，以及原生返回的无后缀文档键。文件名须符合原生文档键；若已重命名，当前账号原生 FilePathDatabase 的文档 ID、数据中心和视频目录类型必须映射到播放器 URI 的精确路径。只查元数据和正数长度，不读媒体内容，不创建缓存或替换 URI。公开目录、软链接、部分文件、tg URI 均回退。同长度损坏及检查后文件被移除仍须由原生播放器处理。见 [FileLoader 文档路径映射](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java#L1388-L1480)。
 
 ## 真机复测（待验证）
 
@@ -28,9 +28,17 @@
 
 D3 可用时仍核对查看器当前消息。缺少 D3 时，仅接受在同一线程、同一层查看器、同一列表上成功返回的静态 getSavedQuality(ArrayList, MessageObject)。下一次起播须匹配其返回档（含自动档空值）及当前查看器播放器。退出查看器、重复查档、匹配失败或已消费时，保留原生档位。
 
+### 使用选择功能复测（20261104 Full）
+
+本次真机探针在首次手选前见到 V5、V7、D5、D6、Make、Src。全程进入/返回次数为 Menu、Set 各 3/3，V5、V7、D5、D6、Make 各 4/4，Src 7/7，U2、U4 各 0/0。D3 仍缺失。该视频离线时自动档无法播放，手选唯一完整的中档可播。探针统计进程内回调，无法据此确认具体对象、文件路径或哪一项选择检查失败。
+
+保持只读探针关闭，启用缓存选择，点「查看本次选择计数」记下基线。保持离线并从自动档重新打开视频，手选前查看起播画质并拖动播放。再次点同一项读取 D6 查档/捕获、D5 起播、检查、完整、改选和跳过原因的增量。手选一档后再点一次比较改选数。计数只保存在内存。
+
+固定源码里只有新建播放器的查看器分支执行这对 D6/D5 调用。构造器新建轨道选择器，D5 才初始化 ExoPlayer，随后用选定档位创建源。文件数据库可将同一文档指向其他路径。上述条件在本地模拟回归中验证；手机使用了哪一种缓存布局、改选后能否离线起播仍待确认。见[播放器构造器](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java#L228-L240)、[查档及起播](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java#L11547-L11586)。
+
 ### 只读播放探针（待 Full 真机验证）
 
-20261104 Full 离线实测：自动档无法播放，手选已缓存中档可播。v0.1.14 设置显示查看器 2/2、D5/D6 存在、路径 D6，但打开多个视频后查看器、起播、D6 捕获、检查及改选仍为零。此前 D6 捕获只统计关联成功的返回，无法判断 D6 是否被单独调用。
+20261104 Full 离线实测：自动档无法播放，手选已缓存中档可播。v0.1.14 设置显示查看器 2/2、D5/D6 存在、路径 D6；旧主设置行保留了打开视频前的零值。此前 D6 捕获只统计关联成功的返回，无法判断 D6 是否被单独调用。
 
 如果上次手选过中档，先把同一个视频切回“自动”并退出全屏。然后打开插件设置里的“只读播放探针”（默认关闭），退出设置，保持离线，只重开这一个视频一次，再手选中档一次。重开设置，点「查看本次计数」并截图。旧版 v0.1.15 的主设置行可能由客户端缓存，截图里的 0 并不足以判定未触发。若要重测，关掉探针再打开。探针开启时只装计数回调，不装缓存选择和 D6 关联回调。计数留在内存，无持久记录，不读参数、结果、消息、文件、地址或媒体，不调用播放器。关闭后恢复原有设置下的选择逻辑。
 

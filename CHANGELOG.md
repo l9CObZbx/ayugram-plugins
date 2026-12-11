@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## 0.1.17 — Prefer complete cache on verified startup path / 起播优先完整缓存
+
+- Bind the current message and native quality list to the newly created fullscreen player, and recognize verified complete private files at the native mapped path. Add fresh selection counters.
+- 真机已确认起播入口；本次自动改选及离线播放仍待真机验证。其他插件仅同步版本号。
+
 ## 0.1.16 — Fresh playback counters / 实时读取起播计数
 
 - Tap Show current counts to read the same live probe session without relying on cached settings rows. Playback is unchanged.

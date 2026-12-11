@@ -11,7 +11,7 @@ __id__ = "ayu_cached_fullscreen_quality"
 __name__ = "Cached fullscreen quality · 全屏缓存画质"
 __description__ = "Experimental: prefer the highest complete local video quality / 实验功能：首次播放优先最高完整缓存画质"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.16"
+__version__ = "0.1.17"
 __category__ = ["media"]
 
 M = "org.telegram.messenger."
@@ -36,7 +36,7 @@ def signature(owner, name, args, result, static, access=1):
 
 
 def same(a, b):
-    # These pinned model classes inherit Object.equals (reference equality).
+    # Used for Quality, VideoUri, Document and VideoPlayer, never MessageObject.
     return a is not None and b is not None and a.equals(b)
 
 
@@ -178,16 +178,21 @@ def directories():
         path = str(directory.getAbsolutePath())
         if path != os.path.normpath(path) or not os.path.isabs(path):
             continue
-        for root, anchor in roots:
-            if path == root or path.startswith(root + "/"):
-                # Permit the OS's alias of the application root only.
-                if os.path.realpath(path) == os.path.normpath(os.path.join(
-                        os.path.realpath(anchor), os.path.relpath(path, anchor))):
-                    allowed.add(path)
-    return allowed
+        if private_directory(path, roots):
+            allowed.add(path)
+    return allowed, roots
 
 
-def direct_multicodec(player, choices):
+def private_directory(path, roots):
+    if not os.path.isabs(path) or path != os.path.normpath(path):
+        return False
+    return any((path == root or path.startswith(root + "/")) and
+               os.path.realpath(path) == os.path.join(os.path.realpath(anchor),
+                                                      os.path.relpath(path, anchor))
+               for root, anchor in roots)
+
+
+def direct_multicodec(player, choices, fresh_lookup):
     if not any(q.uris.size() > 1 for q in choices):
         return False
     # makeManifest returns null when the entire list lacks manifests. Otherwise
@@ -200,7 +205,9 @@ def direct_multicodec(player, choices):
         selector = field.get(player)
         return selector is not None and selector.getCurrentMappedTrackInfo() is None
     except Exception:
-        return False
+        # At the paired viewer D6/D5 call site the freshly constructed player
+        # owns a new DefaultTrackSelector. Its first source has not been set.
+        return fresh_lookup
 
 
 def cached_rank(q, media, account, folders, direct_multi, skips):
@@ -211,7 +218,10 @@ def cached_rank(q, media, account, folders, direct_multi, skips):
         skips["uri"] += 1
         return None
     u = q.getDownloadUri()
-    if (not any(same(u, member) for member in q.uris) or u.currentAccount != account or u.fileVideoOffset
+    if u is not None and u.currentAccount != account:
+        skips["account"] += 1
+        return None
+    if (not any(same(u, member) for member in q.uris) or u.fileVideoOffset
             or u.uri is None or str(u.uri.getScheme()) != "file" or u.uri.getAuthority()
             or u.uri.getQuery() is not None or u.uri.getFragment() is not None):
         skips["uri"] += 1
@@ -233,16 +243,17 @@ def cached_rank(q, media, account, folders, direct_multi, skips):
         return None
     path = str(u.uri.getPath())
     parent, name = os.path.split(path)
-    if parent not in folders:
+    native_dirs, roots = folders
+    if parent not in native_dirs and not private_directory(parent, roots):
         skips["folder"] += 1
         return None
     key = str(jclass(M + "FileLoader").getAttachFileName(doc))
     prefix = f"{doc.dc_id}_{doc.id}"
     extensions = (".mp4", ".m4v", ".webm", ".mkv", ".mov")
-    if not name.lower().endswith(extensions):
+    if not name.lower().endswith(extensions) and not (name == key == prefix):
         skips["extension"] += 1
         return None
-    if name != key or os.path.splitext(name)[0] != prefix:
+    if parent not in native_dirs or name != key or os.path.splitext(name)[0] != prefix:
         loader = jclass(M + "FileLoader")
         try:
             db = loader.getInstance(account).getFileDatabase()
@@ -260,10 +271,14 @@ def cached_rank(q, media, account, folders, direct_multi, skips):
 
 
 class _Frame:
-    def __init__(self, viewer, choices, msg):
+    def __init__(self, viewer, choices, msg, capture):
         self.viewer = viewer
         self.identities = jclass("java.util.IdentityHashMap")()
         self.identities.put(choices, choices)
+        self.entry_player = viewer.getVideoPlayer() if capture else None
+        self.lookup_player = None
+        if msg is not None:
+            self.identities.put(msg, msg)
         self.msg = msg
         self.saved = None
         self.ready = False
@@ -284,16 +299,17 @@ class _Viewer(MethodHook):
         try:
             args = param.args
             long_form = len(args) == len(LONG)
-            if (args[0] is None or args[3] or args[5 if long_form else 4]
+            if (args[0] is None or args[1] is not None or args[3] or args[5 if long_form else 4]
                     or (long_form and (args[4] is not None or args[6] != 0))):
                 p.skips["mode"] += 1
                 return
             viewer = param.thisObject
             msg = viewer.getCurrentMessageObject() if p.capture is None else None
             if p.capture is not None or msg is not None:
-                stack[-1] = _Frame(viewer, args[0], msg)
+                stack[-1] = _Frame(viewer, args[0], msg, p.capture is not None)
         except Exception:
             p.errors += 1
+            p.skips["viewer-api"] += 1
 
     def after_hooked_method(self, param):
         p = self.owner
@@ -314,6 +330,7 @@ class _Saved(MethodHook):
         p = self.owner
         if p.capture is not self:
             return
+        p.lookups += 1
         stack = p.frames.get(thread_id())
         if stack and stack[-1] is not None:
             frame = stack[-1]
@@ -322,10 +339,19 @@ class _Saved(MethodHook):
             try:
                 choices, msg = param.args
                 if frame.msg is None and msg is not None and frame.identities.containsKey(choices):
+                    player = frame.viewer.getVideoPlayer()
+                    if player is None or same(player, frame.entry_player):
+                        p.skips["reused"] += 1
+                        return
+                    frame.lookup_player = player
+                    frame.identities.put(msg, msg)
                     frame.msg = msg
                     stack[-1] = frame
+                else:
+                    p.skips["lookup"] += 1
             except Exception:
                 p.errors += 1
+                p.skips["lookup-api"] += 1
 
     def after_hooked_method(self, param):
         p = self.owner
@@ -337,14 +363,17 @@ class _Saved(MethodHook):
             stack[-1] = None
             try:
                 choices, msg = param.args
-                if (not frame.ready and not param.hasThrowable() and same(frame.msg, msg)
+                if (not frame.ready and not param.hasThrowable() and frame.identities.containsKey(msg)
                         and frame.identities.containsKey(choices)):
                     frame.saved = param.getResult()
                     frame.ready = True
                     stack[-1] = frame
                     p.captures += 1
+                else:
+                    p.skips["lookup"] += 1
             except Exception:
                 p.errors += 1
+                p.skips["lookup-api"] += 1
 
 
 class _Prepare(MethodHook):
@@ -357,6 +386,7 @@ class _Prepare(MethodHook):
         self.entries += 1
         if p.callback is not self:
             return
+        stage = "prepare-api"
         try:
             stack = p.frames.get(thread_id())
             frame = stack[-1] if stack else None
@@ -379,23 +409,29 @@ class _Prepare(MethodHook):
                 p.skips["context"] += 1
                 return
             if p.capture is None:
-                matched = same(msg, viewer.getCurrentMessageObject())
+                matched = frame.identities.containsKey(viewer.getCurrentMessageObject())
             else:
-                matched = frame.ready and ((native is None and frame.saved is None)
-                                           or same(native, frame.saved))
+                matched = (frame.ready and same(player, frame.lookup_player)
+                           and ((native is None and frame.saved is None) or same(native, frame.saved)))
             if not matched:
                 p.skips["context"] += 1
                 return
-            if choices.size() < 2 or player.player is not None:
+            try:
+                prepared = player.isPlayerPrepared()  # Native predicate for player != null.
+            except AttributeError:
+                prepared = player.player is not None
+            if choices.size() < 2 or prepared:
                 p.skips["startup"] += 1
                 return
+            stage = "media-api"
             media = allowed_media(msg)
             if media is None:
                 p.skips["media"] += 1
                 return
             p.calls += 1
+            stage = "file-api"
             folders = directories()
-            direct_multi = direct_multicodec(player, choices)
+            direct_multi = direct_multicodec(player, choices, frame.ready)
             best, best_rank = None, None
             for q in choices:
                 try:
@@ -417,6 +453,7 @@ class _Prepare(MethodHook):
                 p.changed += 1
         except Exception:
             p.errors += 1
+            p.skips[stage] += 1
 
 
 # (label, lookup arguments). The menu and lower player controls are optional.
@@ -503,7 +540,7 @@ class _PlaybackProbe:
 class CachedFullscreenQuality(BasePlugin):
     probe = None
     scope = callback = capture = None
-    captures = 0
+    lookups = captures = 0
     calls = complete = changed = errors = 0
     load_stage, load_error = "not-loaded", ""
 
@@ -519,7 +556,7 @@ class CachedFullscreenQuality(BasePlugin):
         if self.callback is not None or self.probe is not None:
             return
         self.calls = self.complete = self.changed = self.errors = 0
-        self.captures = 0
+        self.lookups = self.captures = 0
         self.frames, self.skips, self.handles = {}, Counter(), []
         if self.get_setting("playback_probe", False):
             self.probe = _PlaybackProbe()
@@ -613,6 +650,22 @@ class CachedFullscreenQuality(BasePlugin):
                             "D6 raw calls · correlated capture off"))
         return rows
 
+    def _selection_rows(self, zh):
+        # Open from the same main row before and after playback.
+        if self.probe is not None:
+            return self._live_probe_rows(zh)
+        state = self.load_stage
+        path = ("D6" if self.capture is not None else "D3") if self.callback else "—"
+        labels = ("查看器", "起播", "查档", "捕获", "检查", "完整", "改选", "错误") if zh else (
+            "Viewer", "Prepare", "Lookup", "Captured", "Checked", "Complete", "Changed", "Errors")
+        values = (self.ui_calls, self.entries, self.lookups, self.captures, self.calls,
+                  self.complete, self.changed, self.errors)
+        rows = [Divider(text=f"{state} · {path}")]
+        for i in range(0, len(labels), 2):
+            rows.append(Divider(text=" · ".join(f"{k} {v}" for k, v in
+                                                zip(labels[i:i+2], values[i:i+2]))))
+        return rows + self._skip_rows(zh)
+
     def create_settings(self):
         zh = str(jclass("java.util.Locale").getDefault().getLanguage()) == "zh"
         toggle = Switch(key="playback_probe", default=False, on_change=self._change_probe,
@@ -633,18 +686,24 @@ class CachedFullscreenQuality(BasePlugin):
             label = "Prefer complete cache on fullscreen open"
             detail = (f"{state} · Viewer {self.ui_calls} · Prepare {self.entries} · Checked {self.calls}"
                       f" · Complete {self.complete} · Changed {self.changed} · Errors {self.errors}")
-        reasons = {"document": "文档不匹配", "dimensions": "分辨率不匹配", "extension": "非成品格式",
-                   "uri": "非可信本地资源", "mode": "预览或非普通入口", "throw": "原生异常", "off": "已禁用",
-                   "scope": "无查看器上下文", "context": "对象不匹配", "startup": "非多档首次起播",
-                   "media": "消息或保护状态", "folder": "非可信目录", "mapping": "文档映射不符",
-                   "length": "类型或长度不符", "missing": "文件不可用", "empty": "无完整候选",
-                   "selected": "原生已选", "codec": "多编码来源未核实"}
         rows = [Switch(key="enabled", text=label, subtext=state, default=True), Divider(text=detail), toggle]
+        rows.append(Text(text="查看本次选择计数" if zh else "Show current selection counts",
+                         create_sub_fragment=lambda: self._selection_rows(zh)))
         rows.append(Divider(text=f"v{__version__} · " + ("只读接口诊断" if zh else "Read-only API diagnostics")))
         path = ("D6" if self.capture is not None else "D3") if active else "—"
         rows.append(Divider(text=(f"路径 {path} · D6 捕获 {self.captures}" if zh else
                                   f"Path {path} · D6 captures {self.captures}")))
         rows.extend(Divider(text=row) for row in diagnostics(self.load_stage, self.load_error))
-        for key, count in sorted(getattr(self, "skips", {}).items()):
-            rows.append(Divider(text=f"{reasons[key] if zh else key} {count}"))
-        return rows
+        return rows + self._skip_rows(zh)
+
+    def _skip_rows(self, zh):
+        reasons = {"account": "资源账号不符", "viewer-api": "查看器接口异常", "lookup-api": "查档接口异常",
+                   "prepare-api": "起播接口异常", "media-api": "消息检查异常", "file-api": "缓存检查异常",
+                   "document": "文档不匹配", "dimensions": "分辨率不匹配", "extension": "非成品格式",
+                   "uri": "非可信本地资源", "mode": "预览或非普通入口", "throw": "原生异常", "off": "已禁用",
+                   "scope": "无查看器上下文", "context": "对象不匹配", "startup": "非多档首次起播",
+                   "media": "消息或保护状态", "folder": "非可信目录", "mapping": "文档映射不符",
+                   "length": "类型或长度不符", "missing": "文件不可用", "empty": "无完整候选",
+                   "selected": "原生已选", "lookup": "查档不匹配", "reused": "播放器未新建", "codec": "多编码来源未核实"}
+        return [Divider(text=f"{reasons[key] if zh else key} {count}")
+                for key, count in sorted(getattr(self, "skips", {}).items())]
