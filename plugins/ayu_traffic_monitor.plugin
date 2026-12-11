@@ -1,0 +1,868 @@
+"""In-app traffic and native file transfer monitor for AyuGram Full."""
+from collections import OrderedDict
+from dataclasses import dataclass
+import re
+from threading import RLock
+from time import monotonic, strftime
+
+from android_utils import OnClickListener, OnLongClickListener, run_on_ui_thread
+from base_plugin import BasePlugin, MethodHook
+from java import jclass
+from ui.settings import Switch, Text
+
+__id__ = "ayu_traffic_monitor"
+__name__ = "网络传输监视 · Traffic Monitor"
+__description__ = "应用内悬浮球查看下载、上传及未识别的流量波动 / See live file transfers and traffic spikes in-app."
+__version__ = "0.1.0"
+__author__ = "ayugram-plugins contributors"
+__category__ = ["tools"]
+
+M = "org.telegram.messenger."
+T = "org.telegram.tgnet."
+VIEWER = "org.telegram.ui.PhotoViewer"
+LAUNCH = "org.telegram.ui.LaunchActivity"
+LOAD = M + "FileLoadOperation"
+IMAGE = M + "ImageLoader"
+NOTIFICATIONS = M + "NotificationCenter"
+FLOATING = "show_floating_monitor"
+RETENTION = 300
+ACTIVE_FOR = 3
+SPIKE_MIN = 32 * 1024
+
+EXTENSIONS = {
+    **dict.fromkeys(("mp4", "mkv", "mov", "webm", "avi", "m4v"), "video"),
+    **dict.fromkeys(("jpg", "jpeg", "png", "webp", "gif", "heic", "avif", "tgs"), "image"),
+    **dict.fromkeys(("mp3", "m4a", "ogg", "opus", "wav", "aac", "flac"), "audio"),
+    "m3u8": "manifest",
+}
+
+
+def language():
+    try:
+        locale = jclass(M + "LocaleController").getInstance().getCurrentLocale()
+        return str(locale.getLanguage()) == "zh"
+    except Exception:
+        return False
+
+
+def local_name(value):
+    """Only show a filename, with no directory, URL or control characters."""
+    name = str(value or "")
+    if "://" in name or name.startswith("//"):
+        return ""
+    name = re.sub(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "", name)
+    return name.replace("\\", "/").rsplit("/", 1)[-1].strip()[:100]
+
+
+def file_kind(name):
+    return EXTENSIONS.get(name.rpartition(".")[2].lower(), "file")
+
+
+def task_key(direction, account, native_name):
+    return direction, account, hash(str(native_name))
+
+
+def message_tag(msg):
+    return hash((int(msg.currentAccount), int(msg.getDialogId()), int(msg.getId())))
+
+
+def size_text(size):
+    amount = float(size)
+    for units in ("B", "KiB", "MiB", "GiB"):
+        if amount < 1024 or units == "GiB":
+            precision = 0 if units == "B" or amount >= 100 else 1
+            return f"{amount:.{precision}f} {units}"
+        amount /= 1024
+
+
+@dataclass(frozen=True)
+class FileInfo:
+    kind: str
+    name: str = ""
+    rendition: str = ""
+    height: int = 0
+    message: int | None = None
+
+
+@dataclass
+class Transfer:
+    number: int
+    direction: str
+    info: FileInfo
+    seen: float
+    stamp: str
+    total: int = 0
+    progress: int | None = None
+    transferred: int = 0
+    sample: int = 0
+    rate: int = 0
+    preload: bool = False
+    done: str = ""
+
+    def active(self, now):
+        return not self.done and now - self.seen < ACTIVE_FOR
+
+
+@dataclass
+class Spike:
+    direction: str
+    stamp: str
+    rate: int
+    seen: float
+
+
+class TrafficBook:
+    def __init__(self):
+        self.lock = RLock()
+        self.files = OrderedDict()
+        self.tokens = OrderedDict()
+        self.spikes = []
+        self.last_file = {"down": float("-inf"), "up": float("-inf")}
+        self.sequence = 0
+        self.uid_sample = None
+        self.pending_spikes = []
+
+    def _row(self, key, info, now):
+        row = self.files.get(key)
+        if row is None or row.done:
+            self.sequence += 1
+            row = self.files[key] = Transfer(self.sequence, key[0], info(), now, strftime("%H:%M:%S"))
+        self.files.move_to_end(key)
+        if len(self.files) > 80:
+            self.files.popitem(last=False)
+        row.seen = now
+        row.stamp = strftime("%H:%M:%S")
+        return row
+
+    def payload(self, key, token, count, total, info, now, preload):
+        if token <= 0 or count <= 0:
+            return
+        with self.lock:
+            unique = (key[1], token)
+            if unique in self.tokens:
+                return
+            self.tokens[unique] = None
+            if len(self.tokens) > 8192:
+                self.tokens.popitem(last=False)
+            row = self._row(key, info, now)
+            row.total = total or row.total
+            row.transferred += count
+            row.sample += count
+            row.preload = preload
+            self.last_file[key[0]] = now
+
+    def cumulative(self, key, amount, total, info, now):
+        if amount <= 0:
+            return
+        with self.lock:
+            row = self.files.get(key)
+            previous = row.progress if row is not None and not row.done else None
+            if previous is not None and amount < previous:
+                row.done = "ended"
+                previous = None
+            if previous == amount:
+                return
+            row = self._row(key, info, now)
+            row.progress, row.total = amount, total
+            # HTTP reads from zero. The first upload ACK can include a resumed prefix.
+            baseline = previous if previous is not None else (0 if key[0] == "down" else amount)
+            count = amount - baseline
+            row.transferred += count
+            row.sample += count
+            self.last_file[key[0]] = now
+
+    def progress(self, key, amount, total):
+        with self.lock:
+            row = self.files.get(key)
+            if row is not None and not row.done and not row.info.kind.startswith("http_"):
+                row.progress = amount
+                row.total = total or row.total
+
+    def finish(self, key, state, total=0):
+        with self.lock:
+            row = self.files.get(key)
+            if row is not None:
+                row.done = state
+                if state == "done" and (total or row.total):
+                    row.progress = row.total = total or row.total
+
+    def clear(self):
+        with self.lock:
+            self.files.clear()
+            self.spikes.clear()
+            self.pending_spikes.clear()
+            self.last_file = {"down": float("-inf"), "up": float("-inf")}
+            self.uid_sample = None
+
+    def reset_rates(self):
+        with self.lock:
+            self.uid_sample = None
+            self.pending_spikes.clear()
+            for row in self.files.values():
+                row.sample = row.rate = 0
+
+    def snapshot(self, now, uid):
+        with self.lock:
+            previous, self.uid_sample = self.uid_sample, (now, uid)
+            interval = now - previous[0] if previous is not None else 0
+            if interval < 0.25:
+                self.uid_sample = previous or self.uid_sample
+            else:
+                for row in self.files.values():
+                    row.rate, row.sample = int(row.sample / interval), 0
+            rates = self._uid_rates(uid, previous, interval)
+            self._spikes(now, rates)
+            self.files = OrderedDict((k, r) for k, r in self.files.items() if now - r.seen <= RETENTION)
+            rows = [Transfer(**vars(r)) for r in reversed(self.files.values())]
+            return rates, rows, list(reversed(self.spikes))
+
+    @staticmethod
+    def _uid_rates(uid, previous, interval):
+        if uid is None:
+            return None
+        if previous is None or previous[1] is None or interval < 0.25:
+            return 0, 0
+        return tuple(max(0, int((current - old) / interval)) for current, old in zip(uid, previous[1]))
+
+    def _spikes(self, now, rates):
+        # Wait for the following sample, since the network counter and file events are asynchronous.
+        for direction, when, stamp, rate in self.pending_spikes:
+            if self.last_file[direction] < when - 2:
+                existing = next((s for s in reversed(self.spikes) if s.direction == direction), None)
+                if existing is not None and when - existing.seen < 4:
+                    self.spikes.remove(existing)
+                    rate = max(existing.rate, rate)
+                self.spikes.append(Spike(direction, stamp, rate, when))
+        self.spikes = [s for s in self.spikes if now - s.seen <= RETENTION][-12:]
+        self.pending_spikes = [] if rates is None else [
+            (direction, now, strftime("%H:%M:%S"), rate)
+            for direction, rate in zip(("down", "up"), rates) if rate >= SPIKE_MIN
+        ]
+
+
+def field(owner, name):
+    member = jclass(owner).getClass().getDeclaredField(name)
+    member.setAccessible(True)
+    return member
+
+
+class Callback(MethodHook):
+    def __init__(self, monitor, callback, after=False):
+        self.monitor = monitor
+        self.callback = callback
+        self.after = after
+
+    def _invoke(self, param):
+        if not self.monitor.active:
+            return
+        try:
+            self.callback(param)
+        except Exception:
+            self.monitor.observation_error = True
+
+    def before_hooked_method(self, param):
+        if not self.after:
+            self._invoke(param)
+
+    def after_hooked_method(self, param):
+        if self.after and not param.hasThrowable():
+            self._invoke(param)
+
+
+class NativeTransfers:
+    def __init__(self, monitor):
+        self.monitor = monitor
+        self.book = monitor.book
+        self.available = set()
+
+    def install(self):
+        self._try("download", self._install_download)
+        self._try("events", self._install_events)
+        self._try("http_image", lambda: self._install_http(True))
+        self._try("http_file", lambda: self._install_http(False))
+
+    def _try(self, source, install):
+        try:
+            install()
+            self.available.add(source)
+        except Exception:
+            pass
+
+    def _install_download(self):
+        request = LOAD + "$RequestInfo"
+        self.token = field(request, "requestToken")
+        self.responses = [field(request, key) for key in ("response", "responseWeb", "responseCdn")]
+        connection = jclass(T + "ConnectionsManager")
+        self.kinds = {int(getattr(connection, "FileType" + name)): kind for name, kind in
+                      (("Photo", "image"), ("Audio", "audio"), ("Video", "video"), ("File", "file"))}
+        self.msg_class = jclass(M + "MessageObject")
+        self.loader = jclass(M + "FileLoader")
+        self.monitor.install(LOAD, "processRequestResult", (request, T + "TLRPC$TL_error"),
+                             "boolean", self.download)
+
+    def _install_events(self):
+        center = jclass(NOTIFICATIONS)
+        self.current_account = field(NOTIFICATIONS, "currentAccount")
+        self.events = {int(getattr(center, name)): name for name in (
+            "fileLoadProgressChanged", "fileLoaded", "fileLoadFailed", "fileUploadProgressChanged",
+            "fileUploaded", "fileUploadFailed", "httpFileDidLoad", "httpFileDidFailedLoad")}
+        self.monitor.install(NOTIFICATIONS, "postNotificationName", ("int", "[Ljava.lang.Object;"),
+                             "void", self.event)
+
+    def _install_http(self, image):
+        owner = IMAGE + ("$HttpImageTask" if image else "$HttpFileTask")
+        cache = field(owner, "cacheImage") if image else None
+        context = IMAGE + "$CacheImage" if image else owner
+        account, url = field(context, "currentAccount"), field(context, "url")
+
+        def report(param):
+            native = cache.get(param.thisObject) if image else param.thisObject
+            key = task_key("down", account.getInt(native), url.get(native))
+            done, total = map(int, param.args)
+            self.book.cumulative(key, done, total, lambda: FileInfo("http_image" if image else "http_file"),
+                                 monotonic())
+
+        self.monitor.install(owner, "reportProgress", ("long", "long"), "void", report)
+
+    def download(self, param):
+        request, error = param.args
+        if request is None or error is not None:
+            return
+        token = self.token.getInt(request)
+        if token <= 0:
+            return
+        for member in self.responses:
+            response = member.get(request)
+            if response is not None:
+                break
+        else:
+            return
+        count = int(response.bytes.limit()) if response.bytes is not None else 0
+        if count <= 0:
+            return
+        operation = param.thisObject
+        name = str(operation.getFileName() or "")
+        account = int(operation.currentAccount)
+        if name:
+            key = task_key("down", account, name)
+        else:
+            key = task_key("down", account, jclass("java.lang.System").identityHashCode(operation))
+        self.book.payload(key, token, count, int(operation.totalBytesCount),
+                          lambda: self.metadata(operation, name), monotonic(),
+                          bool(operation.isPreloadVideoOperation()))
+
+    def metadata(self, operation, name):
+        kind = self.kinds.get(int(operation.getCurrentType()), "file")
+        suffix_kind = file_kind(name)
+        if kind == "file" and suffix_kind != "file":
+            kind = suffix_kind
+        parent = operation.parentObject
+        if not isinstance(parent, self.msg_class):
+            return FileInfo(kind)
+        try:
+            raw = parent.messageOwner
+            tag = message_tag(parent)
+            if raw is None or raw.media is None or raw.media.document is None:
+                return FileInfo(kind, message=tag)
+            media = raw.media
+            candidates = [(media.document, "original")]
+            candidates.extend((media.alt_documents.get(i), "alternate")
+                              for i in range(min(32, media.alt_documents.size())))
+            protected = raw.noforwards or getattr(raw, "ayuNoforwards", False) or parent.isSecretMedia()
+            for doc, rendition in candidates:
+                if doc is None or str(self.loader.getAttachFileName(doc)) != name:
+                    continue
+                if str(doc.mime_type or "") == "application/x-mpegurl":
+                    return FileInfo("manifest", message=tag)
+                height = 0
+                filename = ""
+                for attribute in doc.attributes:
+                    type_name = str(attribute.getClass().getSimpleName())
+                    if type_name == "TL_documentAttributeVideo":
+                        height = min(int(attribute.w), int(attribute.h))
+                    elif type_name == "TL_documentAttributeFilename" and not protected:
+                        filename = local_name(attribute.file_name)
+                return FileInfo(kind, filename, rendition if kind == "video" else "", height, tag)
+            return FileInfo(kind, message=tag)
+        except Exception:
+            return FileInfo(kind)
+
+    def event(self, param):
+        event, args = param.args
+        name = self.events.get(int(event))
+        if name is None or not args or not args[0]:
+            return
+        raw = args[0]
+        account = self.current_account.getInt(param.thisObject)
+        uploading = name.startswith("fileUpload")
+        key = task_key("up" if uploading else "down", account, raw)
+        if name == "fileUploadProgressChanged" and len(args) >= 4:
+            filename = "" if bool(args[3]) else local_name(raw)
+            self.book.cumulative(key, int(args[1]), int(args[2]),
+                                 lambda: FileInfo(file_kind(filename), filename), monotonic())
+        elif name == "fileLoadProgressChanged" and len(args) >= 3:
+            self.book.progress(key, int(args[1]), int(args[2]))
+        elif name == "fileUploaded" and len(args) >= 6:
+            self.book.finish(key, "done", int(args[5]))
+        elif name in ("fileLoaded", "httpFileDidLoad"):
+            self.book.finish(key, "done")
+        elif name in ("fileLoadFailed", "fileUploadFailed", "httpFileDidFailedLoad"):
+            self.book.finish(key, "ended")
+
+
+class FloatingMonitor:
+    def __init__(self, monitor):
+        self.monitor = monitor
+        self.zh = language()
+        self.host = None
+        self.ball = self.panel = None
+        self.left = self.open = self.show_spikes = False
+        self.item_views = []
+        self.current = (None, [], [])
+        self.message = None
+
+    def t(self, zh, en):
+        return zh if self.zh else en
+
+    def detach(self):
+        if self.host is not None:
+            for view in (self.ball, self.panel):
+                if view is not None and view.getParent() is not None:
+                    self.host.removeView(view)
+        self.host = self.ball = self.panel = None
+        self.item_views.clear()
+        self.context = self.scroll = self.items = None
+        self.summary = self.files_tab = self.spikes_tab = self.note = None
+
+    def _host(self, activity):
+        self.message = None
+        config = jclass(M + "SharedConfig")
+        if config.isWaitingForPasscodeEnter or config.appLocked:
+            return None
+        viewer_class = jclass(VIEWER)
+        try:
+            if viewer_class.hasInstance():
+                viewer = viewer_class.getInstance()
+                if viewer.isVisible():
+                    if not hasattr(self, "viewer_container"):
+                        self.viewer_container = field(VIEWER, "containerView")
+                    container = self.viewer_container.get(viewer)
+                    if container is not None and container.isAttachedToWindow():
+                        try:
+                            msg = viewer.getCurrentMessageObject()
+                            if msg is not None:
+                                self.message = message_tag(msg)
+                        except AttributeError:
+                            pass
+                        return container
+        except Exception:
+            self.monitor.observation_error = True
+        decor = activity.getWindow().getDecorView()
+        return decor if decor.isAttachedToWindow() else None
+
+    def update(self, activity, now, snapshot):
+        self.current = snapshot
+        host = self._host(activity) if self.open or self.monitor.floating else None
+        if self.host is not None and not self.host.equals(host):
+            self.detach()
+        if host is None:
+            return
+        if self.host is None:
+            self.host = host
+            self.context = host.getContext()
+            self.density = float(self.context.getResources().getDisplayMetrics().density)
+            theme = jclass("org.telegram.ui.ActionBar.Theme")
+            self.colors = [theme.getColor(getattr(theme, "key_" + key)) for key in (
+                "dialogBackground", "dialogTextBlack", "dialogTextGray2", "dialogButton")]
+        if self.open:
+            self._show_panel(now)
+        elif self.monitor.floating:
+            self._show_ball(now)
+
+    def _dp(self, value):
+        return round(self.density * value)
+
+    def _background(self, color, radius):
+        shape = jclass("android.graphics.drawable.GradientDrawable")()
+        shape.setColor(color)
+        shape.setCornerRadius(float(self._dp(radius)))
+        return shape
+
+    def _text(self, size, color, bold=False):
+        view = jclass("android.widget.TextView")(self.context)
+        view.setTextSize(float(size))
+        view.setTextColor(color)
+        if bold:
+            view.setTypeface(view.getTypeface(), 1)
+        return view
+
+    def _layout(self, width, height, panel=False):
+        gravity = 17 if panel else (3 if self.left else 5) | 16
+        params = jclass("android.widget.FrameLayout$LayoutParams")(width, height, gravity)
+        params.leftMargin = params.rightMargin = self._dp(12)
+        return params
+
+    def _switch_side(self, view):
+        self.left = not self.left
+        view.setLayoutParams(self._layout(-2, self._dp(44)))
+        return True
+
+    def _toggle_panel(self, visible):
+        self.open = visible
+        self.monitor.redraw()
+
+    def _show_ball(self, now):
+        if self.panel is not None:
+            self.panel.setVisibility(8)
+        if self.ball is None:
+            self.ball = self._text(13, self.colors[3], True)
+            self.ball.setPadding(self._dp(13), 0, self._dp(13), 0)
+            self.ball.setGravity(17)
+            self.ball.setBackground(self._background(self.colors[0], 24))
+            self.ball.setElevation(float(self._dp(6)))
+            self.ball.setContentDescription(self.t("打开网络传输面板", "Open traffic monitor"))
+            self.ball.setOnClickListener(OnClickListener(lambda _: self._toggle_panel(True)))
+            self.ball.setOnLongClickListener(OnLongClickListener(self._switch_side))
+            self.host.addView(self.ball, self._layout(-2, self._dp(44)))
+        self.ball.setVisibility(0)
+        rates, rows, _ = self.current
+        down = sum(row.direction == "down" and row.active(now) for row in rows)
+        up = sum(row.direction == "up" and row.active(now) for row in rows)
+        if down or up:
+            label = f"↓ {down}   ↑ {up}"
+        elif rates and max(rates) >= SPIKE_MIN:
+            label = "↕ " + size_text(max(rates)) + "/s"
+        else:
+            label = self.t("↕  网络", "↕  Traffic")
+        self._set_text(self.ball, label)
+
+    def _button(self, parent, label, callback):
+        view = self._text(13, self.colors[3], True)
+        view.setText(label)
+        view.setGravity(17)
+        view.setPadding(self._dp(9), 0, self._dp(9), 0)
+        view.setMinHeight(self._dp(40))
+        view.setOnClickListener(OnClickListener(lambda _: callback()))
+        parent.addView(view)
+        return view
+
+    def _select_tab(self, spikes):
+        self.show_spikes = spikes
+        self.scroll.scrollTo(0, 0)
+        self.monitor.redraw()
+
+    def _clear(self):
+        self.monitor.book.clear()
+        self.current = (self.current[0], [], [])
+        self.monitor.redraw()
+
+    def _make_panel(self):
+        Linear = jclass("android.widget.LinearLayout")
+        panel = Linear(self.context)
+        panel.setOrientation(1)
+        panel.setPadding(self._dp(14), self._dp(7), self._dp(14), self._dp(8))
+        panel.setBackground(self._background(self.colors[0], 18))
+        panel.setElevation(float(self._dp(12)))
+        panel.setClickable(True)
+        header = Linear(self.context)
+        header.setGravity(16)
+        title = self._text(17, self.colors[1], True)
+        title.setText(self.t("网络传输", "Traffic monitor"))
+        header.addView(title, Linear.LayoutParams(0, -2, 1.0))
+        self._button(header, self.t("清空", "Clear"), self._clear)
+        self._button(header, self.t("收起", "Close"), lambda: self._toggle_panel(False))
+        panel.addView(header)
+        self.summary = self._text(14, self.colors[1], True)
+        self.summary.setPadding(self._dp(10), self._dp(7), self._dp(10), self._dp(7))
+        theme = jclass("org.telegram.ui.ActionBar.Theme")
+        self.summary.setBackground(self._background(theme.getColor(theme.key_dialogBackgroundGray), 10))
+        panel.addView(self.summary, Linear.LayoutParams(-1, -2))
+        controls = Linear(self.context)
+        self.files_tab = self._button(controls, "", lambda: self._select_tab(False))
+        self.spikes_tab = self._button(controls, "", lambda: self._select_tab(True))
+        self.files_tab.setSelected(not self.show_spikes)
+        self.spikes_tab.setSelected(self.show_spikes)
+        panel.addView(controls)
+        self.scroll = jclass("android.widget.ScrollView")(self.context)
+        self.items = Linear(self.context)
+        self.items.setOrientation(1)
+        self.scroll.addView(self.items)
+        panel.addView(self.scroll, Linear.LayoutParams(-1, 0, 1.0))
+        self.note = self._text(11, self.colors[2])
+        self.note.setPadding(0, self._dp(5), 0, 0)
+        panel.addView(self.note)
+        self.panel = panel
+
+    def _show_panel(self, now):
+        if self.ball is not None:
+            self.ball.setVisibility(8)
+        if self.panel is None:
+            self._make_panel()
+            self.host.addView(self.panel, self._panel_params())
+        else:
+            params = self._panel_params()
+            current = self.panel.getLayoutParams()
+            if current.width != params.width or current.height != params.height:
+                self.panel.setLayoutParams(params)
+        self.panel.setVisibility(0)
+        self._render(now)
+
+    def _panel_params(self):
+        width = self.host.getWidth() or self._dp(340)
+        height = self.host.getHeight() or self._dp(400)
+        return self._layout(min(self._dp(380), max(1, width - self._dp(24))),
+                            min(self._dp(430), max(1, height - self._dp(44))), panel=True)
+
+    @staticmethod
+    def _set_text(view, text):
+        if str(view.getText()) != text:
+            view.setText(text)
+
+    def _render(self, now):
+        rates, transfers, spikes = self.current
+        if rates is None:
+            summary = self.t("应用流量 · 系统计数不可用", "App traffic · Android counter unavailable")
+        else:
+            summary = self.t("应用流量", "App traffic") + f"   ↓ {size_text(rates[0])}/s   ↑ {size_text(rates[1])}/s"
+        self._set_text(self.summary, summary)
+        self._set_text(self.files_tab, self.t("文件", "Files") + f" {len(transfers)}")
+        self._set_text(self.spikes_tab, self.t("未归属", "Unattributed") + f" {len(spikes)}")
+        for button, selected in ((self.files_tab, not self.show_spikes), (self.spikes_tab, self.show_spikes)):
+            button.setSelected(selected)
+            button.setAlpha(1.0 if selected else 0.55)
+        if self.show_spikes:
+            content = [(f"{'↓' if s.direction == 'down' else '↑'} {size_text(s.rate)}/s",
+                        s.stamp + " · " + self.t("附近未观察到对应文件传输", "No matching file activity observed")) for s in spikes]
+            empty = self.t("最近 5 分钟暂无未归属的明显波动", "No unattributed spikes in the last 5 minutes")
+        else:
+            transfers.sort(key=lambda row: (row.active(now), row.seen), reverse=True)
+            content = [self._row_text(row, now) for row in transfers]
+            empty = self.t("最近 5 分钟暂无识别到的文件传输", "No file transfers observed in the last 5 minutes")
+        available = self.monitor.native.available
+        missing = [label for source, label in (("download", self.t("文件分片", "file downloads")),
+                                                ("events", self.t("上传/进度", "uploads/progress")),
+                                                ("http_image", self.t("网络图片", "web images")),
+                                                ("http_file", self.t("网络文件", "web files")))
+                   if source not in available]
+        if missing or self.monitor.observation_error:
+            note = self.t("部分观察入口不可用", "Some observation hooks are unavailable")
+            if missing:
+                note += " · " + " / ".join(missing)
+        else:
+            note = self.t("最近 5 分钟 · 应用总流量含协议开销", "Last 5 minutes · App total includes protocol overhead")
+        self._set_text(self.note, note)
+        self._render_rows(content or [(empty, "")])
+
+    def _row_text(self, row, now):
+        info = row.info
+        types = {
+            "video": ("视频", "Video"), "image": ("图片/缩略图", "Image/thumbnail"),
+            "audio": ("音频", "Audio"), "file": ("文件", "File"),
+            "manifest": ("画质清单", "Video manifest"),
+            "http_image": ("网络图片", "Web image"), "http_file": ("网络文件", "Web file"),
+        }
+        direction = "↓" if row.direction == "down" else "↑"
+        kind = self.t(*types[info.kind])
+        if info.rendition:
+            kind = self.t("原生视频", "Original video") if info.rendition == "original" else self.t("转码视频", "Transcoded video")
+        if info.height:
+            kind += f" {info.height}p"
+        title = f"{direction}  {kind}  ·  {info.name or '#' + str(row.number)}"
+        if row.done:
+            status = self.t("已完成", "Done") if row.done == "done" else self.t("已结束", "Ended")
+        elif row.active(now):
+            status = self.t("下载中", "Downloading") if row.direction == "down" else self.t("上传中", "Uploading")
+        else:
+            status = self.t("近期活动", "Recent activity")
+        details = [row.stamp, status]
+        if row.preload:
+            details.append(self.t("预读", "Preload"))
+        if info.message is not None and self.message == info.message:
+            details.append(self.t("当前消息", "Open message"))
+        if row.total:
+            progress = size_text(row.progress) + " / " if row.progress is not None else ""
+            details.append(progress + size_text(row.total))
+        if row.direction == "down" and not info.kind.startswith("http_"):
+            details.append(self.t("实收 ", "Received ") + size_text(row.transferred))
+        if row.rate and row.active(now):
+            details.append(size_text(row.rate) + "/s")
+        return title, "  ·  ".join(details)
+
+    def _render_rows(self, content):
+        Linear = jclass("android.widget.LinearLayout")
+        while len(self.item_views) < len(content):
+            row = Linear(self.context)
+            row.setOrientation(1)
+            row.setPadding(self._dp(4), self._dp(7), self._dp(4), self._dp(7))
+            title, detail = self._text(14, self.colors[1], True), self._text(12, self.colors[2])
+            title.setMaxLines(2)
+            title.setEllipsize(jclass("android.text.TextUtils$TruncateAt").END)
+            row.addView(title)
+            row.addView(detail)
+            self.items.addView(row, Linear.LayoutParams(-1, -2))
+            self.item_views.append((row, title, detail))
+        for (row, title, detail), (heading, text) in zip(self.item_views, content):
+            row.setVisibility(0)
+            self._set_text(title, heading)
+            self._set_text(detail, text)
+            detail.setVisibility(0 if text else 8)
+        for row, _, _ in self.item_views[len(content):]:
+            row.setVisibility(8)
+
+
+class Monitor:
+    def __init__(self, plugin):
+        self.plugin = plugin
+        self.active = True
+        self.observation_error = False
+        self.floating = bool(plugin.get_setting(FLOATING, True))
+        self.handles = []
+        self.activity = None
+        self.scheduled = False
+        self.book = TrafficBook()
+        self.native = NativeTransfers(self)
+        self.overlay = FloatingMonitor(self)
+
+    def install(self, owner, name, args, result, callback, after=False):
+        methods = [m for m in jclass(owner).getClass().getDeclaredMethods()
+                   if str(m.getName()) == name and not int(m.getModifiers()) & 8
+                   and str(m.getReturnType().getName()) == result
+                   and tuple(str(t.getName()) for t in m.getParameterTypes()) == args]
+        if len(methods) != 1:
+            raise LookupError(name)
+        member = methods[0]
+        member.setAccessible(True)
+        handle = self.plugin.hook_method(member, Callback(self, callback, after))
+        if handle is None:
+            raise RuntimeError(name)
+        self.handles.append(handle)
+
+    def start(self):
+        self.native.install()
+        for method, action in (("onResume", self.resume), ("onStop", self.stop)):
+            try:
+                self.install(LAUNCH, method, (), "void", lambda p, fn=action: fn(p.thisObject), after=True)
+            except Exception:
+                self.observation_error = True
+        run_on_ui_thread(self.bootstrap)
+
+    def bootstrap(self):
+        if not self.active:
+            return
+        try:
+            fragment = jclass(LAUNCH).getLastFragment()
+            activity = fragment.getParentActivity() if fragment is not None else None
+            if activity is not None and activity.getWindow().getDecorView().isAttachedToWindow():
+                self.resume(activity)
+        except Exception:
+            self.observation_error = True
+
+    def resume(self, activity):
+        self.activity = activity
+        self.book.reset_rates()
+        _, rows, spikes = self.overlay.current
+        self.overlay.current = (None, rows, spikes)
+        self.redraw()
+        self._schedule()
+
+    def stop(self, activity):
+        if self.activity is None or not self.activity.equals(activity):
+            return
+        self.activity = None
+        self.overlay.open = False
+        self.overlay.detach()
+
+    def _schedule(self):
+        if self.active and self.activity is not None and not self.scheduled:
+            self.scheduled = True
+            run_on_ui_thread(self.tick, 1000)
+
+    def tick(self):
+        self.scheduled = False
+        if not self.active or self.activity is None:
+            return
+        try:
+            now = monotonic()
+            snapshot = self.book.snapshot(now, self._uid_bytes())
+            self.overlay.update(self.activity, now, snapshot)
+        except Exception:
+            self.observation_error = True
+        self._schedule()
+
+    @staticmethod
+    def _uid_bytes():
+        try:
+            uid = jclass("android.os.Process").myUid()
+            stats = jclass("android.net.TrafficStats")
+            rx, tx = int(stats.getUidRxBytes(uid)), int(stats.getUidTxBytes(uid))
+            return (rx, tx) if min(rx, tx) >= 0 else None
+        except Exception:
+            return None
+
+    def redraw(self):
+        if self.active and self.activity is not None:
+            try:
+                self.overlay.update(self.activity, monotonic(), self.overlay.current)
+            except Exception:
+                self.observation_error = True
+
+    def show(self):
+        if self.active:
+            self.overlay.open = True
+            if self.activity is None:
+                self.bootstrap()
+            else:
+                self.redraw()
+
+    def set_floating(self, value):
+        if self.active:
+            self.floating = value
+            self.redraw()
+
+    def shutdown(self):
+        self.active = False
+        for handle in reversed(self.handles):
+            try:
+                self.plugin.unhook_method(handle)
+            except Exception:
+                pass
+        self.handles.clear()
+        self.book.clear()
+        run_on_ui_thread(self._release_ui)
+
+    def _release_ui(self):
+        self.activity = None
+        self.overlay.detach()
+        self.overlay.current = (None, [], [])
+
+
+class TrafficMonitorPlugin(BasePlugin):
+    monitor = None
+
+    def on_plugin_load(self):
+        if self.monitor is None:
+            self.monitor = Monitor(self)
+            self.monitor.start()
+
+    def on_plugin_unload(self):
+        if self.monitor is not None:
+            self.monitor.shutdown()
+            self.monitor = None
+
+    def create_settings(self):
+        zh = language()
+        return [
+            Switch(key=FLOATING, text="显示悬浮球" if zh else "Show floating monitor", default=True,
+                   on_change=self._floating_changed),
+            Text(text="查看网络传输" if zh else "View network transfers", accent=True, on_click=self._show),
+        ]
+
+    def _floating_changed(self, value):
+        monitor = self.monitor
+        if monitor is not None:
+            run_on_ui_thread(lambda: monitor.set_floating(bool(value)))
+
+    def _show(self, _view):
+        monitor = self.monitor
+        if monitor is not None:
+            run_on_ui_thread(monitor.show)

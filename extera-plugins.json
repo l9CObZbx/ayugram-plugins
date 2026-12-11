@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "AyuGram Plugins",
-  "description": "Independent media tools for AyuGram Android",
+  "description": "Independent plugins for AyuGram Android",
   "plugins": [
     {
       "id": "ayu_cache_first_playback",
@@ -15,6 +15,19 @@
       "file": "plugins/ayu_cache_first_playback.plugin",
       "sha256": "45be43941d4a34ca42be07f93f46d513f710b547f259cb83af45edcf1a1534fd",
       "size": 38395
+    },
+    {
+      "id": "ayu_traffic_monitor",
+      "name": "网络传输监视 · Traffic Monitor",
+      "description": "应用内悬浮球查看下载、上传及未识别的流量波动 / See live file transfers and traffic spikes in-app.",
+      "version": "0.1.0",
+      "author": "ayugram-plugins contributors",
+      "category": [
+        "tools"
+      ],
+      "file": "plugins/ayu_traffic_monitor.plugin",
+      "sha256": "7b4f48300844cfc4b2802bdedd21b120631314cd33da8881d59af7979080ba12",
+      "size": 35385
     },
     {
       "id": "ayu_batch_download",

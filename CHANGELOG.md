@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Traffic Monitor 0.1.0 — Android test preview / 安卓测试预览
+
+- Add an in-app traffic bubble with native download and upload details, app traffic rates, and a separate history of spikes without a matching file event.
+- 新增网络传输悬浮球，显示原生下载和上传详情、应用网速，以及没有匹配文件事件的波动记录。
+
 ## Cache First 0.1.7 — Android test preview / 安卓测试预览
 
 - Show the same native cache notice when a single-quality video starts from a verified complete local file. Keep native playback and downloads for these videos.

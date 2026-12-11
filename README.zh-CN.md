@@ -9,6 +9,7 @@
 | [Batch Download · 批量缓存](plugins/batch_download.plugin) | 聊天记录多选媒体，通过离线缓存图标调用原生缓存；点击即入队，轻提示数量和大小，可开启 Wi-Fi 限制。 |
 | [Media Organizer · 媒体整理](plugins/media_organizer.plugin) | 先按原消息／相册显示缩略图，再拖动、拆分或合并；通过原生选择器明确选择聊天或群话题，确认后发送，保留原消息。 |
 | [缓存优先播放 · Cache First](plugins/ayu_cache_first_playback.plugin) | 独立 v0.1.7，针对 AyuGram 20261104 Full。完整缓存直接播放，单档和多档视频都可显示本地播放提示。[说明](docs/cache-first-playback.md)。 |
+| [网络传输监视 · Traffic Monitor](plugins/ayu_traffic_monitor.plugin) | 点击应用内悬浮球查看下载、上传和最近未能归属到文件的流量波动。[说明](docs/traffic-monitor.md)。 |
 
 **需要支持 Python 插件的 AyuGram Full，Lite 不支持。** 官方 2026-11-04 Full 版基于 exteraGram 13.1.1。这里是测试预览，不代表手机上已经验证。不是 AyuGram、exteraGram 或 Telegram 官方项目。
 

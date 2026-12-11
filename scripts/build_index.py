@@ -57,7 +57,8 @@ def main():
     parser.add_argument("--release", help="Require all plugin versions to equal this v-prefixed tag.")
     args = parser.parse_args()
     paths = sorted((ROOT / "plugins").glob("*.plugin"))
-    names = {"batch_download.plugin", "media_organizer.plugin", "ayu_cache_first_playback.plugin"}
+    names = {"batch_download.plugin", "media_organizer.plugin", "ayu_cache_first_playback.plugin",
+             "ayu_traffic_monitor.plugin"}
     if {p.name for p in paths} != names:
         parser.error(f"expected exactly {', '.join(sorted(names))}")
     entries = [metadata(p) for p in paths]
@@ -66,7 +67,7 @@ def main():
     if args.release and {f"v{p['version']}" for p in entries} != {args.release}:
         parser.error("tag does not match all plugin versions")
     content = json.dumps({"schema": 1, "name": "AyuGram Plugins",
-                          "description": "Independent media tools for AyuGram Android",
+                          "description": "Independent plugins for AyuGram Android",
                           "plugins": entries}, ensure_ascii=False, indent=2) + "\n"
     target = ROOT / "extera-plugins.json"
     if args.check:
