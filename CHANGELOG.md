@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## 0.1.15 — Passive playback diagnostics / 只读起播诊断
+
+- Optional in-memory counters compare native fullscreen startup with a manual quality change. Diagnostic mode pauses automatic cache selection and does not inspect media.
+- 这不是自动选档修复。20261104 Full 真机待测；其余两个插件仅同步版本号。
+
 ## 0.1.14 — Fullscreen cache selection / 全屏缓存选档
 
 - Android test preview. When the viewer message getter is absent, bind the native saved-quality lookup to its scoped startup call. Settings show the active path and capture count.

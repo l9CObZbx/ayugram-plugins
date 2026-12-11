@@ -11,7 +11,7 @@ __id__ = "ayu_cached_fullscreen_quality"
 __name__ = "Cached fullscreen quality · 全屏缓存画质"
 __description__ = "Experimental: prefer the highest complete local video quality / 实验功能：首次播放优先最高完整缓存画质"
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.14"
+__version__ = "0.1.15"
 __category__ = ["media"]
 
 M = "org.telegram.messenger."
@@ -24,13 +24,13 @@ AL = "java.util.ArrayList"
 MSG = M + "MessageObject"
 
 
-def signature(owner, name, args, result, static):
+def signature(owner, name, args, result, static, access=1):
     for method in jclass(owner).getClass().getDeclaredMethods():
         if (str(method.getName()) == name
                 and tuple(str(x.getName()) for x in method.getParameterTypes()) == args
                 and str(method.getReturnType().getName()) == result
                 and bool(method.getModifiers() & 8) == static
-                and method.getModifiers() & 1):
+                and method.getModifiers() & access):
             return method
     raise LookupError(name)
 
@@ -419,7 +419,89 @@ class _Prepare(MethodHook):
             p.errors += 1
 
 
+# (label, lookup arguments). The menu and lower player controls are optional.
+# V5/V7 use the same unique private descriptors as the normal viewer hooks.
+STRING = "java.lang.String"
+LIVE_METHODS = (
+    ("Menu", (V, "chooseQuality", ("int",), "void", False, 2)),
+    ("Set", (P, "setSelectedQuality", ("int",), "void", False)),
+    ("D5", PROBES[-2][1:]),
+    ("D6", PROBES[-1][1:]),
+    ("U2", (P, "preparePlayer", (URI, STRING), "void", False)),
+    ("U4", (P, "preparePlayer", (URI, STRING, "int", "long"), "void", False)),
+    ("Make", (P, "ensurePlayerCreated", (), "void", False, 2)),
+    ("Src", (P, "mediaSourceFromUri", (URI, "long", STRING, "boolean"),
+             "androidx.media3.exoplayer.source.MediaSource", False, 2)),
+)
+
+
+class _Count(MethodHook):
+    def __init__(self, session, label):
+        self.session = session
+        self.label = label
+        self.before = self.after = 0
+
+    def before_hooked_method(self, param):
+        session = self.session
+        if session.active:
+            if self.label in ("Menu", "Set") and session.prior is None:
+                session.prior = tuple(k for k, v in session.registered.items() if v.before)
+            self.before += 1
+
+    def after_hooked_method(self, param):
+        if self.session.active:
+            self.after += 1
+
+
+class _PlaybackProbe:
+    def __init__(self):
+        self.active = False
+        self.registered = {}
+        self.status = {}
+        self.prior = None
+
+    def install(self, plugin):
+        try:
+            views = {len(m.getParameterTypes()): m for m in viewer_methods()}
+        except Exception:
+            views = None
+        for label, descriptor in (("V5", None), ("V7", None), *LIVE_METHODS):
+            try:
+                if descriptor is None:
+                    if views is None:
+                        raise RuntimeError()
+                    method = views.get(int(label[1:]))
+                    if method is None:
+                        raise LookupError()
+                else:
+                    method = signature(*descriptor)
+            except LookupError:
+                self.status[label] = "—"
+                continue
+            except Exception:
+                self.status[label] = "?"
+                continue
+            counter = _Count(self, label)
+            try:
+                handle = plugin.hook_method(method, counter)
+                if handle is None:
+                    raise RuntimeError()
+            except Exception:
+                self.status[label] = "!"
+                continue
+            plugin.handles.append(handle)
+            self.registered[label] = counter
+        self.active = True
+
+    def cell(self, label):
+        counter = self.registered.get(label)
+        value = (f"{counter.before}/{counter.after}" if counter is not None
+                 else self.status.get(label, "?"))
+        return f"{label} {value}"
+
+
 class CachedFullscreenQuality(BasePlugin):
+    probe = None
     scope = callback = capture = None
     captures = 0
     calls = complete = changed = errors = 0
@@ -434,11 +516,18 @@ class CachedFullscreenQuality(BasePlugin):
         return self.callback.entries if self.callback is not None else 0
 
     def on_plugin_load(self):
-        if self.callback is not None:
+        if self.callback is not None or self.probe is not None:
             return
         self.calls = self.complete = self.changed = self.errors = 0
         self.captures = 0
         self.frames, self.skips, self.handles = {}, Counter(), []
+        if self.get_setting("playback_probe", False):
+            self.probe = _PlaybackProbe()
+            self.probe.install(self)
+            return
+        self._install_selection()
+
+    def _install_selection(self):
         self.load_stage, self.load_error = "D1", ""
         try:
             methods = viewer_methods()
@@ -483,7 +572,20 @@ class CachedFullscreenQuality(BasePlugin):
             self.load_error = type(exc).__name__
             self.on_plugin_unload()
 
+    def _change_probe(self, enabled):
+        if bool(enabled) == (self.probe is not None):
+            return
+        self.on_plugin_unload()
+        if enabled:
+            self.probe = _PlaybackProbe()
+            self.probe.install(self)
+        else:
+            self._install_selection()
+
     def on_plugin_unload(self):
+        if self.probe is not None:
+            self.probe.active = False
+            self.probe = None
         self.scope = self.callback = self.capture = None
         self.frames = {}
         for handle in reversed(getattr(self, "handles", ())):
@@ -495,6 +597,24 @@ class CachedFullscreenQuality(BasePlugin):
 
     def create_settings(self):
         zh = str(jclass("java.util.Locale").getDefault().getLanguage()) == "zh"
+        toggle = Switch(key="playback_probe", default=False, on_change=self._change_probe,
+                        text="只读播放探针" if zh else "Passive playback probe",
+                        subtext="暂停缓存改选；重开设置查看" if zh else
+                                "Pauses cache selection. Reopen settings for counts.")
+        if self.probe is not None:
+            probe = self.probe
+            legend = ("已注册 前/后 · — 无唯一匹配 · ? 查询失败 · ! 注册失败" if zh else
+                      "Installed before/after · — no match · ? lookup error · ! hook failed")
+            rows = [toggle, Divider(text=f"v{__version__} · {legend}")]
+            for labels in (("Menu", "Set"), ("V5", "V7"), ("D5", "D6"),
+                           ("U2", "U4"), ("Make", "Src")):
+                rows.append(Divider(text="   ·   ".join(probe.cell(k) for k in labels)))
+            prior = ("等待切档" if zh else "awaiting control") if probe.prior is None else (
+                " ".join(probe.prior) or ("无" if zh else "none"))
+            rows.append(Divider(text=("切档前命中 · " if zh else "Before first control · ") + prior))
+            rows.append(Divider(text="D6 仅原始调用 · 关联捕获已停用" if zh else
+                                "D6 raw calls · correlated capture off"))
+            return rows
         active = self.callback is not None
         if zh:
             state = "已挂钩" if active else "无可用挂钩"
@@ -512,8 +632,8 @@ class CachedFullscreenQuality(BasePlugin):
                    "media": "消息或保护状态", "folder": "非可信目录", "mapping": "文档映射不符",
                    "length": "类型或长度不符", "missing": "文件不可用", "empty": "无完整候选",
                    "selected": "原生已选", "codec": "多编码来源未核实"}
-        rows = [Switch(key="enabled", text=label, subtext=state, default=True), Divider(text=detail)]
-        rows.append(Divider(text="v0.1.14 · " + ("只读接口诊断" if zh else "Read-only API diagnostics")))
+        rows = [Switch(key="enabled", text=label, subtext=state, default=True), Divider(text=detail), toggle]
+        rows.append(Divider(text=f"v{__version__} · " + ("只读接口诊断" if zh else "Read-only API diagnostics")))
         path = ("D6" if self.capture is not None else "D3") if active else "—"
         rows.append(Divider(text=(f"路径 {path} · D6 捕获 {self.captures}" if zh else
                                   f"Path {path} · D6 captures {self.captures}")))

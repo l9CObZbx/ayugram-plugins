@@ -22,6 +22,31 @@ class Items(list):
     def isEmpty(self):
         return not self
 
+class MethodHook:
+    def before_hooked_method(self, param):
+        pass
+
+    def after_hooked_method(self, param):
+        pass
+
+
+class OpaqueParam:
+    def __getattribute__(self, key):
+        raise AssertionError("probe read a callback parameter")
+
+    def __setattr__(self, key, value):
+        raise AssertionError("probe wrote a callback parameter")
+
+
+def sdk_phase(callback, phase):
+    # The pinned SDK skips inherited no-ops, caches the bound phase and
+    # passes one Java MethodHookParam to it.
+    name = phase + "_hooked_method"
+    bound = getattr(callback, name)
+    if bound.__func__ is not getattr(MethodHook, name):
+        return bound(OpaqueParam())
+
+
 class SDK:
     enabled = True
     handle = None
@@ -31,12 +56,12 @@ class SDK:
     def unhook_method(self, handle):
         self.removed.append(handle)
     def get_setting(self, key, default):
-        return self.enabled
+        return self.enabled if key == "enabled" else default
 
 classes = {}
 bridge = {}
 for name, attrs in [
-    ("base_plugin", dict(BasePlugin=SDK, MethodHook=object)),
+    ("base_plugin", dict(BasePlugin=SDK, MethodHook=MethodHook)),
     ("java", dict(jclass=classes.__getitem__, jlong=int)),
     ("ui.settings", dict(Switch=Obj, Divider=Obj)),
 ]:
@@ -252,6 +277,63 @@ class Entry(unittest.TestCase):
         self.plugin.on_plugin_load(); self.save(self.lo); self.fire()
         del self.plugin.hooks[:3]
         self.fire(self.lo)
+    def test_probe_counts_sdk_phases_without_accessing_playback(self):
+        for _, spec in p.LIVE_METHODS:
+            owner, name, args, result, static, *visibility = spec
+            if name in ("getSavedQuality",) or args == (p.AL, p.Q):
+                continue
+            methods = self.views if owner == p.V else self.methods
+            methods.append(method(name, args, result, (visibility or [1])[0]))
+        toggle = next(r for r in self.plugin.create_settings()
+                      if getattr(r, "key", None) == "playback_probe")
+        select_handles = list(self.plugin.handles)
+        toggle.on_change(True)
+        self.assertEqual(self.plugin.removed, select_handles[::-1])
+        self.assertIsNone(self.plugin.callback)
+        self.assertIsNone(self.plugin.capture)
+        probe = self.plugin.probe
+        labels = ["V5", "V7", "Menu", "Set", "D5", "D6", "U2", "U4", "Make", "Src"]
+        self.assertEqual(list(probe.registered), labels)
+        for label in ("D6", "D5", "Make", "Menu", "Set", "Src"):
+            hook = probe.registered[label]
+            self.assertIsNone(sdk_phase(hook, "before"))
+            self.assertIsNone(sdk_phase(hook, "after"))
+        sdk_phase(probe.registered["U4"], "after")
+        rows = [r.text for r in self.plugin.create_settings()]
+        self.assertIn("U2 0/0   ·   U4 0/1", rows)
+        self.assertIn("D5 1/1   ·   D6 1/1", rows)
+        self.assertIn("Before first control · D5 D6 Make", rows)
+        self.assertIn("D6 raw calls · correlated capture off", rows)
+        self.assertEqual((self.plugin.captures, self.plugin.changed, self.plugin.frames), (0, 0, {}))
+        handles = list(self.plugin.handles)
+        toggle.on_change(False)
+        self.assertEqual(self.plugin.removed[-len(handles):], handles[::-1])
+        self.assertIsNotNone(self.plugin.callback)
+        for phase in ("before", "after"):
+            sdk_phase(probe.registered["Set"], phase)
+        self.assertEqual(probe.cell("Set"), "Set 1/1")
+
+    def test_saved_probe_setting_partial_registration_and_unload(self):
+        self.plugin.on_plugin_unload()
+        self.plugin.get_setting = lambda key, default: True if key == "playback_probe" else default
+        self.views.pop(0)
+        self.views.pop(1)  # D3 unavailable
+        self.methods.append(method("setSelectedQuality", ("int",), "void", 9))  # static decoy
+        self.plugin.hook_method = lambda m, cb: None if m is self.methods[2] else cb
+        self.plugin.on_plugin_load()
+        probe = self.plugin.probe
+        self.assertEqual([probe.cell(k) for k in ("V5", "V7", "Set", "D5", "D6")],
+                         ["V5 —", "V7 0/0", "Set —", "D5 !", "D6 0/0"])
+        self.assertIsNone(self.plugin.callback)
+        self.assertIsNone(probe.prior)
+        handles = list(self.plugin.handles)
+        self.plugin.on_plugin_load()
+        self.assertEqual(self.plugin.handles, handles)
+        self.plugin.on_plugin_unload()
+        self.assertEqual(self.plugin.removed[-len(handles):], handles[::-1])
+        sdk_phase(probe.registered["D6"], "before")
+        self.assertEqual(probe.cell("D6"), "D6 0/0")
+
     def test_exact_hook(self):
         self.plugin.on_plugin_load()
         self.assertEqual([m for m, cb in self.plugin.hooks], self.views[:2] + self.methods[2:])

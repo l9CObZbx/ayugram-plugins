@@ -27,3 +27,15 @@
 设置截图保留 D0–D6。此构建预期显示 D0 OK、D3 LookupError、路径 D6。按上述三档离线步骤重开全屏，比较 D6 捕获、完整和改选计数。原生已选中档时改选不会增加。
 
 D3 可用时仍核对查看器当前消息。缺少 D3 时，仅接受在同一线程、同一层查看器、同一列表上成功返回的静态 getSavedQuality(ArrayList, MessageObject)。下一次起播须匹配其返回档（含自动档空值）及当前查看器播放器。退出查看器、重复查档、匹配失败或已消费时，保留原生档位。
+
+### 只读播放探针（待 Full 真机验证）
+
+20261104 Full 离线实测：自动档无法播放，手选已缓存中档可播。v0.1.14 设置显示查看器 2/2、D5/D6 存在、路径 D6，但打开多个视频后查看器、起播、D6 捕获、检查及改选仍为零。此前 D6 捕获只统计关联成功的返回，无法判断 D6 是否被单独调用。
+
+如果上次手选过中档，先把同一个视频切回“自动”并退出全屏。然后打开插件设置里的“只读播放探针”（默认关闭），退出设置，保持离线，只重开这一个视频一次，再手选中档一次。重开设置，截取探针面板即可。若要重测，关掉探针再打开。探针开启时只装计数回调，不装缓存选择和 D6 关联回调。计数留在内存，无持久记录，不读参数、结果、消息、文件、地址或媒体，不调用播放器。关闭后恢复原有设置下的选择逻辑。
+
+面板每格为已取得注册句柄的“进入/返回回调次数”，包括 0/0。返回回调也可发生在原方法抛异常后。— 表示没有唯一匹配，? 表示查询出错，! 表示找到声明但未取得句柄。V5/V7 是原有两个查看器描述符；D5 是列表起播，D6 是原始查档调用。U2/U4 是 URI 准备方法的两参和四参重载。Make 是 ensurePlayerCreated()，Src 是四参 mediaSourceFromUri。Menu 是查看器的 chooseQuality(int)，Set 是播放器的 setSelectedQuality(int)。“切档前命中”记录本轮首次收到 Menu 或 Set 进入回调之前，有过进入回调的探针标签。未收到对照回调时显示等待。计数来自整个进程，不绑定具体视频或实例。
+
+若 Menu 或 Set 有命中，说明至少这个手选对照收到了回调。切档前仅 U4/Make 等有命中而 D5 为零，可据此缩小起播入口调查范围。所有已注册项均为零时，仍无法区分 Full 的实际播放路径、ART 内联或此构建的 SDK 分发差异；不能据此选择其他重载来改档。固定 SDK 检查 MethodHook 覆写的前后回调，Java 桥分别以单个 MethodHookParam 调用；原插件的回调签名符合该源码。实际 Full APK 和设备 ART 路径尚未核实。
+
+[菜单对照入口](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java#L9103-L9114) · [播放器重载及公共准备路径](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java#L380-L495) · [SDK 注册](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/plugins-pysdk/src/base_plugin.py#L760-L824) · [Java 前后分发](https://github.com/exteraSquad/exteraGram/blob/b4d852f48f2734a0bee1a74a0939be621612262a/TMessagesProj/src/full/java/com/exteragram/messenger/plugins/xposed/PyMethodHook.kt#L110-L145)
