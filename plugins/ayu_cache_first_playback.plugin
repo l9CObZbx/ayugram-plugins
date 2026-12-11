@@ -9,7 +9,7 @@ __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
 __description__ = "完整缓存直接播放，跳过这条视频的其他画质预览请求 / Play complete cached video directly."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -163,27 +163,48 @@ def document_key(doc):
 
 def viewer_notice(plugin, zh, en, warning=False):
     try:
+        from android_utils import run_on_ui_thread
+
         viewer = jclass(VIEWER).getInstance()
-        if not viewer.isVisible():
+        player, msg = viewer.getVideoPlayer(), viewer.getCurrentMessageObject()
+        if player is None or msg is None:
             return
-        if plugin.notice_parent is None:
-            field = jclass(VIEWER).getClass().getDeclaredField("containerView")
-            field.setAccessible(True)
-            plugin.notice_parent = field
-        parent = plugin.notice_parent.get(viewer)
-        if parent is None:
-            return
-        lang = jclass(M + "LocaleController").getInstance().getCurrentLocale().getLanguage()
-        factory = jclass("org.telegram.ui.Components.BulletinFactory").of(parent, None)
-        icons = jclass(M + "R$raw")
-        icon = icons.error if warning else icons.contact_check
-        bulletin = factory.createSimpleBulletin(icon, zh if str(lang) == "zh" else en)
-        color = jclass("android.graphics.Color")
-        layout = bulletin.getLayout()
-        layout.setBackground(color.rgb(117, 63, 24) if warning else color.rgb(22, 78, 60), 18)
-        layout.setTextColor(color.WHITE)
-        layout.setTop(True)
-        bulletin.wrapContent().show(True)
+        key = message_key(msg)
+
+        def show(retry=True):
+            try:
+                if not plugin.active:
+                    return
+                current = viewer_message(player)
+                if current is None or message_key(current) != key:
+                    return
+                if not warning and plugin.local_for(current) is None:
+                    return
+                if plugin.notice_parent is None:
+                    field = jclass(VIEWER).getClass().getDeclaredField("containerView")
+                    field.setAccessible(True)
+                    plugin.notice_parent = field
+                parent = plugin.notice_parent.get(viewer)
+                if parent is None or not parent.isAttachedToWindow():
+                    if retry:
+                        run_on_ui_thread(lambda: show(False), 180)
+                    else:
+                        plugin.counts["提示容器未就绪"] += 1
+                    return
+                lang = jclass(M + "LocaleController").getInstance().getCurrentLocale().getLanguage()
+                text = zh if str(lang) == "zh" else en
+                factory = jclass("org.telegram.ui.Components.BulletinFactory").of(parent, None)
+                bulletin = (factory.createErrorBulletin(text) if warning
+                            else factory.createSuccessBulletin(text))
+                bulletin.getLayout().setTop(True)
+                bulletin.wrapContent().show(True)
+                if bulletin.isShowing():
+                    plugin.counts["原生提示已显示"] += 1
+            except Exception as exc:
+                plugin.counts["提示异常 " + type(exc).__name__] += 1
+
+        # Opening the viewer can still be animating when native selection returns.
+        run_on_ui_thread(show, 0 if warning else 250)
     except Exception as exc:
         plugin.counts["提示异常 " + type(exc).__name__] += 1
 
@@ -195,7 +216,7 @@ class PlaybackSelection:
     quality: object
     source: object
     already_local: bool
-    used_local: bool = False
+    direct: bool
 
 
 @dataclass
@@ -233,13 +254,15 @@ class SelectionHook(MethodHook):
             if p.observation is not None and message_key(msg) == p.observation.message:
                 p.observation.playback = "未确认本地播放"
             quality = param.args[1]
-            if quality is None or player.getQualitiesCount() < 2 or not eligible(msg):
+            if (quality is None or player.player is None or player.getQualitiesCount() < 2
+                    or not eligible(msg)):
                 return
             found = candidate(quality, msg)
             if found is not None:
                 source, local_uri = found
                 source.uri = local_uri
-                p.selection = PlaybackSelection(player, msg, quality, source, already_local)
+                p.selection = PlaybackSelection(player, msg, quality, source, already_local,
+                                                quality.uris.size() == 1)
         except Exception as exc:
             p.counts["直读检查异常 " + type(exc).__name__] += 1
 
@@ -249,14 +272,16 @@ class SelectionHook(MethodHook):
         if selection is None or not on_ui_thread() or not selection.player.equals(param.thisObject):
             return
         p.selection = None
-        if param.hasThrowable() or not selection.used_local:
+        if param.hasThrowable() or not selection.direct:
             return
-        p.counts["本地直读"] += 1
-        if p.observation is not None and message_key(selection.message) == p.observation.message:
-            size = min(selection.quality.width, selection.quality.height)
-            p.observation.playback = f"{size}p · 本地播放"
         try:
             player, source = selection.player, selection.source
+            quality, msg = selection.quality, selection.message
+            if not source.equals(quality.getDownloadUri()) or not complete(source, msg):
+                return
+            p.counts["本地直读"] += 1
+            if p.observation is not None and message_key(msg) == p.observation.message:
+                p.observation.playback = f"{min(quality.width, quality.height)}p · 本地播放"
             videos, manifests = set(), set()
             for i in range(player.getQualitiesCount()):
                 for variant in items(player.getQuality(i).uris):
@@ -265,11 +290,11 @@ class SelectionHook(MethodHook):
             videos.difference_update((None, document_key(source.document)))
             manifests.difference_update((None, document_key(source.manifestDocument)))
             p.local = LocalPlayback(jclass("java.lang.ref.WeakReference")(player),
-                                   message_key(selection.message), source, videos, manifests)
+                                   message_key(msg), source, videos, manifests)
+            if not selection.already_local:
+                viewer_notice(p, "本地播放", "Playing from cache")
         except Exception as exc:
             p.counts["请求范围检查异常 " + type(exc).__name__] += 1
-        if not selection.already_local:
-            viewer_notice(p, "本地播放", "Playing from cache")
 
 
 class ManifestHook(MethodHook):
@@ -290,26 +315,9 @@ class ManifestHook(MethodHook):
                     and complete(s.source, s.message)):
                 # Native setSelectedQuality then uses getDownloadUri() directly.
                 param.setResult(None)
+                s.direct = True
         except Exception as exc:
             p.counts["直读检查异常 " + type(exc).__name__] += 1
-
-
-class LocalSourceHook(MethodHook):
-    def __init__(self, plugin):
-        self.plugin = plugin
-
-    def after_hooked_method(self, param):
-        p = self.plugin
-        s = p.selection
-        if s is None or not on_ui_thread():
-            return
-        try:
-            if (s.player.equals(param.thisObject) and not param.hasThrowable()
-                    and param.getResult() is not None and s.source.equals(param.args[0])
-                    and complete(s.source, s.message)):
-                s.used_local = True
-        except Exception as exc:
-            p.counts["本地源检查异常 " + type(exc).__name__] += 1
 
 
 class AutoQualityHook(MethodHook):
@@ -560,8 +568,6 @@ class CacheFirstPlayback(BasePlugin):
         try:
             self._install("setSelectedQuality", ("boolean", quality), "void", False, SelectionHook)
             self._install("makeManifest", (array,), "android.net.Uri", False, ManifestHook)
-            self._install("mediaSourceFromUri", (P + "$VideoUri", "java.lang.String"),
-                          "androidx.media3.exoplayer.source.MediaSource", False, LocalSourceHook)
             self.direct = True
         except Exception as exc:
             self.status += " · 本地直读不可用 " + type(exc).__name__

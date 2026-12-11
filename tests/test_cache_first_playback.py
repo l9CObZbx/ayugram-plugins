@@ -99,23 +99,23 @@ class CacheFirstTests(unittest.TestCase):
         files[p.M + "ApplicationLoader"] = Obj(applicationContext=object())
         files[p.M + "LocaleController"] = Obj(getInstance=lambda: Obj(
             getCurrentLocale=lambda: Obj(getLanguage=lambda: self.language)))
+        ui = module("android_utils", run_on_ui_thread=lambda fn, delay=0: fn())
+        self.enterContext(patch.dict(sys.modules, {"android_utils": ui}))
         self.viewer = Obj(isVisible=lambda: True, getCurrentMessageObject=lambda: self.msg)
-        field = Obj(setAccessible=lambda value: None, get=lambda viewer: "viewer-container")
+        parent = Obj(isAttachedToWindow=lambda: True)
+        field = Obj(setAccessible=lambda value: None, get=lambda viewer: parent)
         files[p.VIEWER] = Obj(getInstance=lambda: self.viewer,
                              getClass=lambda: Obj(getDeclaredField=lambda name: field))
-        notice_layout = Obj(setBackground=lambda color, radius: None, setTextColor=lambda color: None,
-                            setTop=lambda top: None)
+        notice_layout = Obj(setTop=lambda top: None)
 
-        def make_bulletin(icon, text):
-            bulletin = Obj(getLayout=lambda: notice_layout)
+        def make_bulletin(text):
+            bulletin = Obj(getLayout=lambda: notice_layout, isShowing=lambda: True)
             bulletin.wrapContent = lambda: bulletin
             bulletin.show = lambda top: self.notices.append((text, top))
             return bulletin
 
         files["org.telegram.ui.Components.BulletinFactory"] = Obj(of=lambda parent, provider:
-            Obj(createSimpleBulletin=make_bulletin))
-        files[p.M + "R$raw"] = Obj(contact_check=1, error=2)
-        files["android.graphics.Color"] = Obj(rgb=lambda *values: values, WHITE=-1)
+            Obj(createSuccessBulletin=make_bulletin, createErrorBulletin=make_bulletin))
         self.plugin = p.CacheFirstPlayback()
         self.plugin.active = self.plugin.direct = True
         self.plugin.counts = Counter()
@@ -166,6 +166,7 @@ class CacheFirstTests(unittest.TestCase):
         return self.run_hook([mid, self.quality(1080)])
 
     def select(self, player, choices, quality, start=True):
+        player.player = object()
         player.getCurrentQuality = lambda: quality
         player.getQualitiesCount = lambda: len(choices)
         player.getQuality = lambda i: choices[i]
@@ -183,11 +184,6 @@ class CacheFirstTests(unittest.TestCase):
             p.ManifestHook(self.plugin).before_hooked_method(param)
         return param
 
-    def enter_source(self, call, source, result="native-file-source"):
-        param = Param(source, "other", result)
-        param.thisObject = call.thisObject
-        p.LocalSourceHook(self.plugin).after_hooked_method(param)
-
     def finish(self, call):
         p.SelectionHook(self.plugin).after_hooked_method(call)
 
@@ -201,7 +197,6 @@ class CacheFirstTests(unittest.TestCase):
         self.assertEqual(self.manifest(player, List([choices[1]])).writes, 0)
         self.assertIsNone(self.manifest(player, choices).result)
         self.assertEqual(self.notices, [])
-        self.enter_source(call, sources[0])
         self.finish(call)
         self.assertEqual(self.notices, [("本地播放", True)])
         for manual in (choices[1], None):
@@ -210,24 +205,22 @@ class CacheFirstTests(unittest.TestCase):
             self.assertIsNone(self.plugin.local)
         call = self.select(player, choices, quality, False)
         self.assertIsNone(self.manifest(player, choices).result)
-        self.enter_source(call, sources[0])
         self.finish(call)
         self.assertEqual(quality.uris, sources)
         self.assertEqual(len(choices), 2)
         self.assertEqual(self.notices, [("本地播放", True), ("本地播放", True)])
 
-    def test_shrunken_file_or_unrelated_source_never_shows_notice(self):
+    def test_unconfirmed_manifest_or_shrunken_file_never_shows_notice(self):
         player = Obj()
         hit = self.multi_hit()
         choices, quality = hit.args[0], hit.result
         call = self.select(player, choices, quality)
         self.sizes["720"] -= 1
         self.assertEqual(self.manifest(player, choices).writes, 0)
-        self.enter_source(call, quality.uris[0])
         self.finish(call)
         self.sizes["720"] += 1
         call = self.select(player, choices, quality)
-        self.enter_source(call, choices[1].uris[0])
+        self.assertEqual(self.manifest(Obj(), choices).writes, 0)
         self.finish(call)
         self.assertEqual(self.notices, [])
         self.assertIsNone(self.plugin.local)
@@ -239,19 +232,32 @@ class CacheFirstTests(unittest.TestCase):
         self.assertIs(self.run_hook(choices).result, mid)
         for _ in range(2):
             call = self.select(Obj(), choices, mid)
-            self.enter_source(call, mid.uris[0])
             self.finish(call)
         self.assertEqual(self.notices, [("Playing from cache", True)] * 2)
         del files["org.telegram.ui.Components.BulletinFactory"]
         call = self.select(Obj(), choices, mid)
-        self.enter_source(call, mid.uris[0])
         self.finish(call)
         self.assertEqual(self.plugin.counts["本地直读"], 3)
+
+    def test_delayed_bulletin_is_dropped_after_switching_away_from_local_playback(self):
+        choices = [self.quality(720, local=True), self.quality(1080)]
+        player = Obj()
+        pending = []
+        ui = module("android_utils", run_on_ui_thread=lambda fn, delay=0: pending.append((fn, delay)))
+        with patch.dict(sys.modules, {"android_utils": ui}):
+            self.finish(self.select(player, choices, choices[0]))
+            self.assertEqual(len(pending), 1)
+            self.assertGreater(pending[0][1], 0)
+            self.finish(self.select(player, choices, choices[1], False))
+            pending.pop()[0]()
+            self.assertEqual(self.notices, [])
+            self.finish(self.select(player, choices, choices[0], False))
+            pending.pop()[0]()
+            self.assertEqual(self.notices, [("本地播放", True)])
 
     def test_offline_unavailable_quality_does_not_reach_native_selection(self):
         choices = [self.quality(720, local=True), self.quality(1080)]
         call = self.select(Obj(), choices, choices[0])
-        self.enter_source(call, choices[0].uris[0])
         self.finish(call)
         app = files[p.M + "ApplicationLoader"]
         app.isNetworkOnline = lambda: False
@@ -278,7 +284,6 @@ class CacheFirstTests(unittest.TestCase):
             fileLoadProgressChanged=1, fileLoaded=2, getInstance=lambda account: nc)
         self.assertIs(self.run_hook(choices, native=choices[1]).result, choices[0])
         call = self.select(Obj(), choices, choices[0])
-        self.enter_source(call, choices[0].uris[0])
         self.finish(call)
         self.assertEqual(self.plugin.observation.playback, "720p · 本地播放")
 
@@ -322,7 +327,6 @@ class CacheFirstTests(unittest.TestCase):
         choices = [self.quality(720, local=True), self.quality(1080)]
         cached, other = (q.uris[0] for q in choices)
         call = self.select(player, choices, choices[0])
-        self.enter_source(call, cached)
         self.finish(call)
         neighbor = Obj(currentAccount=0, getId=lambda: 3, getDialogId=lambda: 1)
         other_account = Obj(currentAccount=1, getId=lambda: 2, getDialogId=lambda: 1)
@@ -372,8 +376,6 @@ class CacheFirstTests(unittest.TestCase):
             method("getSavedQuality", (array, p.M + "MessageObject"), quality, 9),
             method("setSelectedQuality", ("boolean", quality), "void", 2),
             method("makeManifest", (array,), "android.net.Uri", 1),
-            method("mediaSourceFromUri", (p.P + "$VideoUri", "java.lang.String"),
-                   "androidx.media3.exoplayer.source.MediaSource", 2),
             method("setSelectedQuality", ("int",), "void", 1),
         ]
         location, string = p.M + "ImageLocation", "java.lang.String"
@@ -402,7 +404,7 @@ class CacheFirstTests(unittest.TestCase):
             # Follow PhotoViewer's getSavedQuality -> preparePlayer -> initial selection chain.
             choices = List([self.quality(720, local=True), self.quality(1080)])
             choices[0].uris.append(self.quality(721).uris[0])
-            player = Obj(getCurrentQuality=lambda: choices[0], getQualitiesCount=lambda: 2,
+            player = Obj(player=object(), getCurrentQuality=lambda: choices[0], getQualitiesCount=lambda: 2,
                          getQuality=lambda i: choices[i])
             self.viewer.getVideoPlayer = lambda: player
             hit = Param(choices, self.msg)
@@ -417,9 +419,6 @@ class CacheFirstTests(unittest.TestCase):
                 manifest.thisObject = player
                 hooks["ManifestHook"].before_hooked_method(manifest)
                 self.assertIsNone(manifest.result)
-                source = Param(choices[0].uris[0], "other", "native-file-source")
-                source.thisObject = player
-                hooks["LocalSourceHook"].after_hooked_method(source)
                 hooks["SelectionHook"].after_hooked_method(select)
                 self.assertEqual(self.notices.pop(), ("本地播放", True))
             self.assertEqual(self.notices, [])

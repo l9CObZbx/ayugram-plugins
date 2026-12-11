@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Cache First 0.1.4 — Android test preview / 安卓测试预览
+
+- Use Telegram's themed success and error bulletins above the video. Confirm the native local-selection branch without reflecting into Media3 source creation, and wait for the full-screen viewer before showing the notice.
+- 改用 Telegram 原生的成功和错误短提示，显示在播放器上方。直接用原生选档分支确认本地直读，并等全屏查看器就绪后显示。
+
 ## Cache First 0.1.3 — Android test preview / 安卓测试预览
 
 - Show a green local-playback bulletin above the video controls. Keep the cached rendition when an unavailable rendition is selected offline, and show file progress for the most recently opened multi-quality video in plugin settings.
