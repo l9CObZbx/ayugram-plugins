@@ -22,7 +22,7 @@ with patch.dict(sys.modules, {
     "base_plugin": module("base_plugin", BasePlugin=object, MethodHook=object),
     "android_utils": module("android_utils", OnClickListener=lambda fn: fn,
                             OnLongClickListener=lambda fn: fn, run_on_ui_thread=lambda fn, *args: None),
-    "java": module("java", jclass=lambda name: None),
+    "java": module("java", jclass=lambda name: None, jlong=int),
     "ui.settings": module("ui.settings", Text=Obj, Switch=Obj),
 }):
     loader.exec_module(traffic)
@@ -33,6 +33,91 @@ class TrafficMonitorTests(unittest.TestCase):
         self.book = traffic.TrafficBook()
         self.monitor = Obj(book=self.book, active=True, observation_error=False)
         self.native = traffic.NativeTransfers(self.monitor)
+
+    def test_preview_source_and_initial_progress_are_sampled_once(self):
+        key = traffic.task_key("down", 0, "doc")
+        info = lambda: traffic.FileInfo("video", message=12, chat="Channel", message_id=42)
+        with patch.object(traffic, "request_frames", return_value=("ChatMessageCell.bind",)) as capture:
+            self.book.request(key, "preview", False, 12, 1)
+            self.book.request(key, "animation", False, 12, 2)
+            self.book.payload(key, 1, 100, 500, info, 3, False, lambda: 150)
+            self.book.request(key, "animation", False, 12, 4)
+            self.book.payload(key, 2, 100, 500, info, 4, False, lambda: 250)
+            capture.assert_called_once()
+        row = self.book.snapshot(4, None)[1][0]
+        self.assertEqual((row.trace.source, row.initial, row.transferred), ("preview", 150, 200))
+        panel = traffic.FloatingMonitor(self.monitor)
+        panel.zh = True
+        self.assertNotIn("Channel", panel._row_text(row, 4)[1])
+        panel.expanded = row.number
+        body = panel._row_text(row, 4)[1]
+        for text in ("Channel  #42", "可能续传", "ChatMessageCell.bind", "疑似列表自动播放"):
+            self.assertIn(text, body)
+
+    def test_source_rejects_stale_mismatched_or_cleared_requests(self):
+        for i, (tag, now, clear) in enumerate(((3, 2, False), (4, 30, False), (4, 2, True))):
+            key = traffic.task_key("down", i, "doc")
+            with patch.object(traffic, "request_frames", return_value=()):
+                self.book.request(key, "preview", False, tag, 1)
+            if clear:
+                self.book.clear()
+            self.book.payload(key, 1, 100, 500, lambda: traffic.FileInfo("video", message=4), now, False)
+            self.assertIsNone(self.book.files[key].trace)
+
+    def test_install_only_one_stream_overload_on_both_versions(self):
+        for supported in (7, 8):
+            installed = []
+            def install(owner, name, args, result, callback, after=False):
+                if name == "loadStreamFile":
+                    if len(args) > supported:
+                        raise LookupError(name)
+                    installed.append(len(args))
+            self.monitor.install = install
+            with patch.object(traffic, "field", return_value=None):
+                self.native._install_sources()
+            self.assertEqual(installed, [supported])
+
+    def test_chat_receiver_after_hook_skips_local_path_and_correlates_remote(self):
+        self.monitor.tracing = True
+        self.native.loader = Obj(getAttachFileName=lambda doc: "v.mp4")
+        self.native.msg_class = Obj
+        parent = Obj(currentAccount=0, getId=lambda: 1, getDialogId=lambda: -3,
+                     putInDownloadsStore=False)
+        parent.equals = lambda obj: parent is obj
+        cell = Obj(getMessageObject=lambda: parent)
+        receiver = Obj(getParentView=lambda: cell)
+        cell.getPhotoImage = lambda: receiver
+        receiver.equals = lambda obj: obj is receiver
+        loc = Obj(document=None)
+        param = Obj(thisObject=receiver, args=[loc, "g"] + [None]*7 + [parent, 0])
+        classes = {traffic.IMAGE: Obj(AUTOPLAY_FILTER="g"), "org.telegram.ui.Cells.ChatMessageCell": Obj}
+        with patch.object(traffic, "jclass", side_effect=classes.__getitem__), patch.object(
+                traffic, "request_frames", return_value=()):
+            self.native.preview(param)
+            self.assertFalse(self.book.requests)
+            loc.document = Obj(mime_type="video/mp4")
+            self.native.preview(param)
+            key = traffic.task_key("down", 0, "v.mp4")
+            self.assertEqual(self.book.requests[key].source, "preview")
+            self.book.finish(key, "done")
+            self.assertFalse(self.book.requests)
+
+    def test_stream_capture_is_read_only_and_optional(self):
+        self.native.account = Obj(getInt=lambda obj: 2)
+        self.native.loader = Obj(getAttachFileName=lambda doc: "v.mp4")
+        self.native.msg_class = Obj
+        stream = Obj(getClass=lambda: Obj(getName=lambda: traffic.M + "FileStreamLoadOperation"))
+        param = Obj(args=[stream, Obj(mime_type="video/mp4"), None, None], thisObject=object())
+        self.monitor.tracing = False
+        self.native.stream(param)
+        self.assertFalse(self.book.requests)
+        self.monitor.tracing = True
+        with patch.object(traffic, "request_frames", return_value=()):
+            self.native.stream(param)
+        self.assertEqual(self.book.requests[traffic.task_key("down", 2, "v.mp4")].source, "player")
+        self.assertEqual(traffic.origin("file", True, ()), "manual")
+        self.assertEqual(traffic.origin("file", False, ("DownloadController.process",)), "auto")
+        self.assertEqual(traffic.origin("file", False, ()), "unknown")
 
     def test_download_observes_live_video_fragments_and_ignores_cached_and_duplicate_parts(self):
         native = self.native
@@ -250,6 +335,10 @@ class TrafficMonitorTests(unittest.TestCase):
             self.assertIn("example.mp4", overlay.item_views[0][1].text)
             self.assertIn("实收 128 B", overlay.item_views[0][2].text)
 
+            overlay.item_views[0][0].onClickListener(None)
+            self.assertEqual(overlay.expanded, 1)
+            overlay.item_views[0][0].onClickListener(None)
+            self.assertIsNone(overlay.expanded)
             config.appLocked = True
             monitor.redraw()
             self.assertEqual(viewer_frame.children, [])

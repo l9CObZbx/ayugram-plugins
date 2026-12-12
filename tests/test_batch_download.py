@@ -19,7 +19,7 @@ def load_plugin():
         "ui": types.SimpleNamespace(),
         "ui.alert": types.SimpleNamespace(AlertDialogBuilder=Mock()),
         "ui.bulletin": types.SimpleNamespace(BulletinHelper=Mock()),
-        "ui.settings": types.SimpleNamespace(Switch=Mock()),
+        "ui.settings": types.SimpleNamespace(Switch=Mock(), Divider=Mock()),
     }
     loader = importlib.machinery.SourceFileLoader("batch_download_under_test", str(FILE))
     spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -45,6 +45,23 @@ class LocalTests(unittest.TestCase):
             reflect.return_value = None
             with self.assertRaises(RuntimeError):
                 PLUGIN.is_report_screen(NS())
+
+    def test_wifi_and_metered_guards_are_independent(self):
+        plugin = PLUGIN.BatchDownload()
+        settings = {PLUGIN.UNMETERED: True}
+        plugin.get_setting = settings.get
+        ctx = Mock()
+        caps = ctx.getSystemService.return_value.getNetworkCapabilities.return_value
+        caps.hasTransport.return_value = True
+        caps.hasCapability.return_value = False
+        self.assertFalse(plugin._wifi(ctx))
+        caps.hasCapability.return_value = True
+        caps.hasTransport.return_value = False
+        self.assertTrue(plugin._wifi(ctx))
+        settings[PLUGIN.WIFI] = True
+        self.assertFalse(plugin._wifi(ctx))
+        caps.hasTransport.return_value = True
+        self.assertTrue(plugin._wifi(ctx))
 
     def test_octets(self):
         self.assertEqual(PLUGIN.size_text(0), "0 B")
@@ -411,7 +428,7 @@ class LocalTests(unittest.TestCase):
         chat.getActionBar.return_value.isActionModeShowed.return_value = True
         plugin._queue(chat, loader, ["unused"], object())
         loader.loadFile.assert_not_called()
-        plugin._notice.assert_called_once_with(chat, "Wi-Fi required")
+        plugin._notice.assert_called_once_with(chat, "Check network settings")
         chat.clearSelectionMode.assert_not_called()
 
     def test_stale_confirmation_cannot_enqueue_or_exit_chat(self):

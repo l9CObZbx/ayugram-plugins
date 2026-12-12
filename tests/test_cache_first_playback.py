@@ -35,7 +35,7 @@ files = {}
 bridge = {
     "base_plugin": module("base_plugin", BasePlugin=type("Base", (), {}), MethodHook=Hook),
     "java": module("java", jclass=lambda name: files[name], jint=int, jlong=int),
-    "ui.settings": module("ui.settings", Divider=Obj, Text=Obj),
+    "ui.settings": module("ui.settings", Divider=Obj, Text=Obj, Switch=Obj),
 }
 root = Path(__file__).resolve().parents[1]
 catalog = json.loads((root / "extera-plugins.json").read_text())
@@ -159,6 +159,74 @@ class CacheFirstTests(unittest.TestCase):
         files[p.M + "DialogObject"] = Obj(isEncryptedDialog=lambda did: False)
         files[p.M + "MessagesController"] = Obj(getInstance=lambda account: Obj(
             isPeerNoForwards=lambda did: False, getUserFull=lambda did: None))
+
+    def list_preview(self, choices, enabled=True, system=True, image_filter="g", other=False):
+        self.ordinary_message()
+        self.plugin._previews_changed(enabled)
+        self.msg.hasVideoQualities = lambda: choices is not None
+        self.msg.videoQualities = List(choices or [])
+        files[p.M + "ImageLoader"] = Obj(AUTOPLAY_FILTER="g", AUTOPLAY_FILTER_NONLOOP="gl")
+        files[p.M + "ImageLocation"] = Obj(getForVideoPath=lambda path: "local:" + path)
+        files[p.M + "SharedConfig"] = Obj(isAutoplayVideo=lambda: system)
+        files[p.CELL] = Obj
+        cell = Obj(getMessageObject=lambda: self.msg)
+        receiver = Obj(getParentView=lambda: cell)
+        cell.getPhotoImage = lambda: object() if other else receiver
+        param = Param("remote", image_filter)
+        param.thisObject = receiver
+        param.args.extend(["photo", "filter", "thumb", "small", "placeholder", 999, None, self.msg, 0])
+        original = param.args[2:]
+        p.PreviewHook(self.plugin).before_hooked_method(param)
+        self.assertEqual(param.args[2:], original)
+        self.assertEqual(param.writes, 0)
+        return param.args[:2]
+
+    def test_cache_settings_preserve_existing_defaults(self):
+        preview, notice, diagnostics = self.plugin.create_settings()
+        self.assertFalse(preview.default)
+        self.assertTrue(notice.default)
+        preview.on_change(True)
+        notice.on_change(False)
+        self.assertTrue(self.plugin.cached_previews)
+        self.assertFalse(self.plugin.show_notice)
+        self.assertTrue(callable(diagnostics.create_sub_fragment))
+
+    def test_list_preview_without_viewer_uses_best_verified_copy(self):
+        choices = [self.quality(480, True), self.quality(1080, True, size=99), self.quality(720, True)]
+        self.assertEqual(self.list_preview(choices), ["local:720", "g"])
+        del self.sizes["720"]
+        self.assertEqual(self.list_preview(choices), ["local:480", "g"])
+        self.sizes.clear()
+        self.assertEqual(self.list_preview(choices), [None, None])
+        self.assertIsNone(self.plugin.local)
+
+    def test_list_preview_preserves_disabled_manual_and_unrelated_calls(self):
+        choices = [self.quality(480, True)]
+        self.assertEqual(self.list_preview(choices, system=False), [None, None])
+        self.assertEqual(self.list_preview(choices, enabled=False), ["remote", "g"])
+        self.assertEqual(self.list_preview(choices, image_filter="tap"), ["remote", "tap"])
+        self.assertEqual(self.list_preview(choices, other=True), ["remote", "g"])
+        self.msg.messageOwner.ayuNoforwards = True
+        self.assertEqual(self.list_preview(choices), ["remote", "g"])
+
+    def test_list_preview_single_file_and_wrong_account(self):
+        raw = self.msg.messageOwner
+        raw.media.document.size = 100
+        raw.attachPath = "single"
+        self.msg.attachPathExists = True
+        self.sizes["single"] = 100
+        self.assertEqual(self.list_preview(None)[0], "local:single")
+        self.sizes["single"] = 50
+        files[p.M + "FileLoader"] = Obj(getInstance=lambda a: Obj(getPathToAttach=lambda d,c: None))
+        self.assertEqual(self.list_preview(None), [None, None])
+        q = self.quality(480, True)
+        q.uris[0].currentAccount = 1
+        self.assertEqual(self.list_preview([q]), [None, None])
+
+    def test_notice_can_be_disabled_without_affecting_selection(self):
+        self.plugin._notice_changed(False)
+        self.assertIsNotNone(self.multi_hit().getResult())
+        self.assertEqual(self.notices, [])
 
     def multi_hit(self):
         mid = self.quality(720, local=True)
@@ -558,6 +626,7 @@ class CacheFirstTests(unittest.TestCase):
         files[p.M + "ImageReceiver"] = Obj(getClass=lambda: Obj(getDeclaredMethods=lambda: [preview]))
         for private_available in (True, False):
             plugin = p.CacheFirstPlayback()
+            plugin.get_setting = lambda key, default: default
             installed, removed, hooks = [], [], {}
             def install(member, hook):
                 if member is methods[2] and not private_available:
@@ -570,7 +639,7 @@ class CacheFirstTests(unittest.TestCase):
             self.assertTrue(plugin.active)
             self.assertEqual(plugin.direct, private_available)
             self.assertEqual(plugin.track_preparation, private_available)
-            self.assertEqual(installed, methods + [download, preview] if private_available else methods[:2])
+            self.assertEqual(installed, methods[:2] + [preview] + (methods[2:] + [download] if private_available else []))
             # Follow PhotoViewer's getSavedQuality -> preparePlayer -> initial selection chain.
             choices = List([self.quality(720, local=True), self.quality(1080)])
             choices[0].uris.append(self.quality(721).uris[0])

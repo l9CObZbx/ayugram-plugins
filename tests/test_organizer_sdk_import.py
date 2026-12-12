@@ -44,6 +44,7 @@ class OrganizerSDKImportTest(unittest.TestCase):
             "java": module("java", cast=Mock(), dynamic_proxy=lambda _: object, jclass=jclass),
             "java.lang": module("java.lang", Long=int),
             "java.lang.ref": module("java.lang.ref", WeakReference=object),
+            "ui.settings": module("ui.settings", Switch=Mock(), Divider=Mock()),
             "ui.alert": module("ui.alert", AlertDialogBuilder=object),
         }
         loader = importlib.machinery.SourceFileLoader("organizer_sdk_import_test", str(SOURCE))

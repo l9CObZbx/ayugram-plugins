@@ -6,57 +6,57 @@
     {
       "id": "ayu_cache_first_playback",
       "name": "缓存优先播放 · Cache First",
-      "description": "完整缓存直接播放，跳过这条视频的其他画质预览请求 / Play complete cached video directly.",
+      "description": "全屏优先播放完整缓存，可让聊天列表只预览本地视频。 / Prefer cached playback and optional local-only previews.",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.7",
+      "version": "0.2.0",
       "category": [
         "media"
       ],
       "file": "plugins/ayu_cache_first_playback.plugin",
-      "sha256": "45be43941d4a34ca42be07f93f46d513f710b547f259cb83af45edcf1a1534fd",
-      "size": 38395
+      "sha256": "6cd38ecde429820d56012aac9cf518429cf0b6118b99c448741f2678e5342fba",
+      "size": 42287
     },
     {
       "id": "ayu_traffic_monitor",
-      "name": "网络传输监视 · Traffic Monitor",
-      "description": "应用内悬浮球查看下载、上传及未识别的流量波动 / See live file transfers and traffic spikes in-app.",
-      "version": "0.1.0",
+      "name": "流量监控 · Traffic Monitor",
+      "description": "查看实时网速、文件实收和视频请求来源。 / Inspect live traffic, bytes received and video request sources.",
+      "version": "0.2.0",
       "author": "ayugram-plugins contributors",
       "category": [
         "tools"
       ],
       "file": "plugins/ayu_traffic_monitor.plugin",
-      "sha256": "7b4f48300844cfc4b2802bdedd21b120631314cd33da8881d59af7979080ba12",
-      "size": 35385
+      "sha256": "99410b73703811ef3f1cbc9b5ba50e1b38a41517f2bd32108cdab84ee3d7fbbb",
+      "size": 45934
     },
     {
       "id": "ayu_batch_download",
-      "name": "Batch Download",
-      "description": "Queue selected chat media in the native cache / 批量缓存选中的聊天媒体",
+      "name": "批量缓存 · Batch Download",
+      "description": "多选图片、视频和文件加入本地缓存，可限制网络类型。 / Cache selected media with network controls.",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.19",
+      "version": "0.2.0",
       "category": [
         "media",
         "chats",
         "tools"
       ],
       "file": "plugins/batch_download.plugin",
-      "sha256": "7f16093e300d659f4963847dc9ef458e2375a9843fb0f0a7a31345e0636d5271",
-      "size": 27690
+      "sha256": "9e6faa17859433bb6b974961b948905d46138c5a9094cb13f599b586abf26de9",
+      "size": 28516
     },
     {
       "id": "media_organizer",
-      "name": "Media Organizer",
-      "description": "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。",
+      "name": "媒体整理 · Media Organizer",
+      "description": "拖动排序、拆分相册，预览确认后发送到聊天或话题。 / Regroup albums and confirm before sending.",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.19",
+      "version": "0.2.0",
       "category": [
         "chats",
         "tools"
       ],
       "file": "plugins/media_organizer.plugin",
-      "sha256": "4e397dad66a129218cdd73de5262c02f03718ae149f069068774b8a5f0597723",
-      "size": 80993
+      "sha256": "2b300d8d660e70ff8e05913d10c7fb2058c698dd087006b7154ce811b85987a0",
+      "size": 82128
     }
   ]
 }

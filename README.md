@@ -7,10 +7,12 @@ API key, telemetry, or third-party Python requirements.
 
 | Plugin | What it does |
 | --- | --- |
-| [Batch Download](plugins/batch_download.plugin) | Select media from a chat to request native caching, with an offline-cache icon, non-blocking empty-state feedback, an immediate count/size bulletin, and an optional Wi-Fi guard. |
-| [Media Organizer](plugins/media_organizer.plugin) | Start with the original album boundaries, and reorder or regroup on a thumbnail grid before choosing a permitted chat or explicit forum topic in the native picker. Original messages stay untouched. |
-| [Cache First · 缓存优先播放](plugins/ayu_cache_first_playback.plugin) | Independent v0.1.7 preview for AyuGram 20261104 Full. Play complete local copies and show a cache notice for both single- and multi-quality videos. [Details](docs/cache-first-playback.md). |
-| [Traffic Monitor · 网络传输监视](plugins/ayu_traffic_monitor.plugin) | Open the in-app bubble to see live downloads, uploads and recent spikes with no file match. [Details](docs/traffic-monitor.md). |
+| [Batch Download](plugins/batch_download.plugin) | Queue selected media with optional Wi-Fi and unmetered network checks. |
+| [Media Organizer](plugins/media_organizer.plugin) | Arrange albums and confirm the destination. Switch to icons or larger tiles. |
+| [Cache First](plugins/ayu_cache_first_playback.plugin) | Prefer complete cached videos and optionally restrict chat autoplay to local files. [Details](docs/cache-first-playback.md) |
+| [Traffic Monitor](plugins/ayu_traffic_monitor.plugin) | Tap a video transfer to inspect its likely source, initial progress and call stack. [Details](docs/traffic-monitor.md) |
+
+**v0.2.0** Keep automatic downloads off. To preview local videos, turn on Cache First → Autoplay cached videos only and Power Saving → Autoplay Videos, then reopen the chat. Enable Traffic Monitor for diagnostics. The two selection tools are optional.
 
 **Compatibility:** use a plugin-capable AyuGram **Full** build, not Lite. The
 2026-11-04 Full release is based on exteraGram 13.1.1. Source review and Python

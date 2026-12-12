@@ -1,19 +1,19 @@
 """In-app traffic and native file transfer monitor for AyuGram Full."""
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 from threading import RLock
 from time import monotonic, strftime
 
 from android_utils import OnClickListener, OnLongClickListener, run_on_ui_thread
 from base_plugin import BasePlugin, MethodHook
-from java import jclass
+from java import jclass, jlong
 from ui.settings import Switch, Text
 
 __id__ = "ayu_traffic_monitor"
-__name__ = "网络传输监视 · Traffic Monitor"
-__description__ = "应用内悬浮球查看下载、上传及未识别的流量波动 / See live file transfers and traffic spikes in-app."
-__version__ = "0.1.0"
+__name__ = "流量监控 · Traffic Monitor"
+__description__ = "查看实时网速、文件实收和视频请求来源。 / Inspect live traffic, bytes received and video request sources."
+__version__ = "0.2.0"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -25,7 +25,18 @@ LOAD = M + "FileLoadOperation"
 IMAGE = M + "ImageLoader"
 NOTIFICATIONS = M + "NotificationCenter"
 FLOATING = "show_floating_monitor"
+TRACE = "trace_video_requests"
 RETENTION = 300
+SOURCES = {
+    "preview": ("疑似列表自动播放", "Likely chat autoplay"),
+    "animation": ("动画视频流", "Animated video stream"),
+    "player": ("播放器串流", "Player stream"),
+    "warmup": ("起播预读", "Playback warmup"),
+    "manual": ("下载队列（手动或批量）", "Download queue (manual or batch)"),
+    "image": ("图片加载器", "Image loader"),
+    "auto": ("自动下载", "Auto-download"),
+    "unknown": ("来源未知", "Unknown source"),
+}
 ACTIVE_FOR = 3
 SPIKE_MIN = 32 * 1024
 
@@ -75,6 +86,37 @@ def size_text(size):
         amount /= 1024
 
 
+def request_frames():
+    # Never retain exception text, arguments, filenames, or line contents.
+    frames = []
+    for frame in jclass("java.lang.Thread").currentThread().getStackTrace():
+        owner = str(frame.getClassName())
+        if owner.startswith("org.telegram."):
+            frames.append(owner.rsplit(".", 1)[-1] + "." + str(frame.getMethodName()))
+            if len(frames) == 8:
+                break
+    return tuple(frames)
+
+
+def origin(entry, queued, frames):
+    if entry != "file":
+        return entry
+    if any(f.startswith("DownloadController.") for f in frames):
+        return "auto"
+    if any(f.startswith(("ImageLoader.", "ImageLoader$")) for f in frames):
+        return "image"
+    return "manual" if queued else "unknown"
+
+
+@dataclass(frozen=True)
+class Trace:
+    source: str
+    frames: tuple
+    tag: int | None
+    seen: float
+    height: int = 0
+
+
 @dataclass(frozen=True)
 class FileInfo:
     kind: str
@@ -82,6 +124,8 @@ class FileInfo:
     rendition: str = ""
     height: int = 0
     message: int | None = None
+    chat: str = ""
+    message_id: int = 0
 
 
 @dataclass
@@ -98,6 +142,8 @@ class Transfer:
     rate: int = 0
     preload: bool = False
     done: str = ""
+    trace: Trace | None = None
+    initial: int | None = None
 
     def active(self, now):
         return not self.done and now - self.seen < ACTIVE_FOR
@@ -116,6 +162,7 @@ class TrafficBook:
         self.lock = RLock()
         self.files = OrderedDict()
         self.tokens = OrderedDict()
+        self.requests = OrderedDict()
         self.spikes = []
         self.last_file = {"down": float("-inf"), "up": float("-inf")}
         self.sequence = 0
@@ -134,7 +181,32 @@ class TrafficBook:
         row.stamp = strftime("%H:%M:%S")
         return row
 
-    def payload(self, key, token, count, total, info, now, preload):
+    def request(self, key, entry, queued, tag, now, doc=None):
+        with self.lock:
+            row = self.files.get(key)
+            if row is not None and row.active(now):
+                return
+            old = self.requests.get(key)
+            if old and now - old.seen < 12 and old.tag == tag:
+                if old.source == "preview" and entry in ("animation", "file", "preview"):
+                    return
+                if old.source == entry:
+                    return
+            try:
+                frames = request_frames()
+            except Exception:
+                frames = ()
+            height = 0
+            for attr in getattr(doc, "attributes", ()) or ():
+                if str(attr.getClass().getSimpleName()) == "TL_documentAttributeVideo":
+                    height = min(int(attr.w), int(attr.h))
+                    break
+            self.requests[key] = Trace(origin(entry, queued, frames), frames, tag, now, height)
+            self.requests.move_to_end(key)
+            if len(self.requests) > 128:
+                self.requests.popitem(last=False)
+
+    def payload(self, key, token, count, total, info, now, preload, initial=None):
         if token <= 0 or count <= 0:
             return
         with self.lock:
@@ -145,6 +217,17 @@ class TrafficBook:
             if len(self.tokens) > 8192:
                 self.tokens.popitem(last=False)
             row = self._row(key, info, now)
+            request = self.requests.pop(key, None)
+            if (request and now - request.seen < 12
+                    and (request.tag is None or row.info.message is None or request.tag == row.info.message)):
+                row.trace = request
+                if request.height and not row.info.height:
+                    row.info = replace(row.info, kind="video", height=request.height)
+            if not row.transferred and initial is not None:
+                try:
+                    row.initial = int(initial())
+                except Exception:
+                    pass
             row.total = total or row.total
             row.transferred += count
             row.sample += count
@@ -180,6 +263,7 @@ class TrafficBook:
 
     def finish(self, key, state, total=0):
         with self.lock:
+            self.requests.pop(key, None)
             row = self.files.get(key)
             if row is not None:
                 row.done = state
@@ -189,6 +273,7 @@ class TrafficBook:
     def clear(self):
         with self.lock:
             self.files.clear()
+            self.requests.clear()
             self.spikes.clear()
             self.pending_spikes.clear()
             self.last_file = {"down": float("-inf"), "up": float("-inf")}
@@ -212,6 +297,8 @@ class TrafficBook:
                     row.rate, row.sample = int(row.sample / interval), 0
             rates = self._uid_rates(uid, previous, interval)
             self._spikes(now, rates)
+            while self.requests and now - next(iter(self.requests.values())).seen >= 12:
+                self.requests.popitem(last=False)
             self.files = OrderedDict((k, r) for k, r in self.files.items() if now - r.seen <= RETENTION)
             rows = [Transfer(**vars(r)) for r in reversed(self.files.values())]
             return rates, rows, list(reversed(self.spikes))
@@ -278,6 +365,9 @@ class NativeTransfers:
     def install(self):
         self._try("download", self._install_download)
         self._try("events", self._install_events)
+        if "download" in self.available:
+            self._try("baseline", lambda: setattr(self, "baseline", field(LOAD, "downloadedBytes")))
+            self._try("sources", self._install_sources)
         self._try("http_image", lambda: self._install_http(True))
         self._try("http_file", lambda: self._install_http(False))
 
@@ -299,6 +389,74 @@ class NativeTransfers:
         self.loader = jclass(M + "FileLoader")
         self.monitor.install(LOAD, "processRequestResult", (request, T + "TLRPC$TL_error"),
                              "boolean", self.download)
+
+    def _install_sources(self):
+        loader, doc, obj = M + "FileLoader", T + "TLRPC$Document", "java.lang.Object"
+        loc, string = M + "ImageLocation", "java.lang.String"
+        self.account = field(M + "BaseController", "currentAccount")
+        stream_args = (M + "FileLoadOperationStream", doc, loc, obj, "long", "boolean", "int")
+        # Newer seven-argument overloads delegate to the eight-argument one.
+        for args in (stream_args + ("int",), stream_args):
+            try:
+                self.monitor.install(loader, "loadStreamFile", args, LOAD, self.stream)
+            except Exception:
+                continue
+            self.available.add("stream")
+            break
+        self._try("queue", lambda: self.monitor.install(loader, "loadFile",
+                  (doc, obj, "int", "int"), "void", lambda p: self.file(p, "file")))
+        self._try("warmup", lambda: self.monitor.install(loader, "startVideoStream",
+                  (doc, obj), "void", lambda p: self.file(p, "warmup")))
+        self._try("preview", lambda: self.monitor.install(M + "ImageReceiver", "setImage",
+                  (loc, string, loc, string, loc, string, "android.graphics.drawable.Drawable",
+                   "long", string, obj, "int"), "void", self.preview, after=True))
+
+    def record(self, account, doc, parent, entry):
+        if doc is None or not str(doc.mime_type or "").startswith("video/"):
+            return
+        name = self.loader.getAttachFileName(doc)
+        if not name:
+            return
+        msg = parent if isinstance(parent, self.msg_class) else None
+        if msg is not None and int(msg.currentAccount) != account:
+            return
+        self.book.request(task_key("down", account, name), entry,
+                          bool(msg is not None and msg.putInDownloadsStore),
+                          message_tag(msg) if msg is not None else None, monotonic(), doc)
+
+    def preview(self, param):
+        if not self.monitor.tracing or param.args[0] is None:
+            return
+        receiver, parent = param.thisObject, param.args[9]
+        if not isinstance(parent, self.msg_class) or str(param.args[1]) != str(jclass(IMAGE).AUTOPLAY_FILTER):
+            return
+        cell = receiver.getParentView()
+        if (isinstance(cell, jclass("org.telegram.ui.Cells.ChatMessageCell"))
+                and receiver.equals(cell.getPhotoImage()) and parent.equals(cell.getMessageObject())):
+            self.record(int(parent.currentAccount), param.args[0].document, parent, "preview")
+
+    def stream(self, param):
+        if not self.monitor.tracing:
+            return
+        stream, doc, _, parent = (param.args[i] for i in range(4))
+        kind = str(stream.getClass().getName()) if stream is not None else ""
+        entry = {M + "AnimatedFileDrawableStream": "animation",
+                 M + "FileStreamLoadOperation": "player"}.get(kind, "unknown")
+        self.record(self.account.getInt(param.thisObject), doc, parent, entry)
+
+    def file(self, param, entry):
+        if self.monitor.tracing:
+            self.record(self.account.getInt(param.thisObject), param.args[0], param.args[1], entry)
+
+    def chat_details(self, parent):
+        try:
+            did = int(parent.getDialogId())
+            controller = jclass(M + "MessagesController").getInstance(parent.currentAccount)
+            chat = controller.getChat(jlong(-did)) if did < 0 else None
+            title = local_name(chat.title) if chat is not None else ""
+            return title, int(parent.getId())
+        except Exception:
+            return "", 0
 
     def _install_events(self):
         center = jclass(NOTIFICATIONS)
@@ -349,7 +507,8 @@ class NativeTransfers:
             key = task_key("down", account, jclass("java.lang.System").identityHashCode(operation))
         self.book.payload(key, token, count, int(operation.totalBytesCount),
                           lambda: self.metadata(operation, name), monotonic(),
-                          bool(operation.isPreloadVideoOperation()))
+                          bool(operation.isPreloadVideoOperation()),
+                          lambda: self.baseline.getLong(operation))
 
     def metadata(self, operation, name):
         kind = self.kinds.get(int(operation.getCurrentType()), "file")
@@ -382,7 +541,12 @@ class NativeTransfers:
                         height = min(int(attribute.w), int(attribute.h))
                     elif type_name == "TL_documentAttributeFilename" and not protected:
                         filename = local_name(attribute.file_name)
-                return FileInfo(kind, filename, rendition if kind == "video" else "", height, tag)
+                if height:
+                    kind = "video"
+                chat, mid = ("", 0)
+                if kind == "video" and not protected and getattr(self.monitor, "tracing", False):
+                    chat, mid = self.chat_details(parent)
+                return FileInfo(kind, filename, rendition if kind == "video" else "", height, tag, chat, mid)
             return FileInfo(kind, message=tag)
         except Exception:
             return FileInfo(kind)
@@ -420,6 +584,7 @@ class FloatingMonitor:
         self.item_views = []
         self.current = (None, [], [])
         self.message = None
+        self.expanded = None
 
     def t(self, zh, en):
         return zh if self.zh else en
@@ -552,6 +717,7 @@ class FloatingMonitor:
         self.monitor.redraw()
 
     def _clear(self):
+        self.expanded = None
         self.monitor.book.clear()
         self.current = (self.current[0], [], [])
         self.monitor.redraw()
@@ -644,6 +810,8 @@ class FloatingMonitor:
                                                 ("http_image", self.t("网络图片", "web images")),
                                                 ("http_file", self.t("网络文件", "web files")))
                    if source not in available]
+        if getattr(self.monitor, "tracing", False) and not {"stream", "queue", "preview", "warmup"} <= available:
+            missing.append(self.t("部分来源", "some sources"))
         if missing or self.monitor.observation_error:
             note = self.t("部分观察入口不可用", "Some observation hooks are unavailable")
             if missing:
@@ -651,7 +819,7 @@ class FloatingMonitor:
         else:
             note = self.t("最近 5 分钟 · 应用总流量含协议开销", "Last 5 minutes · App total includes protocol overhead")
         self._set_text(self.note, note)
-        self._render_rows(content or [(empty, "")])
+        self._render_rows(content or [(empty, "")], [] if self.show_spikes else transfers)
 
     def _row_text(self, row, now):
         info = row.info
@@ -686,9 +854,36 @@ class FloatingMonitor:
             details.append(self.t("实收 ", "Received ") + size_text(row.transferred))
         if row.rate and row.active(now):
             details.append(size_text(row.rate) + "/s")
-        return title, "  ·  ".join(details)
+        body = "  ·  ".join(details)
+        if row.direction == "down" and info.kind == "video":
+            expanded = self.expanded == row.number
+            source = row.trace.source if row.trace else "unknown"
+            title += "  ▴" if expanded else "  ▾"
+            if getattr(self.monitor, "tracing", True):
+                body += "\n" + self.t(*SOURCES[source])
+            if expanded:
+                if info.message_id:
+                    body += "\n" + (info.chat or self.t("消息", "Message")) + f"  #{info.message_id}"
+                if row.initial is not None:
+                    body += "\n" + self.t("首个分片前已有 ", "Before first observed part ") + size_text(row.initial)
+                    if row.initial > 0:
+                        body += self.t("（可能续传）", " (possible resume)")
+                if row.trace and row.trace.frames:
+                    body += "\n" + self.t("调用栈", "Call stack") + "\n" + "\n".join(row.trace.frames)
+        return title, body
 
-    def _render_rows(self, content):
+    def _toggle_details(self, number):
+        self.expanded = None if self.expanded == number else number
+        self.monitor.redraw()
+
+    def _click_row(self, index):
+        if self.show_spikes or index >= len(self.current[1]):
+            return
+        item = self.current[1][index]
+        if item.direction == "down" and item.info.kind == "video":
+            self._toggle_details(item.number)
+
+    def _render_rows(self, content, transfers):
         Linear = jclass("android.widget.LinearLayout")
         while len(self.item_views) < len(content):
             row = Linear(self.context)
@@ -700,8 +895,13 @@ class FloatingMonitor:
             row.addView(title)
             row.addView(detail)
             self.items.addView(row, Linear.LayoutParams(-1, -2))
+            # Bind once. Resolve the current row after live reordering.
+            index = len(self.item_views)
+            row.setOnClickListener(OnClickListener(lambda view, idx=index: self._click_row(idx)))
             self.item_views.append((row, title, detail))
-        for (row, title, detail), (heading, text) in zip(self.item_views, content):
+        for i, ((row, title, detail), (heading, text)) in enumerate(zip(self.item_views, content)):
+            item = transfers[i] if i < len(transfers) else None
+            row.setClickable(bool(item and item.direction == "down" and item.info.kind == "video"))
             row.setVisibility(0)
             self._set_text(title, heading)
             self._set_text(detail, text)
@@ -716,6 +916,7 @@ class Monitor:
         self.active = True
         self.observation_error = False
         self.floating = bool(plugin.get_setting(FLOATING, True))
+        self.tracing = bool(plugin.get_setting(TRACE, True))
         self.handles = []
         self.activity = None
         self.scheduled = False
@@ -854,8 +1055,24 @@ class TrafficMonitorPlugin(BasePlugin):
         return [
             Switch(key=FLOATING, text="显示悬浮球" if zh else "Show floating monitor", default=True,
                    on_change=self._floating_changed),
-            Text(text="查看网络传输" if zh else "View network transfers", accent=True, on_click=self._show),
+            Switch(key=TRACE, text="追踪视频来源" if zh else "Trace video requests", default=True,
+                   subtext="点视频记录查看消息、已有进度和调用栈。关闭会清空记录。" if zh else
+                   "Tap a video for the message, initial progress and stack. Turning off clears history.",
+                   on_change=self._trace_changed),
+            Text(text="打开流量面板" if zh else "Open traffic monitor", accent=True, on_click=self._show),
+            Text(text="清空监控记录" if zh else "Clear transfer history", on_click=self._clear),
         ]
+
+    def _clear(self, _view):
+        if self.monitor is not None:
+            run_on_ui_thread(self.monitor.overlay._clear)
+
+    def _trace_changed(self, value):
+        monitor = self.monitor
+        if monitor is not None:
+            monitor.tracing = bool(value)
+            if not monitor.tracing:
+                run_on_ui_thread(monitor.overlay._clear)
 
     def _floating_changed(self, value):
         monitor = self.monitor

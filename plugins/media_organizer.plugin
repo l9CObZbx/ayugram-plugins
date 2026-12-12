@@ -1,9 +1,9 @@
 """AyuGram native selection → local plan → confirmed reference-only sends."""
 __id__ = "media_organizer"
-__name__ = "Media Organizer"
-__description__ = "Sort, split and regroup eligible media without downloading or changing originals. 排序、拆分并重新分组，不下载文件或修改原消息。"
+__name__ = "媒体整理 · Media Organizer"
+__description__ = "拖动排序、拆分相册，预览确认后发送到聊天或话题。 / Regroup albums and confirm before sending."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.19"
+__version__ = "0.2.0"
 __category__ = ["chats", "tools"]
 
 from dataclasses import dataclass
@@ -140,8 +140,8 @@ def _grid_move(groups, source, target):
     return tuple(group for group in result if group)
 
 
-def _grid_dimensions(width, minimum, gutter):
-    columns = max(2, min(4, (width + gutter) // (minimum + gutter)))
+def _grid_dimensions(width, minimum, gutter, maximum=4):
+    columns = max(2, min(maximum, (width + gutter) // (minimum + gutter)))
     return columns, max(1, (width - gutter * (columns - 1)) // columns)
 
 
@@ -233,6 +233,7 @@ from java import cast, dynamic_proxy, jclass
 from java.lang import Long
 from java.lang.ref import WeakReference
 from ui.alert import AlertDialogBuilder
+from ui.settings import Switch, Divider
 
 
 def _selection_method():
@@ -342,6 +343,19 @@ class _Reply(dynamic_proxy(jclass(_JAVA + "tgnet.RequestDelegate"))):
 
 
 class MediaOrganizer(BasePlugin):
+    def create_settings(self):
+        t = self._t
+        return [
+            Switch(key="show_thumbnails", default=True, text=t("Show thumbnails", "显示缩略图"),
+                   subtext=t("Turn off to use icons without requesting preview images.",
+                             "关闭后仅显示图标，整理时不请求缩略图。")),
+            Switch(key="large_tiles", default=False, text=t("Larger tiles", "放大网格"),
+                   subtext=t("More room to drag items. Reopen the editor to apply.",
+                             "增大拖动区域，重新打开整理页生效。")),
+            Divider(text=t("Select media in a chat. Review groups and the destination before sending. Originals stay in place.",
+                           "多选媒体后点整理图标。确认分组和目标再发送，原消息保留。")),
+        ]
+
     def on_plugin_load(self):
         self.active = False
         self.views = []
@@ -783,7 +797,8 @@ class MediaOrganizer(BasePlugin):
         cap = 320
         icons = jclass("android.R$drawable")
         icon = int(icons.ic_menu_gallery if entry.kind in ("photo", "video") else icons.ic_menu_agenda)
-        if entry.kind in ("photo", "video") and not getattr(entry.media, "spoiler", True):
+        if (getattr(self, "show_thumbnails", True) and entry.kind in ("photo", "video")
+                and not getattr(entry.media, "spoiler", True)):
             ref = entry.media.photo if entry.kind == "photo" else entry.media.document
             sizes = ref.sizes if entry.kind == "photo" else ref.thumbs
             if sizes is not None:
@@ -810,6 +825,8 @@ class MediaOrganizer(BasePlugin):
         ctx = chat.getParentActivity()
         if ctx is None:
             return
+        self.show_thumbnails = self.get_setting("show_thumbnails", True)
+        large = self.get_setting("large_tiles", False)
         groups = _original_groups(entries)
         epoch = self.epoch
         t, dp = self._t, self._dp
@@ -1132,7 +1149,7 @@ class MediaOrganizer(BasePlugin):
                 return
             panels.clear()
             listing.removeAllViews()
-            columns, side = _grid_dimensions(width, dp(48), gutter)
+            columns, side = _grid_dimensions(width, dp(76 if large else 48), gutter, 3 if large else 4)
             for gi, group in enumerate((*groups, ())):
                 title = (t(f"Group {gi+1} · {len(group)} items", f"第 {gi+1} 组 · {len(group)} 项")
                          if group else t("Drop here to create a group", "拖到这里新建组"))

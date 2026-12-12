@@ -1,5 +1,13 @@
 # Changelog / 更新日志
 
+## 0.2.0 — Android test preview / 安卓测试预览
+
+- Cache First adds an opt-in local-only chat preview mode and a cache notice switch. 缓存优先播放增加仅本地自动预览和提示开关。
+- Traffic Monitor adds expandable video request details and a trace switch. 流量监控支持展开视频来源、已有进度和调用栈，可关闭追踪。
+- Batch Download can skip metered networks before queuing. 批量缓存增加计费网络限制，入队后仍由客户端处理。
+- Media Organizer adds icon-only previews and larger tiles. 媒体整理可关闭缩略图或放大网格。
+- All four plugin IDs and previous setting keys are preserved. 保留原安装 ID 和旧设置键。
+
 ## Traffic Monitor 0.1.0 — Android test preview / 安卓测试预览
 
 - Add an in-app traffic bubble with native download and upload details, app traffic rates, and a separate history of spikes without a matching file event.

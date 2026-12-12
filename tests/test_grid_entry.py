@@ -44,6 +44,7 @@ class GridEntryTest(unittest.TestCase):
     def test_selection_toolbar_grid_drag_and_share(self):
         m, _ = sdk.OrganizerSDKImportTest().load([])
         p = m.MediaOrganizer()
+        p.get_setting = lambda key, default: default
         p.active, p.epoch, p.busy, p.views, p._selection = True, object(), False, [], None
         p._t, p._dp = lambda en, zh: en, int
         p.classes = dict(Mark=NS(msg_media=1), Theme=Mock())

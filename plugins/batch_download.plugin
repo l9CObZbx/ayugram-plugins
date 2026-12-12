@@ -5,7 +5,7 @@ from android_utils import OnClickListener, run_on_ui_thread
 from base_plugin import BasePlugin, MethodHook
 import hook_utils
 from java import jclass, jlong
-from ui.settings import Switch
+from ui.settings import Switch, Divider
 
 try:
     from ui.bulletin import BulletinHelper
@@ -13,14 +13,15 @@ except ImportError:
     BulletinHelper = None
 
 __id__ = "ayu_batch_download"
-__name__ = "Batch Download"
-__description__ = "Queue selected chat media in the native cache / 批量缓存选中的聊天媒体"
+__name__ = "批量缓存 · Batch Download"
+__description__ = "多选图片、视频和文件加入本地缓存，可限制网络类型。 / Cache selected media with network controls."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.19"
+__version__ = "0.2.0"
 __category__ = ["media", "chats", "tools"]
 
 ITEM = 0x61797501
 WIFI = "wifi_only"
+UNMETERED = "unmetered_only"
 CHAT = "org.telegram.ui.ChatActivity"
 MESSENGER = "org.telegram.messenger."
 TLRPC = "org.telegram.tgnet.TLRPC$"
@@ -146,14 +147,21 @@ class _After(MethodHook):
 
 class BatchDownload(BasePlugin):
     def create_settings(self):
-        return [Switch(key=WIFI, text=self._t("Wi-Fi only", "仅允许 Wi-Fi"),
-                       default=False,
-                       subtext=self._t("Check when adding downloads; network changes after queuing follow Telegram.",
-                                       "加入队列时检查；入队后切换网络遵循 Telegram 原生行为。"))]
+        t = self._t
+        return [
+            Switch(key=WIFI, text=t("Wi-Fi only", "仅限 Wi-Fi"), default=False,
+                   subtext=t("Check Wi-Fi before each item enters the queue.", "每项入队前检查 Wi-Fi 连接。")),
+            Switch(key=UNMETERED, text=t("Skip metered networks", "禁止在计费网络下入队"), default=False,
+                   subtext=t("Uses Android’s network flag, including for hotspots.",
+                             "按安卓标记判断，可拦截标为计费的热点。")),
+            Divider(text=t("Select media in a chat and tap the cache icon. Telegram handles network changes after queuing.",
+                           "聊天中多选媒体，点顶部缓存图标。入队后切换网络由客户端处理。")),
+        ]
 
     def _t(self, en, zh):
         try:
-            return zh if str(jclass("java.util.Locale").getDefault().getLanguage()) == "zh" else en
+            locale = jclass(MESSENGER + "LocaleController").getInstance().getCurrentLocale()
+            return zh if str(locale.getLanguage()) == "zh" else en
         except Exception:
             return en
 
@@ -405,7 +413,9 @@ class BatchDownload(BasePlugin):
         return READY if self._private_write_allowed(chat, row, reasons) else STORAGE
 
     def _wifi(self, context):
-        if not self.get_setting(WIFI, False):
+        wifi = self.get_setting(WIFI, False)
+        unmetered = self.get_setting(UNMETERED, False)
+        if not wifi and not unmetered:
             return True
         try:
             manager = context.getSystemService("connectivity")
@@ -414,7 +424,8 @@ class BatchDownload(BasePlugin):
                 return False
             caps = manager.getNetworkCapabilities(network)
             nc = jclass("android.net.NetworkCapabilities")
-            return bool(caps is not None and caps.hasTransport(nc.TRANSPORT_WIFI))
+            return bool(caps is not None and (not wifi or caps.hasTransport(nc.TRANSPORT_WIFI))
+                        and (not unmetered or caps.hasCapability(nc.NET_CAPABILITY_NOT_METERED)))
         except Exception:
             return False
 
@@ -514,7 +525,7 @@ class BatchDownload(BasePlugin):
             context = chat.getParentActivity()
             if context is None:
                 return
-            wifi_message = self._t("Connect to Wi-Fi before queuing media.", "连接 Wi-Fi 后再批量缓存。")
+            wifi_message = self._t("Check the plugin’s network restrictions.", "当前网络不符合批量缓存设置。")
             loader = self._loader.getInstance(chat.getCurrentAccount())
             roots = self._storage_roots(context)
             reasons = Counter()
@@ -591,10 +602,10 @@ class BatchDownload(BasePlugin):
                 if unknown:
                     body += self._t(f" + {unknown} unknown sizes", f" + {unknown} 项大小未知")
                 if wifi_blocked:
-                    body += self._t(" · Wi-Fi disconnected", " · Wi-Fi 已断开")
+                    body += self._t(" · Network blocked", " · 网络条件已变化")
                 self._finish_selection(chat, body)
             elif wifi_blocked:
-                self._notice(chat, self._t("Wi-Fi required", "需要 Wi-Fi"))
+                self._notice(chat, self._t("Check network settings", "请检查网络限制"))
             elif skipped[FAILED]:
                 self._notice(chat, self._t("Could not queue", "未能加入队列"))
             else:

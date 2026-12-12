@@ -3,13 +3,13 @@ from collections import Counter
 from dataclasses import dataclass
 from base_plugin import BasePlugin, MethodHook
 from java import jclass, jint, jlong
-from ui.settings import Divider, Text
+from ui.settings import Divider, Text, Switch
 
 __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
-__description__ = "完整缓存直接播放，跳过这条视频的其他画质预览请求 / Play complete cached video directly."
+__description__ = "全屏优先播放完整缓存，可让聊天列表只预览本地视频。 / Prefer cached playback and optional local-only previews."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.7"
+__version__ = "0.2.0"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -17,6 +17,8 @@ M = "org.telegram.messenger."
 TL = "org.telegram.tgnet.TLRPC$"
 VIEWER = "org.telegram.ui.PhotoViewer"
 AUTO = -1
+LOCAL_PREVIEW = "cached_chat_previews"
+CELL = "org.telegram.ui.Cells.ChatMessageCell"
 
 
 def items(values):
@@ -184,6 +186,8 @@ def quality_label(quality):
 
 
 def viewer_notice(plugin, zh, en, warning=False, single=False):
+    if not warning and not plugin.show_notice:
+        return
     try:
         from android_utils import run_on_ui_thread
 
@@ -618,22 +622,79 @@ class ManifestDownloadHook(MethodHook):
             p.counts["清单请求检查异常 " + type(exc).__name__] += 1
 
 
+def preview_path(msg):
+    """Inspect the list's own representations without starting a player or a download."""
+    if msg.hasVideoQualities():
+        # Only inspect native file URIs on scroll. Never synchronously refresh
+        # every stream/manifest through FilePathDatabase on the UI thread.
+        ranked = sorted(items(msg.videoQualities),
+                        key=lambda q: (int(q.width) * int(q.height), bool(q.original)), reverse=True)
+        for quality in ranked:
+            for source in items(quality.uris):
+                if complete(source, msg):
+                    return source.uri.getPath()
+        return None
+    raw = msg.messageOwner
+    doc = raw.media.document
+    if doc.size <= 0:
+        return None
+    if raw.attachPath and msg.attachPathExists:
+        file = jclass("java.io.File")(raw.attachPath)
+        if file.isFile() and int(file.length()) == int(doc.size):
+            return raw.attachPath
+    loader = jclass(M + "FileLoader").getInstance(msg.currentAccount)
+    for cache_only in (False, True):
+        file = loader.getPathToAttach(doc, cache_only)
+        if file is not None and file.isFile() and int(file.length()) == int(doc.size):
+            return file.getAbsolutePath()
+    return None
+
+
+def chat_preview(plugin, param):
+    receiver = param.thisObject
+    cell = receiver.getParentView()
+    if not isinstance(cell, jclass(CELL)) or not receiver.equals(cell.getPhotoImage()):
+        return False
+    msg = param.args[9]
+    if msg is None or not msg.equals(cell.getMessageObject()) or not eligible(msg):
+        return False
+    # Leave the native picture, stripped thumbnail, placeholder and parent intact.
+    # A failed file check must never fall back to a remote video.
+    replacement = None
+    try:
+        if jclass(M + "SharedConfig").isAutoplayVideo():
+            path = preview_path(msg)
+            if path:
+                replacement = jclass(M + "ImageLocation").getForVideoPath(path)
+    except Exception as exc:
+        plugin.counts["预览缓存检查异常 " + type(exc).__name__] += 1
+    param.args[0] = replacement
+    if replacement is None:
+        param.args[1] = None
+    plugin.counts["列表仅封面" if replacement is None else "列表本地预览"] += 1
+    return True
+
+
 class PreviewHook(MethodHook):
     def __init__(self, plugin):
         self.plugin = plugin
 
     def before_hooked_method(self, param):
         p = self.plugin
-        if p.local is None or not on_ui_thread():
+        if not p.active or (not p.cached_previews and p.local is None) or not on_ui_thread():
             return
         try:
             # ChatMessageCell uses the media slot and the native video autoplay filter.
             media = param.args[0]
-            if media is None or document_key(media.document) not in p.local.videos:
+            if media is None:
                 return
             loader = jclass(M + "ImageLoader")
             filters = str(loader.AUTOPLAY_FILTER), str(loader.AUTOPLAY_FILTER_NONLOOP)
             if str(param.args[1]) not in filters:
+                return
+            if p.cached_previews and chat_preview(p, param):
+                return
+            if p.local is None or document_key(media.document) not in p.local.videos:
                 return
             local = p.local_for(param.args[9])
             if local is not None:
@@ -695,6 +756,8 @@ class StartupHook(MethodHook):
 
 
 class CacheFirstPlayback(BasePlugin):
+    show_notice = True
+    cached_previews = False
     active = False
     direct = False
     track_preparation = False
@@ -818,13 +881,15 @@ class CacheFirstPlayback(BasePlugin):
     def on_plugin_load(self):
         if self.active:
             return
+        self.show_notice = bool(self.get_setting("show_notice", True))
+        self.cached_previews = bool(self.get_setting(LOCAL_PREVIEW, False))
         self.handles = []
         self.counts = Counter()
         array, quality = "java.util.ArrayList", P + "$Quality"
         try:
             self._install("getSavedQuality", (array, M + "MessageObject"), quality, True, StartupHook)
             self.active = True
-            self.status = "已挂钩 · D6"
+            self.status = "播放检测已启用"
         except Exception as exc:
             self.status = "挂钩失败 · " + type(exc).__name__
             return
@@ -839,6 +904,15 @@ class CacheFirstPlayback(BasePlugin):
                 self.status += " · 单档提示不可用 " + type(exc).__name__
         except Exception as exc:
             self.status += " · 单档提示不可用 " + type(exc).__name__
+        location, string = M + "ImageLocation", "java.lang.String"
+        try:
+            self._install("setImage", (location, string, location, string, location, string,
+                                       "android.graphics.drawable.Drawable", "long", string,
+                                       "java.lang.Object", "int"),
+                          "void", False, PreviewHook, M + "ImageReceiver")
+        except Exception as exc:
+            self.status += " · 预览直读不可用 " + type(exc).__name__
+
         try:
             self._install("setSelectedQuality", ("boolean", quality), "void", False, SelectionHook)
             self._install("makeManifest", (array,), "android.net.Uri", False, ManifestHook)
@@ -888,15 +962,6 @@ class CacheFirstPlayback(BasePlugin):
                           "void", False, ManifestDownloadHook, M + "FileLoader")
         except Exception as exc:
             self.status += " · 清单过滤不可用 " + type(exc).__name__
-        location, string = M + "ImageLocation", "java.lang.String"
-        try:
-            self._install("setImage", (location, string, location, string, location, string,
-                                       "android.graphics.drawable.Drawable", "long", string,
-                                       "java.lang.Object", "int"),
-                          "void", False, PreviewHook, M + "ImageReceiver")
-        except Exception as exc:
-            self.status += " · 预览直读不可用 " + type(exc).__name__
-
     def on_plugin_unload(self):
         self.active = self.direct = self.observe_downloads = False
         self.track_preparation = False
@@ -930,8 +995,24 @@ class CacheFirstPlayback(BasePlugin):
             for key, value in self.counts.items()
         ]
 
+    def _previews_changed(self, enabled):
+        self.cached_previews = bool(enabled)
+
+    def _notice_changed(self, enabled):
+        self.show_notice = bool(enabled)
+
     def create_settings(self):
+        try:
+            zh = str(jclass(M + "LocaleController").getInstance().getCurrentLocale().getLanguage()) == "zh"
+        except Exception:
+            zh = False
         return [
-            Divider(text="AyuGram 20261104 Full · v" + __version__),
-            Text(text="查看播放结果", create_sub_fragment=self._status),
+            Switch(key=LOCAL_PREVIEW, default=False, on_change=self._previews_changed,
+                   text="仅自动播放已缓存的视频" if zh else "Autoplay cached videos only",
+                   subtext="需开启「省电模式 → 自动播放视频」。没有完整缓存时只显示封面，重新进入聊天生效。"
+                   if zh else "Enable Power Saving → Autoplay Videos. Reopen chat to show covers for uncached videos."),
+            Switch(key="show_notice", default=True, on_change=self._notice_changed,
+                   text="显示本地播放提示" if zh else "Show cache notice",
+                   subtext="关闭不影响缓存选档和离线提醒。" if zh else "Offline warnings remain enabled."),
+            Text(text="播放记录与诊断" if zh else "Playback diagnostics", create_sub_fragment=self._status),
         ]

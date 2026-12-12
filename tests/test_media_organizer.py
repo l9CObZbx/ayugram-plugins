@@ -119,6 +119,7 @@ class GridPlanTest(unittest.TestCase):
 
     def test_grid_uses_content_pixels(self):
         dimensions = fixture["_grid_dimensions"]
+        self.assertEqual(dimensions(354, 76, 3, 3)[0], 3)
         for width, columns in ((354, 4), (201, 4), (200, 3), (149, 2)):
             count, side = dimensions(width, 48, 3)
             self.assertEqual(count, columns)
@@ -321,6 +322,17 @@ class PacketTest(unittest.TestCase):
 
 
 class ThumbnailTest(unittest.TestCase):
+    def test_icon_mode_never_requests_a_thumbnail(self):
+        plugin = Plugin()
+        plugin.show_thumbnails = False
+        plugin._dp = int
+        view = Mock()
+        plugin.classes = {"Thumb": lambda ctx: view}
+        with patch.dict(fixture, {"jclass": lambda _: NS(ic_menu_gallery=1)}):
+            plugin._thumbnail(Mock(), 1, item(1, "video", media=NS(spoiler=False)))
+        view.setImageResource.assert_called_once_with(1)
+        view.setImage.assert_not_called()
+
     def test_snapshot_still_uses_native_attachment_for_thumbnail(self):
         plugin, ctx, location = Plugin(), Mock(), Mock()
         plugin._dp = int
