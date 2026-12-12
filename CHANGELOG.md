@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Media Organizer 0.3.0 — Android test preview / 安卓测试预览
+
+- Edit in a Telegram bottom sheet. Drag tiles immediately, tap to select across groups, move to a highlighted group, or create groups. Undo up to 30 edits or restore the opening selection. Destination confirmation is unchanged.
+- 整理页改用原生底部抽屉。直接拖动或点按多选，支持批量移动、新建组、移除和组菜单。可撤销最近 30 步，全部重置可找回移除项。保留发送前确认。
+
 ## Media Organizer 0.2.1 — Android test preview / 安卓测试预览
 
 - Allow eligible older media in a verified successor supergroup. Show one short hint for empty selections and a skipped count for partial selections.

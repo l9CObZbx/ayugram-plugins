@@ -29,10 +29,12 @@ Saved Messages and a private test chat. Start with one plugin enabled.
    Check separate numbered headers and counts. On a regular phone ten square tiles should wrap
    4+4+2, flush left. In split screen check four columns while four 48dp tiles plus gutters fit,
    then three, then two. Test landscape, large text, light and dark themes.
-2. Short-tap a tile and use Move / split or Remove. Check the duration on a video and the
+2. Tap multiple tiles and use Move, New group or Remove. Check target highlights,
+   undo, reset, and the empty editor. Try merge, reverse and split from a group menu.
+   Verify that a cancelled sheet never opens the destination picker. Check the duration on a video and the
    icon and extension on a document. Check dark and light dialogs and spoiler placeholders.
    With auto-download off, compare native transfer state before and after opening the editor.
-3. Long-press and move across a card center, a gutter, a group header and unused slots
+3. Drag immediately across a card center, a gutter, a group header and unused slots
    in the last row. Check the square placeholder, neighboring tiles and position label.
    Release and compare the resulting sequence with the last preview. Try both sides of
    a group boundary, full and incompatible groups, a singleton and the new-group target.
@@ -58,8 +60,8 @@ step number, and a sanitized error. No private conversation content is required.
 
 先只启用「批量缓存」，拿收藏消息中的自有视频试下载、断网和拖到中段播放。
 再从聊天多选栏打开「媒体整理」。选中自己的两组相册与一条单独媒体，比较拖动前后的组号和数量。
-短按格子可选「移动 / 拆组」或「移除」。拖动时格子左半边插在前面，右半边插在后面；
-末行空位表示追加，下一组标题表示插在该组开头，底部标题用于新建组。需要一次性分组时，在「更多 → 按数量分组」选择每组上限。在「分享至…」选择目标，到确认页取消即可完成真机编辑器走查。
+点按多选，测试移动、新建组和移除，再撤销或全部重置。滑动组标题滚动；多选时也可以滑动缩略图浏览。拖动时格子左半边插在前面，右半边插在后面；
+末行空位表示追加，两组间的「＋ 新建组」用于插入新组，下一组标题表示插在该组开头，底部标题用于新建组。需要一次性分组时，在「更多 → 按数量分组」选择每组上限。在「分享至…」选择目标，到确认页取消即可完成真机编辑器走查。
 
 ## 本地回归与真机复测 / Local coverage
 

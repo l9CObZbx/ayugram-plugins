@@ -47,16 +47,16 @@
     {
       "id": "media_organizer",
       "name": "媒体整理 · Media Organizer",
-      "description": "拖动排序、拆分相册，预览确认后发送到聊天或话题。 / Regroup albums and confirm before sending.",
+      "description": "直接拖动、批量分组、撤销，确认后发送。 / Drag, select, regroup and undo before sharing.",
       "author": "ayugram-plugins contributors",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "category": [
         "chats",
         "tools"
       ],
       "file": "plugins/media_organizer.plugin",
-      "sha256": "da5b400d3fab84a6cdbaeb0b7744f9308ba2397f08c7c425ad96036d65d6f512",
-      "size": 78654
+      "sha256": "4d92369dcec560eb542d8dd27f443fb45eb2943065ad1c31aee734ef86056e05",
+      "size": 94532
     }
   ]
 }

@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "plugins/media_organizer.plugin"
 TREE = ast.parse(SOURCE.read_text(encoding="utf-8"), str(SOURCE))
-NATIVE_ONLY = {"_Hook", "_Drop", "_Layout", "_Attach", "_Chooser", "_Reply"}
+NATIVE_ONLY = {"_Touch", "_Hook", "_Drop", "_Layout", "_Attach", "_Chooser", "_Reply"}
 fixture = {"BasePlugin": object, "Long": int, "__name__": __name__}
 # Keep every production method and pure helper. Skip imports/proxy types unavailable on CPython.
 safe = [
@@ -116,6 +116,39 @@ class GridPlanTest(unittest.TestCase):
             self.assertIsNone(fixture["_grid_move"](groups, (0, 0), (dest, 0)))
         for g in groups:
             self.assertEqual(plan(g, 10), (g,))
+
+    def test_batch_moves_follow_grid_order_and_keep_other_groups(self):
+        batch = fixture["_batch"]
+        a, b, c, d = map(item, range(4))
+        groups = ((a, b), (c,), (d,))
+        keys = {c.key, a.key}
+        self.assertEqual(batch(groups, keys, 2), ((b,), (d, a, c)))
+        self.assertEqual(batch(groups, keys, 3), ((b,), (d,), (a, c)))
+        self.assertEqual(batch(groups, keys), ((b,), (d,)))
+        self.assertEqual(batch(groups, keys, 0), ((b, a, c), (d,)))
+        self.assertEqual(batch(groups, {a.key, b.key, c.key, d.key}), ())
+        self.assertIsNone(batch(groups, keys, 4))
+        self.assertEqual(groups, ((a, b), (c,), (d,)))
+
+    def test_batch_respects_limits_and_families(self):
+        batch = fixture["_batch"]
+        group = tuple(map(item, range(10)))
+        extra = item(11)
+        gif = item(12, "gif")
+        groups = (group, (extra,), (gif,))
+        self.assertIsNone(batch(groups, {extra.key}, 0))
+        self.assertIsNone(batch(groups, {gif.key}, 1))
+        keys = {e.key for g in groups for e in g}
+        self.assertEqual(batch(groups, keys, 3), groups)
+        self.assertIsNone(fixture["_merge_next"](groups, 0))
+        self.assertIsNone(fixture["_merge_next"](groups, 1))
+
+    def test_insert_between_groups_preserves_original_boundary(self):
+        insert = fixture["_insert_group"]
+        a, b, c, d = map(item, range(4))
+        groups = ((a,), (b, c), (d,))
+        self.assertEqual(insert(groups, (0, 0), 2), ((b, c), (a,), (d,)))
+        self.assertEqual(insert(groups, (1, 1), 1), ((a,), (c,), (b,), (d,)))
 
     def test_grid_uses_content_pixels(self):
         dimensions = fixture["_grid_dimensions"]

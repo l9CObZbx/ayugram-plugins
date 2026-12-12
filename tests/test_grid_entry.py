@@ -44,6 +44,7 @@ class GridEntryTest(unittest.TestCase):
     def test_selection_toolbar_grid_drag_and_share(self):
         m, _ = sdk.OrganizerSDKImportTest().load([])
         p = m.MediaOrganizer()
+        p.dialogs = []
         p.get_setting = lambda key, default: default
         p.active, p.epoch, p.busy, p.views, p._selection = True, object(), False, [], None
         p._t, p._dp = lambda en, zh: en, int
@@ -68,16 +69,39 @@ class GridEntryTest(unittest.TestCase):
         Widget.VISIBLE, Widget.GONE, Widget.INVISIBLE, Widget.LAYOUT_DIRECTION_LTR = 0, 8, 4, 0
         Widget.DragShadowBuilder = staticmethod(lambda v: v)
         event = NS(ACTION_DROP=3, ACTION_DRAG_ENDED=4, ACTION_DRAG_LOCATION=2, ACTION_DRAG_EXITED=6)
+        sheet = Widget()
+        def lookup(name):
+            if name.endswith(".BottomSheet"):
+                return lambda *a: sheet
+            return Widget
+
+        def click(view):
+            view.setOnClickListener.call_args.args[0](view)
+
+        def touch(tile, code, x):
+            event = NS(getActionMasked=lambda: code, getRawX=lambda: x, getRawY=lambda: 50)
+            return tile.setOnTouchListener.call_args.args[0].onTouch(tile, event)
+
+        def start(tile):
+            tile.performClick.side_effect = lambda: click(tile)
+            if not touch(tile, 0, 0):
+                return False
+            return touch(tile, 2, 15)
+
         with patch.multiple(m, View=Widget, LinearLayout=Widget, ScrollView=Widget, DragEvent=event,
-                            jclass=lambda name: Widget, OnClickListener=lambda fn: fn,
-                            OnLongClickListener=lambda fn: fn, run_on_ui_thread=lambda fn, *_: fn(),
+                            jclass=lookup, OnClickListener=lambda fn: fn,
+                            run_on_ui_thread=lambda fn, *_: fn(),
                             Build=NS(VERSION=NS(SDK_INT=23)), ClipData=Mock(),
                             WeakReference=lambda value: NS(get=lambda: value)):
             p._after_selection(chat)
             action.setOnClickListener.call_args.args[0](action)
             p._alert.assert_not_called()
-            wrap = builder.set_view.call_args.args[0]
-            _, scroll = wrap.children
+            sheet.show.assert_called_once()
+            sheet.setCanDismissWithSwipe.assert_called_once_with(True)
+            root = sheet.setCustomView.call_args.args[0]
+            wrap, = root.children
+            _, bar, info, scroll, footer = wrap.children
+            _, undo, more, close = bar.children
             listing, = scroll.children
             layout = listing.addOnLayoutChangeListener.call_args.args[0]
             layout.onLayoutChange(listing, 0, 0, 320, 500, 0, 0, 0, 0)
@@ -87,8 +111,40 @@ class GridEntryTest(unittest.TestCase):
             self.assertEqual([c.params.leftMargin for c in cells[:4]], [0, 80, 160, 240])
             self.assertTrue(all(c.params.args == (77, 77, 51) for c in cells))
             source = cells[0]
-            source.setOnClickListener.call_args.args[0](source)
-            self.assertEqual(builder.set_items.call_args.args[0], ["Move / split…", "Remove"])
+            source.performClick.side_effect = lambda: click(source)
+            touch(source, 0, 1)
+            touch(source, 2, 3)
+            touch(source, 1, 3)
+            source.startDrag.assert_not_called()
+            source.setSelected.assert_called_with(True)
+            click(cells[1])
+            self.assertEqual(len(footer.children), 3)
+            self.assertFalse(touch(cells[1], 0, 1))
+            click(footer.children[0])
+            click(second_grid.children[0])
+            self.assertEqual([len(g.children)-1 for g in listing.children[1::2]], [8, 3, 0])
+            click(undo)
+            self.assertEqual([len(g.children)-1 for g in listing.children[1::2]], [10, 1, 0])
+            for grid in listing.children[1:4:2]:
+                for tile in grid.children[:-1]:
+                    click(tile)
+            click(footer.children[2])
+            self.assertEqual(len(listing.children), 2)
+            footer.children[-1].setEnabled.assert_called_with(False)
+            click(footer.children[-1])
+            sheet.dismiss.assert_not_called()
+            click(undo)
+            first_grid, second_grid = listing.children[1], listing.children[3]
+            cells = first_grid.children[:-1]
+            source = cells[0]
+            other = second_grid.children[0]
+            self.assertTrue(start(other))
+            first_grid.setAlpha.assert_called_with(0.32)
+            scroll.setOnDragListener.call_args.args[0].onDrag(scroll, NS(getAction=lambda: 4))
+            first_grid.setAlpha.assert_called_with(1.0)
+            touch(source, 0, 2)
+            touch(source, 3, 2)
+            source.performClick.assert_not_called()
             listener = scroll.setOnDragListener.call_args.args[0]
             scroll.getScrollY.return_value = 20
             scroll.getHeight.return_value = 440
@@ -99,9 +155,8 @@ class GridEntryTest(unittest.TestCase):
             def drag(action, x=0, y=0):
                 return listener.onDrag(scroll, NS(getAction=lambda: action, getX=lambda: x, getY=lambda: y))
 
-            start = source.setOnLongClickListener.call_args.args[0]
             self.assertTrue(start(source))
-            for x, y, marker_x in ((5, 257, 0), (34, 310, 0), (45, 310, 80), (305, 310, 80)):
+            for x, y, marker_x in ((5, 269, 0), (34, 310, 0), (45, 310, 80), (305, 310, 80)):
                 self.assertTrue(drag(2, x, y))
                 second_grid.children[-1].setTranslationX.assert_called_with(float(marker_x))
                 second_grid.children[-1].setVisibility.assert_called_with(Widget.VISIBLE)
@@ -121,48 +176,61 @@ class GridEntryTest(unittest.TestCase):
             self.assertTrue(drag(3, 121, 45))
             self.assertEqual(source.startDrag.call_count, 3)
             p._destinations.assert_not_called()
-            share = builder.set_positive_button.call_args_list[0].args[1]
-            share()
-            plan = p._destinations.call_args.args[2]
-            self.assertEqual(plan, ((entries[1], entries[0], *entries[2:10]), (entries[10],)))
-            # Non-drag path: tap → Move / split → New group.
+            plan = ((entries[1], entries[0], *entries[2:10]), (entries[10],))
             first = listing.children[1].children[0]
-            first.setOnClickListener.call_args.args[0](first)
-            builder.set_items.call_args.args[1](None, 0)
-            labels, pick = builder.set_items.call_args.args
-            self.assertEqual(labels[-1], "New group")
-            pick(None, len(labels) - 1)
-            share()
-            self.assertEqual(p._destinations.call_args.args[2], (plan[0][1:], plan[1], (entries[1],)))
-            # Bulk regroup remains available from More, without altering media order.
-            more = wrap.children[0].children[1]
-            more.setOnClickListener.call_args.args[0](more)
+            click(first)
+            click(footer.children[1])
+            self.assertEqual([len(g.children)-1 for g in listing.children[1::2]], [9, 1, 1, 0])
+            click(listing.children[1].children[0])
+            click(footer.children[2])
+            self.assertEqual(len(listing.children[1].children), 9)
+            click(undo)
+            click(more)
             actions, pick = builder.set_items.call_args.args
             pick(None, actions.index("Regroup by size"))
             sizes, pick = builder.set_items.call_args.args
             pick(None, sizes.index("5"))
-            share()
-            regrouped = p._destinations.call_args.args[2]
-            self.assertEqual(tuple(map(len, regrouped)), (5, 5, 1))
-            self.assertEqual(tuple(e for group in regrouped for e in group),
-                             (*plan[0][1:], *plan[1], entries[1]))
+            ordered = (*plan[0][1:], *plan[1], entries[1])
+            regrouped = (ordered[:5], ordered[5:10], ordered[10:])
+            self.assertEqual([len(g.children)-1 for g in listing.children[1::2]], [5, 5, 1, 0])
+            click(listing.children[0].children[1])
+            actions, pick = builder.set_items.call_args.args
+            pick(None, actions.index("Merge with next group"))
+            self.assertEqual([len(g.children)-1 for g in listing.children[1::2]], [10, 1, 0])
+            click(undo)
+            click(more)
+            actions, pick = builder.set_items.call_args.args
+            pick(None, actions.index("Reset all"))
+            self.assertEqual([len(g.children)-1 for g in listing.children[1::2]], [10, 1, 0])
+            click(undo)
             # Commit across groups into an unused final-row slot on modern Android.
             m.Build.VERSION.SDK_INT = 24
             for view, top in zip(listing.children, (0, 30, 190, 220, 380, 410, 490, 520)):
                 view.getTop.return_value = top
             cross = listing.children[1].children[1]
-            self.assertTrue(cross.setOnLongClickListener.call_args.args[0](cross))
+            self.assertTrue(start(cross))
             cross.startDragAndDrop.assert_called_once()
             drag(2, 285, 325)
             marker = listing.children[3].children[-1]
             marker.setTranslationX.assert_called_with(80.0)
             marker.setTranslationY.assert_called_with(80.0)
             self.assertTrue(drag(3, 285, 325))
-            share()
+            click(footer.children[-1])
+            sheet.dismiss.assert_called_once()
+            p._destinations.assert_not_called()
+            attachment = wrap.addOnAttachStateChangeListener.call_args.args[0]
+            attachment.onViewDetachedFromWindow(wrap)
+            p._destinations.assert_called_once()
             self.assertEqual(p._destinations.call_args.args[2],
                              ((regrouped[0][0], *regrouped[0][2:]),
                               (*regrouped[1], regrouped[0][1]), regrouped[2]))
-            attachment = wrap.addOnAttachStateChangeListener.call_args.args[0]
-            attachment.onViewDetachedFromWindow(wrap)
             self.assertFalse(start(source))
             self.assertEqual(listing.children, [])
+            attachment.onViewDetachedFromWindow(wrap)
+            p._destinations.assert_called_once()
+            p._destinations.reset_mock()
+            p._editor(chat, 2, entries, 0)
+            reopened = sheet.setCustomView.call_args.args[0].children[0]
+            click(reopened.children[-1].children[0])
+            reopened.addOnAttachStateChangeListener.call_args.args[0].onViewDetachedFromWindow(reopened)
+            p._destinations.assert_not_called()
