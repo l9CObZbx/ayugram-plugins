@@ -52,7 +52,7 @@ class GridEntryTest(unittest.TestCase):
         p._label = lambda *args, **kwargs: Widget()
         p._thumbnail = lambda *args: Widget()
         ctx, chat, menu, action = Mock(), Mock(), Mock(), Mock()
-        ctx.getResources.return_value.getConfiguration.return_value.screenHeightDp = 800
+        ctx.getResources.return_value.getConfiguration.return_value = NS(screenHeightDp=800, fontScale=1.0)
         chat.getParentActivity.return_value = ctx
         menu.getItem.return_value = None
         menu.addItem.return_value = action
@@ -71,6 +71,8 @@ class GridEntryTest(unittest.TestCase):
         event = NS(ACTION_DROP=3, ACTION_DRAG_ENDED=4, ACTION_DRAG_LOCATION=2, ACTION_DRAG_EXITED=6)
         sheet = Widget()
         def lookup(name):
+            if name == "android.window.OnBackInvokedDispatcher":
+                return NS(PRIORITY_OVERLAY=1000000)
             if name.endswith(".BottomSheet"):
                 return lambda *a: sheet
             return Widget
@@ -89,7 +91,7 @@ class GridEntryTest(unittest.TestCase):
             return touch(tile, 2, 15)
 
         with patch.multiple(m, View=Widget, LinearLayout=Widget, ScrollView=Widget, DragEvent=event,
-                            jclass=lookup, OnClickListener=lambda fn: fn,
+                            jclass=lookup, OnClickListener=lambda fn: fn, dynamic_proxy=lambda _: object,
                             run_on_ui_thread=lambda fn, *_: fn(),
                             Build=NS(VERSION=NS(SDK_INT=23)), ClipData=Mock(),
                             WeakReference=lambda value: NS(get=lambda: value)):
@@ -117,6 +119,41 @@ class GridEntryTest(unittest.TestCase):
             touch(source, 1, 3)
             source.startDrag.assert_not_called()
             source.setSelected.assert_called_with(True)
+            self.assertEqual([v.params.args[1] for v in (bar, info, footer)], [48, 26, 68])
+            listing.children[-2].setVisibility.assert_called_with(Widget.INVISIBLE)
+            listing.children[0].children[1].setVisibility.assert_called_with(Widget.INVISIBLE)
+            key = sheet.setOnKeyListener.call_args.args[0]
+            released = NS(getAction=lambda: 1, isCanceled=lambda: False)
+            self.assertFalse(key.onKey(sheet, 24, released))
+            self.assertTrue(key.onKey(sheet, 4, NS(getAction=lambda: 0)))
+            self.assertTrue(key.onKey(sheet, 4, NS(getAction=lambda: 1, isCanceled=lambda: True)))
+            source.setSelected.assert_called_with(True)
+            self.assertTrue(key.onKey(sheet, 4, released))
+            source.setSelected.assert_called_with(False)
+            sheet.setOnKeyListener.assert_called_with(None)
+            sheet.dismiss.assert_not_called()
+            m.Build.VERSION.SDK_INT = 36
+            click(source)
+            click(cells[1])
+            dispatcher = sheet.getOnBackInvokedDispatcher.return_value
+            priority, gesture = dispatcher.registerOnBackInvokedCallback.call_args.args
+            self.assertEqual(priority, 1000000)
+            click(footer.children[0])
+            self.assertEqual(len(footer.children), 1)
+            gesture.onBackInvoked()
+            self.assertEqual(len(footer.children), 3)
+            source.setSelected.assert_called_with(True)
+            dispatcher.unregisterOnBackInvokedCallback.assert_not_called()
+            gesture.onBackInvoked()
+            sheet.dismiss.assert_not_called()
+            dispatcher.unregisterOnBackInvokedCallback.assert_called_once_with(gesture)
+            sheet.setOnKeyListener.assert_called_with(None)
+            source.setSelected.assert_called_with(False)
+            listing.children[-2].setVisibility.assert_called_with(Widget.VISIBLE)
+            self.assertIs(listing.children[1].children[0], source)
+            self.assertEqual([v.params.args[1] for v in (bar, info, footer)], [48, 26, 68])
+            m.Build.VERSION.SDK_INT = 23
+            click(source)
             click(cells[1])
             self.assertEqual(len(footer.children), 3)
             self.assertFalse(touch(cells[1], 0, 1))
@@ -233,4 +270,19 @@ class GridEntryTest(unittest.TestCase):
             reopened = sheet.setCustomView.call_args.args[0].children[0]
             click(reopened.children[-1].children[0])
             reopened.addOnAttachStateChangeListener.call_args.args[0].onViewDetachedFromWindow(reopened)
+            p._destinations.assert_not_called()
+
+            # A swipe-down dismissal during selection must release the gesture callback.
+            m.Build.VERSION.SDK_INT = 36
+            p._editor(chat, 2, entries, 0)
+            reopened = sheet.setCustomView.call_args.args[0].children[0]
+            grid_list = reopened.children[3].children[0]
+            grid_list.addOnLayoutChangeListener.call_args.args[0].onLayoutChange(
+                grid_list, 0, 0, 320, 500, 0, 0, 0, 0)
+            click(grid_list.children[1].children[0])
+            pending = dispatcher.registerOnBackInvokedCallback.call_args.args[1]
+            reopened.addOnAttachStateChangeListener.call_args.args[0].onViewDetachedFromWindow(reopened)
+            dispatcher.unregisterOnBackInvokedCallback.assert_called_with(pending)
+            sheet.setOnKeyListener.assert_called_with(None)
+            pending.onBackInvoked()
             p._destinations.assert_not_called()

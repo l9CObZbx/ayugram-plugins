@@ -30,7 +30,10 @@ Saved Messages and a private test chat. Start with one plugin enabled.
    4+4+2, flush left. In split screen check four columns while four 48dp tiles plus gutters fit,
    then three, then two. Test landscape, large text, light and dark themes.
 2. Tap multiple tiles and use Move, New group or Remove. Check target highlights,
-   undo, reset, and the empty editor. Try merge, reverse and split from a group menu.
+   undo, reset, and the empty editor. Scroll to the bottom, select and deselect,
+   and verify that the same thumbnails stay in place. In Move, use system Back
+   to return to selection, then clear selection, then dismiss the sheet.
+   Repeat with a cancelled edge swipe and the navigation button. Try merge, reverse and split from a group menu.
    Verify that a cancelled sheet never opens the destination picker. Check the duration on a video and the
    icon and extension on a document. Check dark and light dialogs and spoiler placeholders.
    With auto-download off, compare native transfer state before and after opening the editor.

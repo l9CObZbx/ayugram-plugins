@@ -3,7 +3,7 @@ __id__ = "media_organizer"
 __name__ = "媒体整理 · Media Organizer"
 __description__ = "直接拖动、批量分组、撤销，确认后发送。 / Drag, select, regroup and undo before sharing."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __category__ = ["chats", "tools"]
 
 from dataclasses import dataclass
@@ -298,6 +298,32 @@ class _Hook(MethodHook):
 
     def after_hooked_method(self, param):
         self.plugin._after_selection(param.thisObject)
+
+
+class _BackKey(dynamic_proxy(jclass("android.content.DialogInterface$OnKeyListener"))):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def onKey(self, dialog, key, event):
+        if key != 4:  # KEYCODE_BACK
+            return False
+        if event.getAction() == 1 and not event.isCanceled():
+            self.callback()
+        return True
+
+
+def _gesture_back(callback):
+    # Resolve lazily so pre-33 devices can still load the plugin.
+    class Gesture(dynamic_proxy(jclass("android.window.OnBackInvokedCallback"))):
+        def __init__(self, fn):
+            super().__init__()
+            self.fn = fn
+
+        def onBackInvoked(self):
+            self.fn()
+
+    return Gesture(callback)
 
 
 class _Touch(dynamic_proxy(jclass("android.view.View$OnTouchListener"))):
@@ -838,6 +864,7 @@ class MediaOrganizer(BasePlugin):
         moving = False
         pending_share = None
         dialog = None
+        back_key = back_dispatcher = back_gesture = None
         marks, headers, targets = {}, [], set()
         separators = []
         try:
@@ -865,6 +892,7 @@ class MediaOrganizer(BasePlugin):
         def action(parent, text, callback, icon=None, tint=accent, weighted=False):
             button = self._button(parent, chat, text, callback, weighted)
             button.setTextColor(tint)
+            button.setSingleLine(True)
             button.setMinWidth(dp(44))
             button.setMinHeight(dp(44))
             button.setContentDescription(text)
@@ -875,6 +903,7 @@ class MediaOrganizer(BasePlugin):
                     drawable.setBounds(0, 0, dp(23), dp(23))
                     button.setCompoundDrawablePadding(dp(3))
                     if weighted:
+                        button.setPadding(dp(3), dp(4), dp(3), dp(4))
                         button.setCompoundDrawables(None, drawable, None, None)
                         button.setTextSize(12.0)
                     else:
@@ -897,22 +926,31 @@ class MediaOrganizer(BasePlugin):
         wrap.addView(handle, hp)
         bar = LinearLayout(ctx)
         bar.setGravity(16)
-        wrap.addView(bar)
+        bar.setBaselineAligned(False)
+        # Keep the grid viewport identical in browse, select and move modes.
+        font_scale = float(getattr(ctx.getResources().getConfiguration(), "fontScale", 1.0))
+        extra = max(0.0, font_scale - 1.0)
+        wrap.addView(bar, LinearLayout.LayoutParams(-1, dp(48 + 24 * extra)))
         title = self._label(ctx, chat, t("Organize media", "整理媒体"), 19)
+        title.setSingleLine(True)
+        title.setGravity(16)
         title.setTypeface(title.getTypeface(), 1)
-        bar.addView(title, LinearLayout.LayoutParams(0, -2, 1.0))
+        bar.addView(title, LinearLayout.LayoutParams(0, -1, 1.0))
         info = self._label(ctx, chat, "", 13)
         info.setTextColor(muted)
         info.setPadding(0, 0, 0, dp(6))
-        wrap.addView(info)
+        info.setSingleLine(True)
+        info.setGravity(16)
+        wrap.addView(info, LinearLayout.LayoutParams(-1, dp(26 + 18 * extra)))
         scroll = ScrollView(ctx)
         scroll.setVerticalScrollBarEnabled(True)
         screen = int(ctx.getResources().getConfiguration().screenHeightDp)
         wrap.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1.0))
         footer = LinearLayout(ctx)
         footer.setGravity(16)
+        footer.setBaselineAligned(False)
         footer.setPadding(0, dp(6), 0, 0)
-        wrap.addView(footer, LinearLayout.LayoutParams(-1, -2))
+        wrap.addView(footer, LinearLayout.LayoutParams(-1, dp(68 + 18 * extra)))
         listing = LinearLayout(ctx)
         listing.setOrientation(1)
         scroll.addView(listing, LinearLayout.LayoutParams(-1, -2))
@@ -959,8 +997,35 @@ class MediaOrganizer(BasePlugin):
             if history and source is None:
                 update(history.pop(), False)
 
+        def sync_back(enabled):
+            nonlocal back_key, back_dispatcher, back_gesture
+            if dialog is None or enabled == (back_key is not None):
+                return
+            if enabled:
+                back_key = _BackKey(cancel_selection)
+                dialog.setOnKeyListener(back_key)
+                if int(Build.VERSION.SDK_INT) >= 33:
+                    try:
+                        dispatcher = dialog.getOnBackInvokedDispatcher()
+                        gesture = _gesture_back(cancel_selection)
+                        priority = jclass("android.window.OnBackInvokedDispatcher").PRIORITY_OVERLAY
+                        dispatcher.registerOnBackInvokedCallback(priority, gesture)
+                        back_dispatcher, back_gesture = dispatcher, gesture
+                    except Exception as exc:
+                        self._log("gesture back unavailable", exc)
+            else:
+                if back_dispatcher is not None:
+                    try:
+                        back_dispatcher.unregisterOnBackInvokedCallback(back_gesture)
+                    except Exception as exc:
+                        self._log("gesture back cleanup", exc)
+                dialog.setOnKeyListener(None)
+                back_key = back_dispatcher = back_gesture = None
+
         def cancel_selection():
             nonlocal moving
+            if not live() or not selected:
+                return
             if moving:
                 moving = False
             else:
@@ -1066,6 +1131,7 @@ class MediaOrganizer(BasePlugin):
             if not live():
                 return
             picking = bool(selected)
+            sync_back(picking)
             undo_button.setVisibility(View.GONE if picking else View.VISIBLE)
             undo_button.setEnabled(bool(history))
             undo_button.setAlpha(1.0 if history else 0.35)
@@ -1081,12 +1147,12 @@ class MediaOrganizer(BasePlugin):
                 valid = gi in targets
                 label.setText(t(f"Group {gi+1} · {len(groups[gi])} items", f"第 {gi+1} 组 · {len(groups[gi])} 项"))
                 label.setTextColor(accent if moving and valid else color(theme.key_dialogTextBlack))
-                menu.setVisibility(View.GONE if picking else View.VISIBLE)
+                menu.setVisibility(View.INVISIBLE if picking else View.VISIBLE)
                 panels[gi][1].setAlpha(0.32 if moving and not valid else 1.0)
             for key in marks:
                 update_mark(key)
             if panels and groups:
-                panels[-1][0].setVisibility(View.GONE if picking else View.VISIBLE)
+                panels[-1][0].setVisibility(View.INVISIBLE if picking else View.VISIBLE)
             footer.removeAllViews()
             if moving:
                 action(footer, t("Back to selection", "返回多选"), cancel_selection, weighted=True)
@@ -1468,6 +1534,7 @@ class MediaOrganizer(BasePlugin):
             if closed:
                 return
             closed = True
+            sync_back(False)
             finish()
             panels.clear()
             marks.clear()

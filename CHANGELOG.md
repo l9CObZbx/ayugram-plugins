@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Media Organizer 0.3.1 — Android test preview / 安卓测试预览
+
+- Keep the media grid in place when selecting items. System Back leaves the destination chooser for a move, then clears selection before closing the editor.
+- 切换多选时保持网格位置。选择移动目标时返回会保留已选项，多选时返回会取消选择，再次返回才关闭抽屉。
+
 ## Media Organizer 0.3.0 — Android test preview / 安卓测试预览
 
 - Edit in a Telegram bottom sheet. Drag tiles immediately, tap to select across groups, move to a highlighted group, or create groups. Undo up to 30 edits or restore the opening selection. Destination confirmation is unchanged.

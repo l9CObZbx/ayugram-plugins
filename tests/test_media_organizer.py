@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "plugins/media_organizer.plugin"
 TREE = ast.parse(SOURCE.read_text(encoding="utf-8"), str(SOURCE))
-NATIVE_ONLY = {"_Touch", "_Hook", "_Drop", "_Layout", "_Attach", "_Chooser", "_Reply"}
+NATIVE_ONLY = {"_BackKey", "_Touch", "_Hook", "_Drop", "_Layout", "_Attach", "_Chooser", "_Reply"}
 fixture = {"BasePlugin": object, "Long": int, "__name__": __name__}
 # Keep every production method and pure helper. Skip imports/proxy types unavailable on CPython.
 safe = [
