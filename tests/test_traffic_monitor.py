@@ -356,6 +356,34 @@ class TrafficMonitorTests(unittest.TestCase):
             clock.return_value = 96
             self.assertFalse(lookup().chat)
 
+    def test_native_lists_recover_ended_video_without_importing_other_files(self):
+        self.monitor.tracing = True
+        self.native.loader = Obj(getAttachFileName=lambda doc: doc.native_key)
+        self.native.chat_details = lambda msg: "Channel"
+        doc = Obj(native_key="v.mp4", mime_type="video/mp4", attributes=[])
+        msg = Obj(currentAccount=1, getId=lambda: 42, getDialogId=lambda: -1,
+                  isVideo=lambda: True, messageOwner=Obj(media=Obj(document=doc)))
+        other = Obj(**{**vars(msg), "getDialogId": lambda: -2})
+        entries = lambda rows: Obj(size=lambda: len(rows), get=rows.__getitem__)
+        controller = Obj(downloadingFiles=entries([other]), recentDownloadingFiles=entries([msg]))
+        classes = {traffic.M + "UserConfig": Obj(selectedAccount=1),
+                   traffic.M + "DownloadController": Obj(getInstance=lambda account: controller),
+                   "java.lang.ref.WeakReference": lambda v: Obj(get=lambda: v)}
+        key = traffic.task_key("down", 1, "v.mp4")
+        self.book.payload(key, 1, 16, 19, lambda: traffic.FileInfo("video"), 1, False)
+        self.book.finish(key, "ended")
+        with patch.object(traffic, "jclass", side_effect=classes.__getitem__), patch.object(
+                traffic, "safe_video", return_value=True):
+            self.native.match_downloads(2)
+            self.assertFalse(self.book.files[key].info.chat)
+            controller.downloadingFiles = entries([])
+            self.native.match_downloads(9)
+            row = self.book.files[key]
+            self.assertEqual((row.info.chat, row.done, row.transferred), ("Channel", "ended", 16))
+            self.assertTrue(row.info.from_queue)
+            self.assertIs(row.info.cover_ref.get(), msg)
+            self.assertEqual(len(self.book.files), 1)
+
     def test_cover_only_uses_cached_thumb_and_rechecks_access(self):
         from unittest.mock import Mock
         image, loader = Mock(), Mock()
@@ -521,6 +549,30 @@ class TrafficMonitorTests(unittest.TestCase):
             snapshot = ((0, 0), [row], [])
             monitor.redraw()
             self.assertEqual(overlay.item_views[0].icon.visibility, 0)
+            ended = traffic.replace(row, done="ended")
+            active = traffic.replace(row, number=2, seen=9)
+            completed = traffic.replace(row, number=3, seen=8, done="done", info=traffic.FileInfo("image"))
+            snapshot = ((0, 0), [completed, ended, active], [])
+            monitor.redraw()
+            self.assertEqual([v.number for v in snapshot[1]], [2, 1, 3])
+            self.assertEqual(overlay.item_views[0].section.text, "未完成  2")
+            self.assertEqual(overlay.item_views[1].section.visibility, 8)
+            self.assertEqual(overlay.item_views[2].section.text, "已完成  1")
+            overlay.item_views[1].row.onClickListener(None)
+            self.assertEqual(overlay.expanded, 1)
+            self.assertIn("未匹配到原消息", overlay.item_views[1].detail.text)
+            classes["org.telegram.ui.Components.BackupImageView"] = View
+            ended.info = traffic.FileInfo("video", message=42, cover_ref=object())
+            with patch.object(traffic, "local_cover", side_effect=[False, True]) as cover, patch.object(
+                    traffic, "monotonic", return_value=10) as clock:
+                monitor.redraw()
+                monitor.redraw()
+                self.assertEqual(cover.call_count, 1)
+                self.assertIn("本地封面暂不可用", overlay.item_views[1].detail.text)
+                clock.return_value = 13
+                monitor.redraw()
+                self.assertEqual(cover.call_count, 2)
+                self.assertNotIn("本地封面暂不可用", overlay.item_views[1].detail.text)
             overlay.dialog.dismiss()
             self.assertFalse(overlay.open)
             self.assertIsNone(overlay.dialog)

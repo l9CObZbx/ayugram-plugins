@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Traffic Monitor 0.2.4 — Android test preview / 安卓测试预览
+
+- Separate unfinished and completed transfers. Match observed video files against chat cells and native download lists, retry local covers and explain missing previews.
+- 未完成任务置顶，已完成记录单独分组。通过聊天消息和原生下载列表补充视频信息，重试本地封面并提示缺失原因。
+
 ## Traffic Monitor 0.2.3 — Android test preview / 安卓测试预览
 
 - Center both empty states and remove the unused thumbnail gap from unattributed rows.

@@ -13,7 +13,7 @@ from ui.settings import Switch, Text
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
 __description__ = "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress."
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -79,7 +79,7 @@ def task_key(direction, account, native_name):
 
 
 def message_tag(msg):
-    return hash((int(msg.currentAccount), int(msg.getDialogId()), int(msg.getId())))
+    return (int(msg.currentAccount), int(msg.getDialogId()), int(msg.getId()))
 
 
 def size_text(size):
@@ -117,7 +117,7 @@ def origin(entry, queued, frames):
 class Trace:
     source: str
     frames: tuple
-    tag: int | None
+    tag: tuple | None
     seen: float
     height: int = 0
 
@@ -128,12 +128,13 @@ class FileInfo:
     name: str = ""
     rendition: str = ""
     height: int = 0
-    message: int | None = None
+    message: tuple | None = None
     chat: str = ""
     message_id: int = 0
     cover_ref: object = None
     duration: int = 0
     inferred: bool = False
+    from_queue: bool = False
 
 
 @dataclass
@@ -444,6 +445,8 @@ class NativeTransfers:
         self.monitor = monitor
         self.book = monitor.book
         self.available = set()
+        self.next_lookup = 0
+        self.lookup_failed = False
 
     def install(self):
         self._try("download", self._install_download)
@@ -476,6 +479,10 @@ class NativeTransfers:
     def _install_sources(self):
         loader, doc, obj = M + "FileLoader", T + "TLRPC$Document", "java.lang.Object"
         loc, string = M + "ImageLocation", "java.lang.String"
+        self._try("cell", lambda: self.monitor.install("org.telegram.ui.Cells.ChatMessageCell",
+                  "setMessageObject", (M + "MessageObject", M + "MessageObject$GroupedMessages",
+                  "boolean", "boolean", "boolean", "boolean"), "void",
+                  lambda p: self.remember(p.args[0])))
         self.account = field(M + "BaseController", "currentAccount")
         stream_args = (M + "FileLoadOperationStream", doc, loc, obj, "long", "boolean", "int")
         # Newer seven-argument overloads delegate to the eight-argument one.
@@ -498,6 +505,53 @@ class NativeTransfers:
         self._try("preview", lambda: self.monitor.install(M + "ImageReceiver", "setImage",
                   (loc, string, loc, string, loc, string, "android.graphics.drawable.Drawable",
                    "long", string, obj, "int"), "void", self.preview, after=True))
+
+    def match_downloads(self, now):
+        # Read the same in-memory lists as SearchDownloadsContainer. FileLoader's
+        # getters also set isDownloadingFile on messages, so avoid those writes.
+        if not self.monitor.tracing or now < self.next_lookup:
+            return
+        self.next_lookup = now + 5
+        with self.book.lock:
+            pending = {k: r.number for k, r in self.book.files.items()
+                       if k[0] == "down" and r.info.kind in ("video", "file")
+                       and r.info.cover_ref is None}
+        if not pending:
+            return
+        try:
+            account = int(jclass(M + "UserConfig").selectedAccount)
+            controller = jclass(M + "DownloadController").getInstance(account)
+            matches = {}
+            for entries in (controller.downloadingFiles, controller.recentDownloadingFiles):
+                for i in range(min(80, entries.size())):
+                    msg = entries.get(i)
+                    if int(msg.currentAccount) != account or not msg.isVideo():
+                        continue
+                    for doc in documents(msg.messageOwner.media):
+                        if doc is None or not str(doc.mime_type or "").startswith("video/"):
+                            continue
+                        name = str(self.loader.getAttachFileName(doc) or "")
+                        key = task_key("down", account, name)
+                        if name and key in pending:
+                            matches.setdefault(key, {})[message_tag(msg)] = (msg, name)
+            for key, candidates in matches.items():
+                if len(candidates) != 1:
+                    continue
+                tag, (msg, name) = next(iter(candidates.items()))
+                info = self.describe(msg, name, "video", True)
+                if info.cover_ref is None:
+                    continue
+                with self.book.lock:
+                    row = self.book.files.get(key)
+                    hint = self.book.contexts.get(key)
+                    if (self.monitor.tracing and row and row.number == pending[key]
+                            and row.info.cover_ref is None and row.info.message in (None, tag)
+                            and (not row.trace or row.trace.tag in (None, tag))
+                            and (not hint or now - hint[0] > 45 or hint[1] == tag)):
+                        row.info = replace(info, from_queue=True)
+            self.lookup_failed = False
+        except Exception:
+            self.lookup_failed = True
 
     def remember(self, msg):
         # A stream may carry only a reconstructed document, with no parent.
@@ -529,8 +583,8 @@ class NativeTransfers:
                     row = self.book.files.get(key)
                     if row and row.info.inferred and conflict:
                         row.info = FileInfo("video", height=row.info.height)
-                    elif (row and not conflict and row.info.message is None and not row.done
-                          and row.active(now) and row.info.kind in ("video", "file")
+                    elif (row and not conflict and row.info.message is None and 0 <= now - row.seen <= 12
+                          and row.info.kind in ("video", "file")
                           and (not row.trace or row.trace.tag in (None, tag))):
                         row.info = self.describe(msg, name, "video", True)
         except Exception:
@@ -1139,7 +1193,9 @@ class FloatingMonitor:
                         s.stamp + " · " + self.t("附近未观察到对应文件传输", "No matching file activity observed")) for s in spikes]
             empty = self.t("最近 5 分钟暂无未归属的明显波动", "No unattributed spikes in the last 5 minutes")
         else:
-            transfers.sort(key=lambda row: (row.active(now), row.seen), reverse=True)
+            # Keep active rows stable while packets arrive in alternating order.
+            transfers.sort(key=lambda row: (row.done == "done", not row.active(now),
+                                             -row.number if row.active(now) else -row.seen))
             content = [self._row_text(row, now) for row in transfers]
             empty = self.t("最近 5 分钟暂无识别到的文件传输", "No file transfers observed in the last 5 minutes")
         available = self.monitor.native.available
@@ -1150,8 +1206,11 @@ class FloatingMonitor:
                    if source not in available]
         if getattr(self.monitor, "tracing", False) and not {"stream", "queue", "preview", "warmup"} <= available:
             missing.append(self.t("部分来源", "some sources"))
+        if getattr(self.monitor.native, "lookup_failed", False):
+            missing.append(self.t("下载列表", "download list"))
         if missing or self.monitor.observation_error:
-            note = self.t("部分观察入口不可用", "Some observation hooks are unavailable")
+            note = (self.t("部分观察入口不可用", "Some observation hooks are unavailable") if missing
+                    else self.t("曾有监控回调出错，部分信息可能缺失", "Monitor error earlier · some details may be missing"))
             if missing:
                 note += " · " + " / ".join(missing)
         else:
@@ -1192,7 +1251,7 @@ class FloatingMonitor:
             status = self.t("下载中", "Downloading") if row.direction == "down" else self.t("上传中", "Uploading")
         else:
             status = self.t("近期活动", "Recent activity")
-        details = [status if row.active(now) or row.done else row.stamp]
+        details = [status if row.active(now) or row.done else self.t("暂无传输", "Idle") + "  " + row.stamp]
         if row.preload:
             details.append(self.t("预读", "Preload"))
         if info.message is not None and self.message == info.message:
@@ -1218,7 +1277,15 @@ class FloatingMonitor:
             if expanded:
                 if row.active(now) or row.done:
                     body += "\n" + row.stamp
-                if info.inferred:
+                if not getattr(self.monitor, "tracing", True):
+                    body += "\n" + self.t("视频来源追踪已关闭", "Video tracing off")
+                elif info.message is None:
+                    body += "\n" + self.t("封面不可用 · 未匹配到原消息", "No cover · no matching message")
+                elif info.cover_ref is None:
+                    body += "\n" + self.t("封面不可用 · 消息或权限未通过核验", "No cover · message or access unverified")
+                if info.from_queue:
+                    body += "\n" + self.t("按原生下载列表匹配", "Matched in Telegram downloads")
+                elif info.inferred:
                     body += "\n" + self.t("按近期同一文件匹配", "Matched by recent file")
                 if info.message_id:
                     body += "\n" + (info.chat or self.t("消息", "Message")) + f"  #{info.message_id}"
@@ -1242,9 +1309,14 @@ class FloatingMonitor:
             self._toggle_details(item.number)
 
     def _bind_cover(self, slot, item):
-        key = (item.number, item.info.message, item.info.kind, item.info.inferred) if item else None
+        key = (item.number, item.info.message, item.info.kind, item.info.inferred, item.info.cover_ref is not None) if item else None
+        now = monotonic()
         if slot.key == key:
-            return
+            if not slot.retry_at or now < slot.retry_at:
+                return
+        else:
+            slot.attempts = 0
+        slot.retry_at = 0
         slot.key = key
         slot.icon.removeAllViews()
         slot.icon.setVisibility(0 if item else 8)
@@ -1255,10 +1327,14 @@ class FloatingMonitor:
                 image = jclass("org.telegram.ui.Components.BackupImageView")(self.context)
                 image.setRoundRadius(self._dp(9))
                 if local_cover(item.info, image):
+                    slot.attempts = 0
                     slot.icon.addView(image, self.frame_params(-1, -1))
                     return
             except Exception:
                 pass
+            slot.attempts += 1
+            if slot.attempts < 4:
+                slot.retry_at = now + 2 ** slot.attempts
         glyph = {"video": "▶", "audio": "♪", "image": "▧", "http_image": "▧",
                  "manifest": "≡"}.get(item.info.kind, "↑" if item.direction == "up" else "↓")
         placeholder = self._text(19, self.colors[3], True)
@@ -1297,16 +1373,31 @@ class FloatingMonitor:
                 params.topMargin = params.bottomMargin = self._dp(5)
                 column.addView(bar, params)
             column.addView(detail)
+            section = self._text(13, self.colors[3], True)
+            section.setPadding(self._dp(2), self._dp(10), 0, self._dp(3))
+            self.items.addView(section, Linear.LayoutParams(-1, -2))
             self.items.addView(row, Linear.LayoutParams(-1, -2))
             index = len(self.item_views)
             row.setOnClickListener(OnClickListener(lambda view, idx=index: self._click_row(idx)))
             row.setOnTouchListener(TouchListener(self._scroll_touch))
-            self.item_views.append(TransferViews(row, title, detail, icon, bar))
+            self.item_views.append(TransferViews(row, title, detail, icon, bar, section))
+        completed = sum(item.done == "done" for item in transfers)
+        unfinished = len(transfers) - completed
         for i, (slot, (heading, text)) in enumerate(zip(self.item_views, content)):
             item = transfers[i] if i < len(transfers) else None
+            header = ""
+            if item and i == unfinished:
+                header = self.t("已完成", "Completed") + f"  {completed}"
+            elif item and i == 0:
+                header = self.t("未完成", "Unfinished") + f"  {unfinished}"
+            slot.section.setVisibility(0 if header else 8)
+            if header:
+                self._set_text(slot.section, header)
             slot.row.setClickable(bool(item and item.direction == "down" and item.info.kind == "video"))
             slot.row.setVisibility(0)
             self._bind_cover(slot, item)
+            if item and item.number == self.expanded and slot.attempts and item.info.cover_ref is not None:
+                text += "\n" + self.t("本地封面暂不可用", "Local thumbnail unavailable")
             self._set_text(slot.title, heading)
             self._set_text(slot.detail, text)
             slot.detail.setVisibility(0 if text else 8)
@@ -1316,6 +1407,7 @@ class FloatingMonitor:
                 if show:
                     slot.bar.setProgress(clamp(item.progress / item.total, 0., 1.), False)
         for slot in self.item_views[len(content):]:
+            slot.section.setVisibility(8)
             slot.row.setVisibility(8)
             self._bind_cover(slot, None)
 
@@ -1327,6 +1419,9 @@ class TransferViews:
     detail: object
     icon: object
     bar: object
+    section: object
+    attempts: int = 0
+    retry_at: float = 0
     key: tuple | None = None
 
 
@@ -1425,6 +1520,8 @@ class Monitor:
             return
         try:
             now = monotonic()
+            if self.overlay.open and not self.overlay.show_spikes:
+                self.native.match_downloads(now)
             snapshot = self.book.snapshot(now, self._uid_bytes())
             self.overlay.sample(now, snapshot)
             self.overlay.update(self.activity, now, snapshot)
