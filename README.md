@@ -11,6 +11,9 @@ API key, telemetry, or third-party Python requirements.
 | [Media Organizer](plugins/media_organizer.plugin) | Arrange albums and confirm the destination. Switch to icons or larger tiles. |
 | [Cache First](plugins/ayu_cache_first_playback.plugin) | Prefer complete cached videos and optionally restrict chat autoplay to local files. [Details](docs/cache-first-playback.md) |
 | [Traffic Monitor](plugins/ayu_traffic_monitor.plugin) | Tap a video transfer to inspect its likely source, initial progress and call stack. [Details](docs/traffic-monitor.md) |
+| [Stream Saver](plugins/ayu_stream_saver.plugin) | Limit extra read-ahead for new full-screen video streams. Manual and batch downloads take priority. |
+
+**Stream Saver 0.1.0** is optional. Enable it before opening a new uncached MP4. It targets about 10 seconds (0.5–4 MiB) beyond the player read cursor. Player buffering and in-flight requests can exceed this. Reopen plugin settings to check matched streams and holds. Shared transfers and unsupported builds keep native behavior.
 
 **Playback settings** Keep automatic downloads off. To preview local videos, turn on Cache First → Autoplay cached videos only and Power Saving → Autoplay Videos, then reopen the chat. Traffic Monitor hides when idle and shows transfers from 128 KiB/s by default. The two selection tools are optional.
 

@@ -10,8 +10,11 @@
 | [媒体整理 · Media Organizer](plugins/media_organizer.plugin) | 拖动、拆分和合并相册，确认后发送。可关闭缩略图或放大网格。 |
 | [缓存优先播放 · Cache First](plugins/ayu_cache_first_playback.plugin) | 全屏优先播放完整缓存，可选列表只预览本地视频。[说明](docs/cache-first-playback.md) |
 | [流量监控 · Traffic Monitor](plugins/ayu_traffic_monitor.plugin) | 查看上传、下载和未归属波动，点视频记录展开来源和调用栈。[说明](docs/traffic-monitor.md) |
+| [全屏播放省流 · Stream Saver](plugins/ayu_stream_saver.plugin) | 按需补充全屏在线视频的缓存，手动下载、批量缓存优先。 |
 
-**省流设置**　先关闭客户端的自动下载。希望保留本地预览时，在缓存优先播放里开启「仅自动播放已缓存的视频」，再开启「省电模式 → 自动播放视频」并重新进入聊天。流量监控默认空闲时隐藏，任一方向达到 128 KiB/s 时显示。其他两个插件只在多选整理或批量缓存时需要。
+**全屏播放省流 0.1.0** 可单独启用。打开尚未缓存的普通 MP4 时，插件尝试在播放器读取位置之后多留约 10 秒的数据（0.5～4 MiB），暂停时缩至 256 KiB 的目标。播放器自身预读和已发请求仍会占用流量。重新打开插件设置可查看匹配和暂缓次数。共用任务或版本不兼容时沿用原生逻辑。
+
+**省流设置**　先关闭客户端的自动下载。希望保留本地预览时，在缓存优先播放里开启「仅自动播放已缓存的视频」，再开启「省电模式 → 自动播放视频」并重新进入聊天。流量监控默认空闲时隐藏，任一方向达到 128 KiB/s 时显示。批量缓存和媒体整理只在多选整理或批量缓存时需要。
 
 **需要支持 Python 插件的 AyuGram Full，Lite 不支持。** 官方 2026-11-04 Full 版基于 exteraGram 13.1.1。这里是测试预览，不代表手机上已经验证。不是 AyuGram、exteraGram 或 Telegram 官方项目。
 

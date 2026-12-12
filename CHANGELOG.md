@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Stream Saver 0.1.0 — Android test preview / 安卓测试预览
+
+- New optional plugin for full-screen online video. Defers speculative refills, yields to manual and batch transfers, and reports session counters locally.
+- 新增独立的全屏播放省流插件。按需补充视频数据，手动下载与批量缓存优先，设置内可查看本次启用以来的统计。
+
 ## Media Organizer 0.3.1 — Android test preview / 安卓测试预览
 
 - Keep the media grid in place when selecting items. System Back leaves the destination chooser for a move, then clears selection before closing the editor.
