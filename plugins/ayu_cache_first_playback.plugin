@@ -7,9 +7,9 @@ from ui.settings import Divider, Text, Switch
 
 __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
-__description__ = "显示已缓存画质，可让聊天列表只播放本地视频。 / Show cached quality and optionally preview only local videos."
+__description__ = "优先播放完整缓存，可在聊天中使用原生倒计时预览本地视频。 / Prefer cached video with native chat preview controls."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -676,7 +676,7 @@ def visible_video(msg):
 
 def local_cover_preview(plugin, param):
     # The static-cover overload delegates to setImage with an empty media slot.
-    # Supply a local video only there. Keep image/thumbnail slots and button state.
+    # Supply a local video only there. Preserve image/thumbnail slots.
     args = param.args
     msg = args[9]
     if (args[1] is not None or msg is None or int(args[10]) != 0
@@ -703,82 +703,31 @@ def local_cover_preview(plugin, param):
     if location is not None:
         args[1] = jclass(M + "ImageLoader").AUTOPLAY_FILTER
         args[0] = location
+        mark_local_preview(plugin, cell, msg, location)
         plugin.counts["封面转本地预览"] += 1
 
 
-def remove_badge(refs):
-    cell, label = (ref.get() for ref in refs)
-    if cell is not None and label is not None:
-        cell.getOverlay().remove(label)
-
-
-def badge_text(height, zh):
-    return ("已缓存" if zh else "Cached") + (f" · {height}p" if height > 0 else "")
-
-
-def update_badge(plugin, cell, detach=False):
-    key = int(jclass("java.lang.System").identityHashCode(cell))
-    old = plugin.badges.pop(key, None)
-    if old:
-        remove_badge(old)
-    if detach or not plugin.show_badge or not cell.isAttachedToWindow():
+def mark_local_preview(plugin, cell, msg, location):
+    # Native setMessageContent resets this per-cell bit on rebind. Set it before
+    # updateButtonState runs so Telegram draws its own timer, icons and controls.
+    # Never change MessageObject.mediaExists or switch the download document.
+    field = plugin.autoplay_field
+    if field is None:
         return
-    msg = cell.getMessageObject()
-    if (msg is None or not msg.isVideo() or not visible_video(msg)
-            or not eligible(msg) or not msg.hasVideoQualities()):
-        return
-    photo = cell.getPhotoImage()
-    cached = cached_variant(msg)
-    if cached is None or not photo.getVisible():
-        return
-    # A native overlay doesn't change the cell layout or handle taps. Only
-    # prepare text on layout/attachment, never inspect files on animation frames.
-    context = cell.getContext()
-    density = float(context.getResources().getDisplayMetrics().density)
-    inset = round(7 * density)
-    label = jclass("android.widget.TextView")(context)
-    locale = jclass(M + "LocaleController").getInstance().getCurrentLocale()
-    label.setText(badge_text(cached[1], str(locale.getLanguage()) == "zh"))
-    label.setTextSize(1, 11.0)
-    label.setTextColor(-1)
-    label.setIncludeFontPadding(False)
-    label.setPadding(inset, round(3 * density), inset, round(3 * density))
-    bg = jclass("android.graphics.drawable.GradientDrawable")()
-    bg.setColor(-1291845632)
-    bg.setCornerRadius(12 * density)
-    label.setBackground(bg)
-    label.measure(0, 0)
-    w, h = label.getMeasuredWidth(), label.getMeasuredHeight()
-    if w + inset * 2 > photo.getImageWidth() or h + inset * 2 > photo.getImageHeight():
-        return
-    x = round(photo.getImageX() + photo.getImageWidth()) - inset - w
-    y = round(photo.getImageY()) + inset
-    if x < 0 or y < 0 or x + w > cell.getWidth() or y + h > cell.getHeight():
-        return
-    ref = jclass("java.lang.ref.WeakReference")
-    plugin.badges[key] = (ref(cell), ref(label))
-    cell.getOverlay().add(label)
-    label.layout(x, y, x + w, y + h)
-
-
-class BadgeHook(MethodHook):
-    detach = False
-
-    def __init__(self, plugin):
-        self.plugin = plugin
-
-    def after_hooked_method(self, param):
-        p = self.plugin
-        if not p.active or not p.badges_ready or not p.show_badge or param.hasThrowable():
+    try:
+        if not msg.equals(cell.getMessageObject()) or field.getBoolean(cell):
             return
-        try:
-            update_badge(p, param.thisObject, self.detach)
-        except Exception as exc:
-            p.counts["封面标识异常 " + type(exc).__name__] += 1
-
-
-class DetachBadgeHook(BadgeHook):
-    detach = True
+        ref = jclass("java.lang.ref.WeakReference")
+        key = int(jclass("java.lang.System").identityHashCode(cell))
+        live = plugin.marked
+        for old, refs in list(live.items()):
+            if refs[0].get() is None or refs[1].get() is None:
+                live.pop(old, None)
+        live[key] = (ref(cell), ref(location), message_key(msg))
+        field.setBoolean(cell, True)
+        plugin.counts["原生预览状态"] += 1
+    except Exception as exc:
+        plugin.counts["原生状态异常 " + type(exc).__name__] += 1
 
 
 def chat_preview(plugin, param):
@@ -889,8 +838,7 @@ class StartupHook(MethodHook):
 
 
 class CacheFirstPlayback(BasePlugin):
-    show_badge = True
-    badges_ready = False
+    autoplay_field = None
     show_notice = True
     cached_previews = False
     active = False
@@ -1016,8 +964,8 @@ class CacheFirstPlayback(BasePlugin):
     def on_plugin_load(self):
         if self.active:
             return
-        self.badges = {}
-        self.show_badge = bool(self.get_setting("show_cached_quality", True))
+        self.marked = {}
+        self.autoplay_field = None
         self.show_notice = bool(self.get_setting("show_notice", True))
         self.cached_previews = bool(self.get_setting(LOCAL_PREVIEW, False))
         self.handles = []
@@ -1051,12 +999,13 @@ class CacheFirstPlayback(BasePlugin):
             self.status += " · 预览直读不可用 " + type(exc).__name__
 
         try:
-            self._install("onDetachedFromWindow", (), "void", False, DetachBadgeHook, CELL)
-            self._install("onLayout", ("boolean", "int", "int", "int", "int"), "void", False, BadgeHook, CELL)
-            self.badges_ready = True
-            self._install("onAttachedToWindow", (), "void", False, BadgeHook, CELL)
+            flag = jclass(CELL).getClass().getDeclaredField("autoPlayingMedia")
+            if str(flag.getType().getName()) != "boolean" or int(flag.getModifiers()) & (8 | 16):
+                raise LookupError("autoPlayingMedia")
+            flag.setAccessible(True)
+            self.autoplay_field = flag
         except Exception as exc:
-            self.status += " · 封面标识支持不完整 " + type(exc).__name__
+            self.status += " · 原生倒计时不可用 " + type(exc).__name__
         try:
             self._install("setSelectedQuality", ("boolean", quality), "void", False, SelectionHook)
             self._install("makeManifest", (array,), "android.net.Uri", False, ManifestHook)
@@ -1107,24 +1056,29 @@ class CacheFirstPlayback(BasePlugin):
         except Exception as exc:
             self.status += " · 清单过滤不可用 " + type(exc).__name__
 
-    def _clear_badges(self):
-        if not getattr(self, "badges", None):
+    def _reset_previews(self):
+        if not getattr(self, "marked", None):
             return
-        old, self.badges = self.badges, {}
+        marks, self.marked = self.marked, {}
+        field = self.autoplay_field
 
         def clear():
-            for refs in old.values():
+            for cell_ref, location_ref, key in marks.values():
                 try:
-                    remove_badge(refs)
+                    cell, location = cell_ref.get(), location_ref.get()
+                    if (cell is not None and location is not None and message_key(cell.getMessageObject()) == key
+                            and location.equals(cell.getPhotoImage().getMediaLocation())):
+                        field.setBoolean(cell, False)
+                        cell.updateButtonState(False, False, True)
+                        cell.invalidate()
                 except Exception:
-                    pass
+                    continue
         from android_utils import run_on_ui_thread
         run_on_ui_thread(clear)
 
     def on_plugin_unload(self):
         self.active = self.direct = self.observe_downloads = False
-        self.badges_ready = False
-        self._clear_badges()
+        self._reset_previews()
         self.track_preparation = False
         self.local = self.selection = None
         self.single = None
@@ -1158,11 +1112,8 @@ class CacheFirstPlayback(BasePlugin):
 
     def _previews_changed(self, enabled):
         self.cached_previews = bool(enabled)
-
-    def _badge_changed(self, enabled):
-        self.show_badge = bool(enabled)
-        if not self.show_badge:
-            self._clear_badges()
+        if not self.cached_previews:
+            self._reset_previews()
 
     def _notice_changed(self, enabled):
         self.show_notice = bool(enabled)
@@ -1177,10 +1128,6 @@ class CacheFirstPlayback(BasePlugin):
                    text="仅自动播放已缓存的视频" if zh else "Autoplay cached videos only",
                    subtext="需开启「省电模式 → 自动播放视频」。没有完整缓存时只显示封面，重新进入聊天生效。"
                    if zh else "Enable Power Saving → Autoplay Videos. Reopen chat to show covers for uncached videos."),
-            Switch(key="show_cached_quality", default=True, on_change=self._badge_changed,
-                   text="封面显示已缓存画质" if zh else "Show cached quality on covers",
-                   subtext="多画质视频显示最高完整缓存档。下载按钮仍对应原来的画质。" if zh else
-                   "Show the best complete copy on multi-quality videos. Download target stays unchanged."),
             Switch(key="show_notice", default=True, on_change=self._notice_changed,
                    text="显示本地播放提示" if zh else "Show cache notice",
                    subtext="关闭不影响缓存选档和离线提醒。" if zh else "Offline warnings remain enabled."),

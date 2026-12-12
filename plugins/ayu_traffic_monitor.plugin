@@ -5,15 +5,15 @@ import re
 from threading import RLock
 from time import monotonic, strftime
 
-from android_utils import OnClickListener, OnLongClickListener, run_on_ui_thread
+from android_utils import OnClickListener, run_on_ui_thread
 from base_plugin import BasePlugin, MethodHook
-from java import jclass, jlong
+from java import dynamic_proxy, jclass, jlong
 from ui.settings import Switch, Text
 
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
-__description__ = "查看实时网速、文件实收和视频请求来源。 / Inspect live traffic, bytes received and video request sources."
-__version__ = "0.2.0"
+__description__ = "流量突增时显示网速，点开查看文件和视频来源。 / Show speed bursts and inspect transfers."
+__version__ = "0.2.1"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -39,6 +39,11 @@ SOURCES = {
 }
 ACTIVE_FOR = 3
 SPIKE_MIN = 32 * 1024
+QUIET = "hide_idle"
+SENSITIVE = "sensitive_alerts"
+ALERT_RATE = 128 * 1024
+HOLD = 6
+
 
 EXTENSIONS = {
     **dict.fromkeys(("mp4", "mkv", "mov", "webm", "avi", "m4v"), "video"),
@@ -574,13 +579,52 @@ class NativeTransfers:
             self.book.finish(key, "ended")
 
 
+class TouchListener(dynamic_proxy(jclass("android.view.View$OnTouchListener"))):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def onTouch(self, view, event):
+        try:
+            return self.callback(view, event)
+        except Exception:
+            return False
+
+
+class DismissListener(dynamic_proxy(jclass("android.content.DialogInterface$OnDismissListener"))):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def onDismiss(self, dialog):
+        self.callback(dialog)
+
+
+def clamp(value, low, high):
+    return max(low, min(value, high))
+
+
+def speed_label(rates):
+    return "  ".join(arrow + " " + size_text(rate) + "/s"
+                     for arrow, rate in zip(("↓", "↑"), rates) if rate >= SPIKE_MIN)
+
+
 class FloatingMonitor:
     def __init__(self, monitor):
         self.monitor = monitor
         self.zh = language()
         self.host = None
         self.ball = self.panel = None
-        self.left = self.open = self.show_spikes = False
+        self.open = self.show_spikes = False
+        self.dialog = self.drag = self.sheet_start = None
+        self.tall = False
+        self.left, self.height_fraction = False, 0.5
+        try:
+            self.left = bool(monitor.plugin.get_setting("dock_left", False))
+            self.height_fraction = clamp(float(monitor.plugin.get_setting("dock_y", 500)) / 1000, 0, 1)
+        except Exception:
+            pass
+        self.reset_peak()
         self.item_views = []
         self.current = (None, [], [])
         self.message = None
@@ -589,15 +633,50 @@ class FloatingMonitor:
     def t(self, zh, en):
         return zh if self.zh else en
 
+    def reset_peak(self):
+        self.peak = self.rates = (0, 0)
+        self.last_burst = float("-inf")
+
+    def sample(self, now, snapshot):
+        rates, rows, _ = snapshot
+        if rates is None:
+            rates = tuple(sum(r.rate for r in rows if r.direction == d and r.active(now))
+                          for d in ("down", "up"))
+        self.rates = rates
+        if max(rates) >= self.monitor.threshold:
+            if now - self.last_burst >= HOLD:
+                self.peak = (0, 0)
+            self.last_burst = now
+            self.peak = tuple(map(max, self.peak, rates))
+
     def detach(self):
-        if self.host is not None:
-            for view in (self.ball, self.panel):
-                if view is not None and view.getParent() is not None:
-                    self.host.removeView(view)
-        self.host = self.ball = self.panel = None
-        self.item_views.clear()
-        self.context = self.scroll = self.items = None
+        self.open = False
+        self.drag = self.sheet_start = None
+        self._dismiss()
+        if self.ball is not None and self.ball.getParent() is not None:
+            self.ball.getParent().removeView(self.ball)
+        self.host = self.ball = self.context = None
+        self.expanded = None
+
+    def _dismiss(self):
+        dialog, self.dialog = self.dialog, None
+        if dialog is not None:
+            try:
+                dialog.dismiss()
+            except Exception:
+                pass
+        self.panel = self.scroll = self.items = None
         self.summary = self.files_tab = self.spikes_tab = self.note = None
+        self.item_views.clear()
+        self.tall = False
+        self.sheet_start = None
+
+    def _closed(self, dialog):
+        if self.dialog is not None and self.dialog.equals(dialog):
+            self.dialog = None
+            self.open = False
+            self._dismiss()
+            self.monitor.redraw()
 
     def _host(self, activity):
         self.message = None
@@ -628,11 +707,16 @@ class FloatingMonitor:
     def update(self, activity, now, snapshot):
         self.current = snapshot
         host = self._host(activity) if self.open or self.monitor.floating else None
-        if self.host is not None and not self.host.equals(host):
-            self.detach()
         if host is None:
+            self.detach()
             return
-        if self.host is None:
+        if self.host is None or not self.host.equals(host):
+            if self.ball is not None and self.ball.getParent() is not None:
+                self.ball.getParent().removeView(self.ball)
+            if self.drag is not None:
+                self.ball.setTranslationX(0.0)
+                self.ball.setTranslationY(0.0)
+            self.drag = None
             self.host = host
             self.context = host.getContext()
             self.density = float(self.context.getResources().getDisplayMetrics().density)
@@ -661,45 +745,94 @@ class FloatingMonitor:
             view.setTypeface(view.getTypeface(), 1)
         return view
 
-    def _layout(self, width, height, panel=False):
-        gravity = 17 if panel else (3 if self.left else 5) | 16
-        params = jclass("android.widget.FrameLayout$LayoutParams")(width, height, gravity)
-        params.leftMargin = params.rightMargin = self._dp(12)
-        return params
+    def _bounds(self):
+        top = self._dp(48)
+        bottom = max(top, self.host.getHeight() - self._dp(110))
+        return top, bottom
 
-    def _switch_side(self, view):
-        self.left = not self.left
-        view.setLayoutParams(self._layout(-2, self._dp(44)))
+    def _dock(self):
+        top, bottom = self._bounds()
+        y = round(top + (bottom - top) * self.height_fraction)
+        gravity = 48 | (3 if self.left else 5)
+        current = self.ball.getLayoutParams() if self.ball.getParent() is not None else None
+        if current is not None and current.topMargin == y and current.gravity == gravity:
+            return
+        params = jclass("android.widget.FrameLayout$LayoutParams")(-2, self._dp(44), gravity)
+        params.topMargin = y
+        params.leftMargin = params.rightMargin = self._dp(8)
+        if current is None:
+            self.host.addView(self.ball, params)
+        else:
+            self.ball.setLayoutParams(params)
+
+    def _move(self, view, event):
+        action = int(event.getActionMasked())
+        x, y = event.getRawX(), event.getRawY()
+        if action == 0:
+            self.drag = (x, y, view.getLeft(), view.getTop(), False)
+            self.host.requestDisallowInterceptTouchEvent(True)
+            view.setAlpha(1.0)
+        elif self.drag is not None:
+            sx, sy, left, top, moved = self.drag
+            dx, dy = x - sx, y - sy
+            moved = moved or max(abs(dx), abs(dy)) > self._dp(6)
+            lo, hi = self._bounds()
+            px = clamp(left + dx, 0, self.host.getWidth() - view.getWidth())
+            py = clamp(top + dy, lo, hi)
+            if action == 2 and moved:
+                self.drag = (sx, sy, left, top, True)
+                view.setTranslationX(float(px - left))
+                view.setTranslationY(float(py - top))
+            elif action in (1, 3):
+                self.drag = None
+                self.host.requestDisallowInterceptTouchEvent(False)
+                view.setTranslationX(0.0)
+                view.setTranslationY(0.0)
+                if action == 1 and moved:
+                    self.left = px + view.getWidth()/2 < self.host.getWidth()/2
+                    self.height_fraction = (py - lo) / max(1, hi - lo)
+                    self._dock()
+                    self.monitor.plugin.set_setting("dock_left", self.left)
+                    self.monitor.plugin.set_setting("dock_y", round(1000 * self.height_fraction))
+                elif action == 1:
+                    view.performClick()
         return True
 
     def _toggle_panel(self, visible):
         self.open = visible
+        if not visible:
+            self._dismiss()
         self.monitor.redraw()
 
     def _show_ball(self, now):
-        if self.panel is not None:
-            self.panel.setVisibility(8)
+        if self.drag is not None:
+            return
+        recent = now - self.last_burst < HOLD
+        if not recent and self.monitor.quiet:
+            if self.ball is not None:
+                self.ball.setVisibility(8)
+            return
         if self.ball is None:
             self.ball = self._text(13, self.colors[3], True)
-            self.ball.setPadding(self._dp(13), 0, self._dp(13), 0)
+            self.ball.setSingleLine(True)
+            self.ball.setPadding(self._dp(11), 0, self._dp(11), 0)
             self.ball.setGravity(17)
-            self.ball.setBackground(self._background(self.colors[0], 24))
-            self.ball.setElevation(float(self._dp(6)))
-            self.ball.setContentDescription(self.t("打开网络传输面板", "Open traffic monitor"))
+            self.ball.setMinWidth(self._dp(44))
+            self.ball.setBackground(self._background(self.colors[0], 22))
+            self.ball.setElevation(float(self._dp(5)))
             self.ball.setOnClickListener(OnClickListener(lambda _: self._toggle_panel(True)))
-            self.ball.setOnLongClickListener(OnLongClickListener(self._switch_side))
-            self.host.addView(self.ball, self._layout(-2, self._dp(44)))
+            self.ball.setOnTouchListener(TouchListener(self._move))
+        self._dock()
         self.ball.setVisibility(0)
-        rates, rows, _ = self.current
-        down = sum(row.direction == "down" and row.active(now) for row in rows)
-        up = sum(row.direction == "up" and row.active(now) for row in rows)
-        if down or up:
-            label = f"↓ {down}   ↑ {up}"
-        elif rates and max(rates) >= SPIKE_MIN:
-            label = "↕ " + size_text(max(rates)) + "/s"
+        self.ball.setAlpha(1.0 if recent else 0.42)
+        if recent and max(self.rates) >= self.monitor.threshold:
+            label = speed_label(self.rates)
+        elif recent:
+            label = self.t("峰值 ", "Peak ") + speed_label(self.peak)
         else:
-            label = self.t("↕  网络", "↕  Traffic")
+            label = "↕"
         self._set_text(self.ball, label)
+        self.ball.setContentDescription(self.t("打开流量面板 ", "Open traffic monitor ") + label)
 
     def _button(self, parent, label, callback):
         view = self._text(13, self.colors[3], True)
@@ -718,6 +851,7 @@ class FloatingMonitor:
 
     def _clear(self):
         self.expanded = None
+        self.reset_peak()
         self.monitor.book.clear()
         self.current = (self.current[0], [], [])
         self.monitor.redraw()
@@ -730,6 +864,13 @@ class FloatingMonitor:
         panel.setBackground(self._background(self.colors[0], 18))
         panel.setElevation(float(self._dp(12)))
         panel.setClickable(True)
+        handle = self._text(17, self.colors[2], True)
+        handle.setText("━━")
+        handle.setGravity(17)
+        handle.setOnTouchListener(TouchListener(self._resize))
+        handle.setOnClickListener(OnClickListener(lambda _: self._expand(not self.tall)))
+        handle.setContentDescription(self.t("展开或折叠", "Expand or collapse"))
+        panel.addView(handle, Linear.LayoutParams(-1, self._dp(32)))
         header = Linear(self.context)
         header.setGravity(16)
         title = self._text(17, self.colors[1], True)
@@ -737,6 +878,7 @@ class FloatingMonitor:
         header.addView(title, Linear.LayoutParams(0, -2, 1.0))
         self._button(header, self.t("清空", "Clear"), self._clear)
         self._button(header, self.t("收起", "Close"), lambda: self._toggle_panel(False))
+        title.setOnTouchListener(TouchListener(self._resize))
         panel.addView(header)
         self.summary = self._text(14, self.colors[1], True)
         self.summary.setPadding(self._dp(10), self._dp(7), self._dp(10), self._dp(7))
@@ -759,25 +901,70 @@ class FloatingMonitor:
         panel.addView(self.note)
         self.panel = panel
 
+    def _expand(self, tall):
+        self.tall = tall
+        self._size_dialog()
+
+    def _resize(self, view, event):
+        action, y = int(event.getActionMasked()), event.getRawY()
+        if action == 0:
+            self.sheet_start = y
+        elif action in (1, 3) and self.sheet_start is not None:
+            delta, self.sheet_start = y - self.sheet_start, None
+            if action == 1:
+                if delta > self._dp(42):
+                    self._toggle_panel(False)
+                elif delta < -self._dp(32):
+                    self._expand(True)
+                elif abs(delta) < self._dp(6):
+                    view.performClick()
+        return True
+
+    def _size_dialog(self):
+        width = self.host.getWidth() or self._dp(360)
+        height = self.host.getHeight() or self._dp(640)
+        size = (min(width, self._dp(600)),
+                max(1, min(height - self._dp(36), max(self._dp(310), round(height * (0.90 if self.tall else 0.58))))))
+        if size != self.sheet_size:
+            self.dialog.getWindow().setLayout(*size)
+            self.sheet_size = size
+
     def _show_panel(self, now):
         if self.ball is not None:
             self.ball.setVisibility(8)
-        if self.panel is None:
-            self._make_panel()
-            self.host.addView(self.panel, self._panel_params())
-        else:
-            params = self._panel_params()
-            current = self.panel.getLayoutParams()
-            if current.width != params.width or current.height != params.height:
-                self.panel.setLayoutParams(params)
-        self.panel.setVisibility(0)
+        if self.dialog is None:
+            try:
+                self._make_panel()
+                self.dialog = dialog = jclass("android.app.Dialog")(self.monitor.activity)
+                dialog.requestWindowFeature(1)
+                dialog.setContentView(self.panel)
+                dialog.setCancelable(True)
+                dialog.setCanceledOnTouchOutside(True)
+                dialog.setOnDismissListener(DismissListener(self._closed))
+                window = dialog.getWindow()
+                window.setGravity(81)
+                window.setBackgroundDrawable(jclass("android.graphics.drawable.ColorDrawable")(0))
+                # Mirror the host window's screen-capture policy.
+                try:
+                    flags = int(self.host.getRootView().getLayoutParams().flags)
+                except Exception:
+                    flags = 0x2000
+                window.addFlags(2 | (flags & 0x2000))
+                window.setDimAmount(0.32)
+                try:
+                    window.setWindowAnimations(jclass("android.R$style").Animation_InputMethod)
+                except Exception:
+                    pass
+                self.sheet_size = None
+                dialog.show()
+            except Exception:
+                self._dismiss()
+                self.open = False
+                if self.monitor.floating:
+                    self._show_ball(now)
+                raise
+        self._size_dialog()
         self._render(now)
-
-    def _panel_params(self):
-        width = self.host.getWidth() or self._dp(340)
-        height = self.host.getHeight() or self._dp(400)
-        return self._layout(min(self._dp(380), max(1, width - self._dp(24))),
-                            min(self._dp(430), max(1, height - self._dp(44))), panel=True)
 
     @staticmethod
     def _set_text(view, text):
@@ -790,6 +977,8 @@ class FloatingMonitor:
             summary = self.t("应用流量 · 系统计数不可用", "App traffic · Android counter unavailable")
         else:
             summary = self.t("应用流量", "App traffic") + f"   ↓ {size_text(rates[0])}/s   ↑ {size_text(rates[1])}/s"
+        if 0 <= now - self.last_burst < RETENTION:
+            summary += "\n" + self.t("最近峰值  ", "Recent peak  ") + speed_label(self.peak)
         self._set_text(self.summary, summary)
         self._set_text(self.files_tab, self.t("文件", "Files") + f" {len(transfers)}")
         self._set_text(self.spikes_tab, self.t("未归属", "Unattributed") + f" {len(spikes)}")
@@ -917,6 +1106,8 @@ class Monitor:
         self.observation_error = False
         self.floating = bool(plugin.get_setting(FLOATING, True))
         self.tracing = bool(plugin.get_setting(TRACE, True))
+        self.quiet = bool(plugin.get_setting(QUIET, True))
+        self.threshold = SPIKE_MIN if plugin.get_setting(SENSITIVE, False) else ALERT_RATE
         self.handles = []
         self.activity = None
         self.scheduled = False
@@ -945,7 +1136,19 @@ class Monitor:
                 self.install(LAUNCH, method, (), "void", lambda p, fn=action: fn(p.thisObject), after=True)
             except Exception:
                 self.observation_error = True
+        # Window changes are independent of network sampling. Let the window
+        # finish attaching/detaching before moving the existing bubble.
+        for name in ("onAttachedToWindow", "onDetachedFromWindow"):
+            try:
+                self.install(VIEWER + "$FrameLayoutDrawer", name, (), "void", self.window_changed, after=True)
+            except Exception:
+                pass  # the 1 s sample still checks the host
         run_on_ui_thread(self.bootstrap)
+
+    def window_changed(self, param):
+        if self.activity is not None and (self.overlay.open or self.floating):
+            for delay in (16, 120, 320):
+                run_on_ui_thread(self.redraw, delay)
 
     def bootstrap(self):
         if not self.active:
@@ -959,6 +1162,8 @@ class Monitor:
             self.observation_error = True
 
     def resume(self, activity):
+        if self.activity is not None and not self.activity.equals(activity):
+            self.overlay.detach()
         self.activity = activity
         self.book.reset_rates()
         _, rows, spikes = self.overlay.current
@@ -972,6 +1177,7 @@ class Monitor:
         self.activity = None
         self.overlay.open = False
         self.overlay.detach()
+        self.overlay.reset_peak()
 
     def _schedule(self):
         if self.active and self.activity is not None and not self.scheduled:
@@ -985,6 +1191,7 @@ class Monitor:
         try:
             now = monotonic()
             snapshot = self.book.snapshot(now, self._uid_bytes())
+            self.overlay.sample(now, snapshot)
             self.overlay.update(self.activity, now, snapshot)
         except Exception:
             self.observation_error = True
@@ -1055,6 +1262,14 @@ class TrafficMonitorPlugin(BasePlugin):
         return [
             Switch(key=FLOATING, text="显示悬浮球" if zh else "Show floating monitor", default=True,
                    on_change=self._floating_changed),
+            Switch(key=QUIET, text="空闲时隐藏" if zh else "Hide when idle", default=True,
+                   subtext="任一方向达到 128 KiB/s 时显示，回落后保留峰值 6 秒。可拖动贴边。" if zh else
+                   "Show at 128 KiB/s in either direction. Hold peak for 6 seconds. Drag to dock.",
+                   on_change=self._quiet_changed),
+            Switch(key=SENSITIVE, text="灵敏提醒" if zh else "Sensitive alerts", default=False,
+                   subtext="将显示门槛降至 32 KiB/s，正常传输也会触发。" if zh else
+                   "Lower the threshold to 32 KiB/s. Normal transfers also trigger it.",
+                   on_change=self._sensitive_changed),
             Switch(key=TRACE, text="追踪视频来源" if zh else "Trace video requests", default=True,
                    subtext="点视频记录查看消息、已有进度和调用栈。关闭会清空记录。" if zh else
                    "Tap a video for the message, initial progress and stack. Turning off clears history.",
@@ -1073,6 +1288,15 @@ class TrafficMonitorPlugin(BasePlugin):
             monitor.tracing = bool(value)
             if not monitor.tracing:
                 run_on_ui_thread(monitor.overlay._clear)
+
+    def _quiet_changed(self, value):
+        if self.monitor:
+            self.monitor.quiet = bool(value)
+            run_on_ui_thread(self.monitor.redraw)
+
+    def _sensitive_changed(self, value):
+        if self.monitor:
+            self.monitor.threshold = SPIKE_MIN if value else ALERT_RATE
 
     def _floating_changed(self, value):
         monitor = self.monitor

@@ -184,7 +184,7 @@ class CacheFirstTests(unittest.TestCase):
     def static_cover(self, system=True, flags=None):
         self.ordinary_message()
         self.plugin.cached_previews = True
-        self.plugin.badges = {}
+        self.plugin.marked = {}
         msg = self.msg
         msg.type = 3
         msg.isHiddenSensitive = msg.hasVideoCover = msg.hasMediaSpoilers = lambda: False
@@ -255,39 +255,33 @@ class CacheFirstTests(unittest.TestCase):
         hook.before_hooked_method(param)
         self.assertEqual(param.args[:2], [None, None])
 
-    def test_badge_without_autoplay_and_recycled_cell_cleanup(self):
-        from unittest.mock import MagicMock
-        param = self.static_cover(system=False)
-        cell = param.thisObject.getParentView()
-        cell.isAttachedToWindow = lambda: True
-        overlay = MagicMock()
-        cell.getOverlay = lambda: overlay
-        context = MagicMock()
-        context.getResources().getDisplayMetrics().density = 1.0
-        cell.getContext = lambda: context
-        cell.getWidth = cell.getHeight = lambda: 400
-        photo = cell.getPhotoImage()
-        photo.getVisible = lambda: True
-        photo.getImageX = photo.getImageY = lambda: 10
-        photo.getImageWidth = photo.getImageHeight = lambda: 250
+    def test_native_countdown_is_local_to_matching_cell(self):
+        param = self.static_cover()
+        receiver = param.thisObject
+        cell = receiver.getParentView()
+        cell.playing = False
+        cell.updateButtonState = lambda *args: None
+        cell.invalidate = lambda: None
+        location = Obj()
+        receiver.getMediaLocation = lambda: location
+        files[p.M + "ImageLocation"].getForVideoPath = lambda path: location
         files["java.lang.System"] = Obj(identityHashCode=id)
-        label = MagicMock()
-        label.getMeasuredWidth.return_value = 90
-        label.getMeasuredHeight.return_value = 20
-        files["android.widget.TextView"] = lambda ctx: label
-        files["android.graphics.drawable.GradientDrawable"] = MagicMock
-        p.update_badge(self.plugin, cell)
-        label.setText.assert_called_once_with("已缓存 · 480p")
-        overlay.add.assert_called_once_with(label)
-        self.assertEqual(param.args[:2], [None, None])
-        cell.getMessageObject = lambda: None
-        p.update_badge(self.plugin, cell)
-        overlay.remove.assert_called_once_with(label)
-        self.assertFalse(self.plugin.badges)
+        self.plugin.autoplay_field = Obj(getBoolean=lambda c: c.playing,
+                                         setBoolean=lambda c, val: setattr(c, "playing", val))
+        hook = p.PreviewHook(self.plugin)
+        hook.before_hooked_method(param)
+        self.assertTrue(cell.playing)
+        self.assertFalse(self.msg.mediaExists)
+        self.assertEqual(self.msg.highestQuality.docId, 1080)
+        self.plugin._previews_changed(False)
+        self.assertFalse(cell.playing)
+        p.mark_local_preview(self.plugin, cell, self.msg, location)
+        receiver.getMediaLocation = lambda: Obj()
+        self.plugin._reset_previews()
+        self.assertTrue(cell.playing)  # a different binding belongs to the client
 
     def test_cache_settings_preserve_existing_defaults(self):
-        preview, badge, notice, diagnostics = self.plugin.create_settings()
-        self.assertTrue(badge.default)
+        preview, notice, diagnostics = self.plugin.create_settings()
         self.assertFalse(preview.default)
         self.assertTrue(notice.default)
         preview.on_change(True)

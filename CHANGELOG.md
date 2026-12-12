@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Cache First 0.2.2 / Traffic Monitor 0.2.1 — Android test previews
+
+- Cache First uses native playback controls for local previews and removes the extra quality badge. 本地预览复用原生播放状态，移除右上角画质标识。
+- Traffic Monitor hides at idle, shows speed and peak rates, remembers drag position and follows viewer transitions. The modal bottom panel supports dragging the handle, outside taps and Back. 流量监控增加峰值提醒、拖动贴边、播放器窗口切换跟随和可收起的底部面板。
+
 ## Cache First 0.2.1 — Android test preview / 安卓测试预览
 
 - Show the best verified local quality on video covers. Allow eligible static covers to preview a complete local variant when both autoplay switches are enabled. Keep the native download target.

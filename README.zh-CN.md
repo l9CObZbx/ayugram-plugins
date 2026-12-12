@@ -11,7 +11,7 @@
 | [缓存优先播放 · Cache First](plugins/ayu_cache_first_playback.plugin) | 全屏优先播放完整缓存，可选列表只预览本地视频。[说明](docs/cache-first-playback.md) |
 | [流量监控 · Traffic Monitor](plugins/ayu_traffic_monitor.plugin) | 查看上传、下载和未归属波动，点视频记录展开来源和调用栈。[说明](docs/traffic-monitor.md) |
 
-**v0.2.0 省流设置**　先关闭客户端的自动下载。希望保留本地预览时，在缓存优先播放里开启「仅自动播放已缓存的视频」，再开启「省电模式 → 自动播放视频」并重新进入聊天。流量监控可按需启用。其他两个插件只在多选整理或批量缓存时需要。
+**省流设置**　先关闭客户端的自动下载。希望保留本地预览时，在缓存优先播放里开启「仅自动播放已缓存的视频」，再开启「省电模式 → 自动播放视频」并重新进入聊天。流量监控默认空闲时隐藏，任一方向达到 128 KiB/s 时显示。其他两个插件只在多选整理或批量缓存时需要。
 
 **需要支持 Python 插件的 AyuGram Full，Lite 不支持。** 官方 2026-11-04 Full 版基于 exteraGram 13.1.1。这里是测试预览，不代表手机上已经验证。不是 AyuGram、exteraGram 或 Telegram 官方项目。
 

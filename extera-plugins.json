@@ -6,28 +6,28 @@
     {
       "id": "ayu_cache_first_playback",
       "name": "缓存优先播放 · Cache First",
-      "description": "显示已缓存画质，可让聊天列表只播放本地视频。 / Show cached quality and optionally preview only local videos.",
+      "description": "优先播放完整缓存，可在聊天中使用原生倒计时预览本地视频。 / Prefer cached video with native chat preview controls.",
       "author": "ayugram-plugins contributors",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "category": [
         "media"
       ],
       "file": "plugins/ayu_cache_first_playback.plugin",
-      "sha256": "ef517971e956aa89054dfbf54edbbb32e6745070220fb9331ca50b7ab0f4b2d9",
-      "size": 49258
+      "sha256": "6ea73d91c2e3d7d113cbab7e687b03978c950bb70547f1145328e78f0ab7b090",
+      "size": 47414
     },
     {
       "id": "ayu_traffic_monitor",
       "name": "流量监控 · Traffic Monitor",
-      "description": "查看实时网速、文件实收和视频请求来源。 / Inspect live traffic, bytes received and video request sources.",
-      "version": "0.2.0",
+      "description": "流量突增时显示网速，点开查看文件和视频来源。 / Show speed bursts and inspect transfers.",
+      "version": "0.2.1",
       "author": "ayugram-plugins contributors",
       "category": [
         "tools"
       ],
       "file": "plugins/ayu_traffic_monitor.plugin",
-      "sha256": "99410b73703811ef3f1cbc9b5ba50e1b38a41517f2bd32108cdab84ee3d7fbbb",
-      "size": 45934
+      "sha256": "fb2f9af34415e002f1918a4cd2627d1bb585c120f4337b6c96fa475a02593c4e",
+      "size": 55161
     },
     {
       "id": "ayu_batch_download",

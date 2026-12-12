@@ -22,7 +22,7 @@ with patch.dict(sys.modules, {
     "base_plugin": module("base_plugin", BasePlugin=object, MethodHook=object),
     "android_utils": module("android_utils", OnClickListener=lambda fn: fn,
                             OnLongClickListener=lambda fn: fn, run_on_ui_thread=lambda fn, *args: None),
-    "java": module("java", jclass=lambda name: None, jlong=int),
+    "java": module("java", jclass=lambda name: None, jlong=int, dynamic_proxy=lambda interface: object),
     "ui.settings": module("ui.settings", Text=Obj, Switch=Obj),
 }):
     loader.exec_module(traffic)
@@ -259,6 +259,72 @@ class TrafficMonitorTests(unittest.TestCase):
         self.assertEqual(observed, [[2, 4]])
         self.assertIs(param.result, result)
 
+    def test_alert_settings_default_to_quiet_mode_and_keep_explicit_off(self):
+        plugin = traffic.TrafficMonitorPlugin()
+        plugin.get_setting = lambda key, default: False if key == traffic.FLOATING else default
+        plugin.monitor = traffic.Monitor(plugin)
+        self.assertTrue(plugin.monitor.quiet)
+        self.assertFalse(plugin.monitor.floating)
+        switches = {s.key: s for s in plugin.create_settings() if hasattr(s, "key")}
+        self.assertTrue(switches[traffic.QUIET].default)
+        self.assertFalse(switches[traffic.SENSITIVE].default)
+        switches[traffic.SENSITIVE].on_change(True)
+        self.assertEqual(plugin.monitor.threshold, 32768)
+        switches[traffic.QUIET].on_change(False)
+        self.assertFalse(plugin.monitor.quiet)
+
+    def test_threshold_for_both_directions_peak_hold_and_reset(self):
+        self.monitor.threshold = traffic.ALERT_RATE
+        ui = traffic.FloatingMonitor(self.monitor)
+        ui.sample(1, ((traffic.ALERT_RATE - 1, 0), [], []))
+        self.assertEqual(ui.peak, (0, 0))
+        ui.sample(2, ((0, traffic.ALERT_RATE), [], []))
+        ui.sample(3, ((262144, 0), [], []))
+        ui.sample(4, ((0, 0), [], []))
+        self.assertEqual(ui.last_burst, 3)
+        self.assertEqual(ui.peak, (262144, 131072))
+        self.monitor.threshold = traffic.SPIKE_MIN
+        ui.sample(12, ((32768, 0), [], []))
+        self.assertEqual(ui.peak, (32768, 0))
+        ui.reset_peak()
+        self.assertEqual(ui.peak, (0, 0))
+
+    def test_window_transition_redraw_does_not_resample(self):
+        seen = []
+        monitor = Obj(activity=object(), floating=True, overlay=Obj(open=False), redraw=object())
+        with patch.object(traffic, "run_on_ui_thread", side_effect=lambda fn, delay: seen.append((fn, delay))):
+            traffic.Monitor.window_changed(monitor, None)
+        self.assertEqual(seen, [(monitor.redraw, ms) for ms in (16,120,320)])
+
+    def test_drag_persists_side_and_clamped_height_without_opening(self):
+        from unittest.mock import Mock
+        self.monitor.plugin = Mock()
+        self.monitor.plugin.get_setting.side_effect = lambda key, default: default
+        ui = traffic.FloatingMonitor(self.monitor)
+        ui.host, ui.density, ui._dock = Mock(), 1, Mock()
+        ui.host.getWidth.return_value = 400
+        ui.host.getHeight.return_value = 800
+        view = Mock()
+        view.getLeft.return_value = 330
+        view.getTop.return_value = 400
+        view.getWidth.return_value = 60
+        for action, x, y in [(0, 350, 405), (2, 15, 9), (1, 15, 9)]:
+            ui._move(view, Obj(getActionMasked=lambda: action, getRawX=lambda: x, getRawY=lambda: y))
+        self.assertTrue(ui.left)
+        self.assertEqual(ui.height_fraction, 0)
+        self.monitor.plugin.set_setting.assert_any_call("dock_left", True)
+        self.monitor.plugin.set_setting.assert_any_call("dock_y", 0)
+        view.performClick.assert_not_called()
+
+    def test_sheet_handle_swipe_up_and_down(self):
+        from unittest.mock import Mock
+        ui = traffic.FloatingMonitor(self.monitor)
+        ui.density, ui._size_dialog, ui._toggle_panel = 1, Mock(), Mock()
+        for action, y in [(0, 300), (1, 200), (0, 200), (1, 300)]:
+            ui._resize(None, Obj(getActionMasked=lambda: action, getRawY=lambda: y))
+        self.assertTrue(ui.tall)
+        ui._toggle_panel.assert_called_once_with(False)
+
     def test_ball_moves_to_fullscreen_panel_shows_details_and_lock_detaches_it(self):
         class View:
             def __init__(self, context):
@@ -295,7 +361,24 @@ class TrafficMonitorTests(unittest.TestCase):
             isAttachedToWindow = lambda self: True
 
         def layout(width, height, *args):
-            return Obj(width=width, height=height)
+            return Obj(width=width, height=height, gravity=args[0] if args else 0)
+
+        class Dialog(View):
+            def requestWindowFeature(self, feature):
+                pass
+
+            def getWindow(self):
+                return self
+
+            def addFlags(self, flags):
+                pass
+
+            def show(self):
+                self.showing = True
+
+            def dismiss(self):
+                self.showing = False
+                self.onDismissListener.onDismiss(self)
 
         View.LayoutParams = staticmethod(layout)
         context = Obj(getResources=lambda: Obj(getDisplayMetrics=lambda: Obj(density=1.0)))
@@ -306,14 +389,15 @@ class TrafficMonitorTests(unittest.TestCase):
         viewer.isVisible = lambda: viewer.visible
         theme = Obj(getColor=lambda k: k, key_dialogBackground=0, key_dialogTextBlack=1,
                     key_dialogTextGray2=2, key_dialogButton=3, key_dialogBackgroundGray=4)
-        classes = {traffic.M + "SharedConfig": config, traffic.VIEWER: Obj(
+        classes = {"android.app.Dialog": Dialog, "android.graphics.drawable.ColorDrawable": lambda color: color,
+                   traffic.M + "SharedConfig": config, traffic.VIEWER: Obj(
             hasInstance=lambda: True, getInstance=lambda: viewer),
             "org.telegram.ui.ActionBar.Theme": theme, "android.widget.TextView": View,
             "android.widget.LinearLayout": View, "android.widget.ScrollView": View,
             "android.widget.FrameLayout$LayoutParams": layout,
             "android.graphics.drawable.GradientDrawable": lambda: View(context),
             "android.text.TextUtils$TruncateAt": Obj(END=0)}
-        monitor = Obj(active=True, floating=True, observation_error=False,
+        monitor = Obj(active=True, floating=True, observation_error=False, quiet=True, threshold=131072, activity=activity,
                       native=Obj(available={"download", "events", "http_image", "http_file"}))
         with patch.object(traffic, "jclass", side_effect=classes.__getitem__):
             overlay = traffic.FloatingMonitor(monitor)
@@ -322,14 +406,30 @@ class TrafficMonitorTests(unittest.TestCase):
             row = traffic.Transfer(1, "down", traffic.FileInfo("video", "example.mp4", "alternate", 720),
                                    1, "00:00:01", total=1024, transferred=128)
             snapshot = ((1024, 0), [row], [])
-            monitor.redraw = lambda: overlay.update(activity, 2, snapshot)
+            monitor.redraw = lambda: overlay.update(activity, 9 if viewer.visible else 2, snapshot)
             monitor.redraw()
-            self.assertEqual(decor.children[0].text, "↓ 1   ↑ 0")
+            self.assertFalse(decor.children)
+            snapshot = ((262144, 0), [row], [])
+            overlay.sample(2, snapshot)
+            monitor.redraw()
+            original = decor.children[0]
+            self.assertEqual(original.text, "↓ 256 KiB/s")
+            overlay.sample(3, ((0, 0), [row], []))
+            overlay.update(activity, 3, snapshot)
+            self.assertIn("峰值", original.text)
+            overlay.update(activity, 8, snapshot)
+            self.assertEqual(original.visibility, 8)
+            overlay.sample(9, snapshot)
 
             viewer.visible = True
             monitor.redraw()
             self.assertEqual(decor.children, [])
+            self.assertIs(viewer_frame.children[0], original)
             viewer_frame.children[0].onClickListener(None)
+            self.assertTrue(overlay.dialog.cancelable)
+            self.assertTrue(overlay.dialog.canceledOnTouchOutside)
+            self.assertEqual(overlay.dialog.gravity, 81)
+            self.assertIn("最近峰值", overlay.summary.text)
             self.assertEqual(overlay.ball.visibility, 8)
             self.assertIn("转码视频 720p", overlay.item_views[0][1].text)
             self.assertIn("example.mp4", overlay.item_views[0][1].text)
@@ -339,9 +439,16 @@ class TrafficMonitorTests(unittest.TestCase):
             self.assertEqual(overlay.expanded, 1)
             overlay.item_views[0][0].onClickListener(None)
             self.assertIsNone(overlay.expanded)
+            overlay.dialog.dismiss()
+            self.assertFalse(overlay.open)
+            self.assertIsNone(overlay.dialog)
+            self.assertEqual(overlay.ball.visibility, 0)
+            overlay.ball.onClickListener(None)
+            dialog = overlay.dialog
             config.appLocked = True
             monitor.redraw()
             self.assertEqual(viewer_frame.children, [])
+            self.assertFalse(dialog.showing)
 
 
 if __name__ == "__main__":
