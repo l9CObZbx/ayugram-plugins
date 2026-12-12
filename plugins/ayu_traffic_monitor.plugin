@@ -12,8 +12,8 @@ from ui.settings import Switch, Text
 
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
-__description__ = "流量突增时显示网速，点开查看文件和视频来源。 / Show speed bursts and inspect transfers."
-__version__ = "0.2.1"
+__description__ = "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress."
+__version__ = "0.2.2"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -131,6 +131,9 @@ class FileInfo:
     message: int | None = None
     chat: str = ""
     message_id: int = 0
+    cover_ref: object = None
+    duration: int = 0
+    inferred: bool = False
 
 
 @dataclass
@@ -168,6 +171,7 @@ class TrafficBook:
         self.files = OrderedDict()
         self.tokens = OrderedDict()
         self.requests = OrderedDict()
+        self.contexts = OrderedDict()
         self.spikes = []
         self.last_file = {"down": float("-inf"), "up": float("-inf")}
         self.sequence = 0
@@ -210,6 +214,7 @@ class TrafficBook:
             self.requests.move_to_end(key)
             if len(self.requests) > 128:
                 self.requests.popitem(last=False)
+            return True
 
     def payload(self, key, token, count, total, info, now, preload, initial=None):
         if token <= 0 or count <= 0:
@@ -279,6 +284,7 @@ class TrafficBook:
         with self.lock:
             self.files.clear()
             self.requests.clear()
+            self.contexts.clear()
             self.spikes.clear()
             self.pending_spikes.clear()
             self.last_file = {"down": float("-inf"), "up": float("-inf")}
@@ -302,6 +308,8 @@ class TrafficBook:
                     row.rate, row.sample = int(row.sample / interval), 0
             rates = self._uid_rates(uid, previous, interval)
             self._spikes(now, rates)
+            while self.contexts and now - next(iter(self.contexts.values()))[0] > 45:
+                self.contexts.popitem(last=False)
             while self.requests and now - next(iter(self.requests.values())).seen >= 12:
                 self.requests.popitem(last=False)
             self.files = OrderedDict((k, r) for k, r in self.files.items() if now - r.seen <= RETENTION)
@@ -361,6 +369,76 @@ class Callback(MethodHook):
             self._invoke(param)
 
 
+def documents(media):
+    yield media.document
+    alternatives = getattr(media, "alt_documents", None)
+    if alternatives is not None:
+        for i in range(min(32, alternatives.size())):
+            yield alternatives.get(i)
+
+
+def safe_video(msg):
+    try:
+        raw = msg.messageOwner
+        media = raw.media
+        if (not msg.isVideo() or msg.isSecretMedia() or msg.needDrawBluredPreview()
+                or msg.isEphemeral() or msg.isHiddenSensitive() or msg.hasMediaSpoilers()
+                or raw.noforwards or getattr(raw, "ayuNoforwards", False)
+                or getattr(raw, "deleted", False) or getattr(raw, "ayuDeleted", False)
+                or getattr(msg, "deleted", False) or raw.ttl or raw.ttl_period or media.ttl_seconds
+                or not raw.restriction_reason.isEmpty() or not media.extended_media.isEmpty()
+                or media.document.key is not None or not msg.canForwardMessage()
+                or str(media.getClass().getName()) != T + "TLRPC$TL_messageMediaDocument"):
+            return False
+        account, did = int(msg.currentAccount), int(msg.getDialogId())
+        if not did or account != int(jclass(M + "UserConfig").selectedAccount):
+            return False
+        controller = jclass(M + "MessagesController").getInstance(account)
+        if jclass(M + "DialogObject").isEncryptedDialog(jlong(did)) or controller.isPeerNoForwards(jlong(did)):
+            return False
+        if did < 0:
+            chat = controller.getChat(jlong(-did))
+            return chat is not None and not chat.noforwards and not getattr(chat, "ayuNoforwards", False)
+        return True
+    except Exception:
+        return False
+
+
+def local_cover(info, image):
+    # Never hand a document or remote ImageLocation to the image loader.
+    if info.cover_ref is None:
+        return False
+    msg = info.cover_ref.get()
+    if msg is None or message_tag(msg) != info.message or not safe_video(msg):
+        return False
+    loader = jclass(M + "FileLoader").getInstance(msg.currentAccount)
+    image.getImageReceiver().setCurrentAccount(msg.currentAccount)
+    embedded = getattr(msg, "strippedThumb", None)
+    stripped = None
+    for doc in documents(msg.messageOwner.media):
+        if doc is None or not str(doc.mime_type or "").startswith("video/"):
+            continue
+        for thumb in sorted(getattr(doc, "thumbs", None) or (), key=lambda t: abs(max(int(t.w), int(t.h)) - 160)):
+            if str(thumb.getClass().getSimpleName()) == "TL_photoStrippedSize":
+                stripped = thumb
+                continue
+            if thumb.location is None or max(int(thumb.w), int(thumb.h)) > 640:
+                continue
+            file = loader.getPathToAttach(thumb, True)
+            if file is not None and file.isFile() and 0 < file.length() <= 1024 * 1024:
+                path = str(file.getAbsolutePath())
+                if path.startswith("/") and "://" not in path:
+                    image.setImage(path, "52_52", embedded)
+                    return True
+    bitmap = embedded.getBitmap() if embedded is not None else None
+    if bitmap is None and stripped is not None:
+        bitmap = jclass(IMAGE).getStrippedPhotoBitmap(stripped.bytes, None)
+    if bitmap is not None and not bitmap.isRecycled():
+        image.setImageBitmap(bitmap)
+        return True
+    return False
+
+
 class NativeTransfers:
     def __init__(self, monitor):
         self.monitor = monitor
@@ -408,6 +486,11 @@ class NativeTransfers:
                 continue
             self.available.add("stream")
             break
+        self._try("reference", lambda: self.monitor.install(loader, "getFileReference", (obj,),
+                  "int", lambda p: self.remember(p.args[0])))
+        self._try("viewer", lambda: self.monitor.install(VIEWER, "setImageIndex",
+                  ("int", "boolean", "boolean", "boolean"), "void",
+                  lambda p: self.remember(p.thisObject.getCurrentMessageObject()), after=True))
         self._try("queue", lambda: self.monitor.install(loader, "loadFile",
                   (doc, obj, "int", "int"), "void", lambda p: self.file(p, "file")))
         self._try("warmup", lambda: self.monitor.install(loader, "startVideoStream",
@@ -415,6 +498,43 @@ class NativeTransfers:
         self._try("preview", lambda: self.monitor.install(M + "ImageReceiver", "setImage",
                   (loc, string, loc, string, loc, string, "android.graphics.drawable.Drawable",
                    "long", string, obj, "int"), "void", self.preview, after=True))
+
+    def remember(self, msg):
+        # A stream may carry only a reconstructed document, with no parent.
+        # Save weak links for the exact files, never infer identity from size.
+        if not self.monitor.tracing or not isinstance(msg, self.msg_class):
+            return
+        try:
+            if not msg.isVideo():
+                return
+            media = msg.messageOwner.media
+            account, tag = int(msg.currentAccount), message_tag(msg)
+            ref = jclass("java.lang.ref.WeakReference")(msg)
+            now = monotonic()
+            for doc in documents(media):
+                if doc is None or not str(doc.mime_type or "").startswith("video/"):
+                    continue
+                name = str(self.loader.getAttachFileName(doc) or "")
+                if not name:
+                    continue
+                key = task_key("down", account, name)
+                with self.book.lock:
+                    known = self.book.contexts
+                    old = known.get(key)
+                    conflict = old and now - old[0] <= 45 and old[1] != tag
+                    known[key] = (now, None, None) if conflict else (now, tag, ref)
+                    known.move_to_end(key)
+                    if len(known) > 256:
+                        known.popitem(last=False)
+                    row = self.book.files.get(key)
+                    if row and row.info.inferred and conflict:
+                        row.info = FileInfo("video", height=row.info.height)
+                    elif (row and not conflict and row.info.message is None and not row.done
+                          and row.active(now) and row.info.kind in ("video", "file")
+                          and (not row.trace or row.trace.tag in (None, tag))):
+                        row.info = self.describe(msg, name, "video", True)
+        except Exception:
+            pass
 
     def record(self, account, doc, parent, entry):
         if doc is None or not str(doc.mime_type or "").startswith("video/"):
@@ -425,20 +545,24 @@ class NativeTransfers:
         msg = parent if isinstance(parent, self.msg_class) else None
         if msg is not None and int(msg.currentAccount) != account:
             return
-        self.book.request(task_key("down", account, name), entry,
-                          bool(msg is not None and msg.putInDownloadsStore),
-                          message_tag(msg) if msg is not None else None, monotonic(), doc)
+        sampled = self.book.request(task_key("down", account, name), entry,
+                                    bool(msg is not None and msg.putInDownloadsStore),
+                                    message_tag(msg) if msg is not None else None, monotonic(), doc)
+        if sampled and msg is not None and entry != "preview":
+            self.remember(msg)
 
     def preview(self, param):
-        if not self.monitor.tracing or param.args[0] is None:
+        if not self.monitor.tracing:
             return
         receiver, parent = param.thisObject, param.args[9]
-        if not isinstance(parent, self.msg_class) or str(param.args[1]) != str(jclass(IMAGE).AUTOPLAY_FILTER):
+        if not isinstance(parent, self.msg_class):
             return
         cell = receiver.getParentView()
         if (isinstance(cell, jclass("org.telegram.ui.Cells.ChatMessageCell"))
                 and receiver.equals(cell.getPhotoImage()) and parent.equals(cell.getMessageObject())):
-            self.record(int(parent.currentAccount), param.args[0].document, parent, "preview")
+            self.remember(parent)
+            if param.args[0] is not None and str(param.args[1]) == str(jclass(IMAGE).AUTOPLAY_FILTER):
+                self.record(int(parent.currentAccount), param.args[0].document, parent, "preview")
 
     def stream(self, param):
         if not self.monitor.tracing:
@@ -454,14 +578,15 @@ class NativeTransfers:
             self.record(self.account.getInt(param.thisObject), param.args[0], param.args[1], entry)
 
     def chat_details(self, parent):
-        try:
-            did = int(parent.getDialogId())
-            controller = jclass(M + "MessagesController").getInstance(parent.currentAccount)
-            chat = controller.getChat(jlong(-did)) if did < 0 else None
-            title = local_name(chat.title) if chat is not None else ""
-            return title, int(parent.getId())
-        except Exception:
-            return "", 0
+        did = int(parent.getDialogId())
+        controller = jclass(M + "MessagesController").getInstance(parent.currentAccount)
+        if did < 0:
+            peer = controller.getChat(jlong(-did))
+            title = str(peer.title or "") if peer else ""
+        else:
+            peer = controller.getUser(jlong(did))
+            title = " ".join(str(v) for v in (peer.first_name, peer.last_name) if v) if peer else ""
+        return re.sub(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "", title).strip()[:80]
 
     def _install_events(self):
         center = jclass(NOTIFICATIONS)
@@ -521,38 +646,49 @@ class NativeTransfers:
         if kind == "file" and suffix_kind != "file":
             kind = suffix_kind
         parent = operation.parentObject
-        if not isinstance(parent, self.msg_class):
-            return FileInfo(kind)
+        if isinstance(parent, self.msg_class):
+            if int(parent.currentAccount) != int(getattr(operation, "currentAccount", parent.currentAccount)):
+                return FileInfo(kind)
+            return self.describe(parent, name, kind)
+        if name and getattr(self.monitor, "tracing", False) and kind in ("video", "file"):
+            key = task_key("down", int(operation.currentAccount), name)
+            hint = self.book.contexts.get(key)
+            if hint and hint[2] and monotonic() - hint[0] <= 45:
+                msg = hint[2].get()
+                if msg is not None and message_tag(msg) == hint[1] and int(msg.currentAccount) == key[1]:
+                    return self.describe(msg, name, kind, True)
+        return FileInfo(kind)
+
+    def describe(self, parent, name, kind, inferred=False):
         try:
-            raw = parent.messageOwner
             tag = message_tag(parent)
-            if raw is None or raw.media is None or raw.media.document is None:
-                return FileInfo(kind, message=tag)
-            media = raw.media
-            candidates = [(media.document, "original")]
-            candidates.extend((media.alt_documents.get(i), "alternate")
-                              for i in range(min(32, media.alt_documents.size())))
-            protected = raw.noforwards or getattr(raw, "ayuNoforwards", False) or parent.isSecretMedia()
-            for doc, rendition in candidates:
+            media = parent.messageOwner.media
+            for i, doc in enumerate(documents(media)):
                 if doc is None or str(self.loader.getAttachFileName(doc)) != name:
                     continue
                 if str(doc.mime_type or "") == "application/x-mpegurl":
                     return FileInfo("manifest", message=tag)
-                height = 0
-                filename = ""
-                for attribute in doc.attributes:
-                    type_name = str(attribute.getClass().getSimpleName())
-                    if type_name == "TL_documentAttributeVideo":
-                        height = min(int(attribute.w), int(attribute.h))
-                    elif type_name == "TL_documentAttributeFilename" and not protected:
-                        filename = local_name(attribute.file_name)
-                if height:
+                height = duration = 0
+                if str(doc.mime_type or "").startswith("video/"):
                     kind = "video"
-                chat, mid = ("", 0)
-                if kind == "video" and not protected and getattr(self.monitor, "tracing", False):
-                    chat, mid = self.chat_details(parent)
-                return FileInfo(kind, filename, rendition if kind == "video" else "", height, tag, chat, mid)
-            return FileInfo(kind, message=tag)
+                for attr in doc.attributes:
+                    if str(attr.getClass().getSimpleName()) == "TL_documentAttributeVideo":
+                        height = min(int(attr.w), int(attr.h))
+                        duration = int(getattr(attr, "duration", 0) or 0)
+                        kind = "video"
+                rendition = ("alternate" if i else "original") if kind == "video" else ""
+                info = FileInfo(kind, rendition=rendition, height=height, message=tag,
+                                duration=duration, inferred=inferred)
+                if kind != "video" or not getattr(self.monitor, "tracing", False) or not safe_video(parent):
+                    return info
+                try:
+                    info = replace(info, message_id=int(parent.getId()),
+                                   cover_ref=jclass("java.lang.ref.WeakReference")(parent))
+                    info = replace(info, chat=self.chat_details(parent))
+                except Exception:
+                    pass
+                return info
+            return FileInfo(kind, message=None if inferred else tag)
         except Exception:
             return FileInfo(kind)
 
@@ -616,8 +752,7 @@ class FloatingMonitor:
         self.host = None
         self.ball = self.panel = None
         self.open = self.show_spikes = False
-        self.dialog = self.drag = self.sheet_start = None
-        self.tall = False
+        self.dialog = self.drag = None
         self.left, self.height_fraction = False, 0.5
         try:
             self.left = bool(monitor.plugin.get_setting("dock_left", False))
@@ -651,7 +786,7 @@ class FloatingMonitor:
 
     def detach(self):
         self.open = False
-        self.drag = self.sheet_start = None
+        self.drag = None
         self._dismiss()
         if self.ball is not None and self.ball.getParent() is not None:
             self.ball.getParent().removeView(self.ball)
@@ -668,8 +803,7 @@ class FloatingMonitor:
         self.panel = self.scroll = self.items = None
         self.summary = self.files_tab = self.spikes_tab = self.note = None
         self.item_views.clear()
-        self.tall = False
-        self.sheet_start = None
+        self.sheet_root = None
 
     def _closed(self, dialog):
         if self.dialog is not None and self.dialog.equals(dialog):
@@ -722,7 +856,7 @@ class FloatingMonitor:
             self.density = float(self.context.getResources().getDisplayMetrics().density)
             theme = jclass("org.telegram.ui.ActionBar.Theme")
             self.colors = [theme.getColor(getattr(theme, "key_" + key)) for key in (
-                "dialogBackground", "dialogTextBlack", "dialogTextGray2", "dialogButton")]
+                "dialogBackground", "dialogTextBlack", "dialogTextGray2", "dialogButton", "dialogBackgroundGray")]
         if self.open:
             self._show_panel(now)
         elif self.monitor.floating:
@@ -861,29 +995,26 @@ class FloatingMonitor:
         panel = Linear(self.context)
         panel.setOrientation(1)
         panel.setPadding(self._dp(14), self._dp(7), self._dp(14), self._dp(8))
-        panel.setBackground(self._background(self.colors[0], 18))
-        panel.setElevation(float(self._dp(12)))
         panel.setClickable(True)
-        handle = self._text(17, self.colors[2], True)
-        handle.setText("━━")
-        handle.setGravity(17)
-        handle.setOnTouchListener(TouchListener(self._resize))
-        handle.setOnClickListener(OnClickListener(lambda _: self._expand(not self.tall)))
-        handle.setContentDescription(self.t("展开或折叠", "Expand or collapse"))
-        panel.addView(handle, Linear.LayoutParams(-1, self._dp(32)))
+        if self.native_sheet:
+            handle = self._text(15, self.colors[2], True)
+            handle.setText("━━")
+            handle.setGravity(17)
+            panel.addView(handle, Linear.LayoutParams(-1, self._dp(22)))
+        else:
+            panel.setBackground(self._background(self.colors[0], 18))
         header = Linear(self.context)
         header.setGravity(16)
         title = self._text(17, self.colors[1], True)
         title.setText(self.t("网络传输", "Traffic monitor"))
         header.addView(title, Linear.LayoutParams(0, -2, 1.0))
         self._button(header, self.t("清空", "Clear"), self._clear)
-        self._button(header, self.t("收起", "Close"), lambda: self._toggle_panel(False))
-        title.setOnTouchListener(TouchListener(self._resize))
+        if not self.native_sheet:
+            self._button(header, self.t("收起", "Close"), lambda: self._toggle_panel(False))
         panel.addView(header)
         self.summary = self._text(14, self.colors[1], True)
         self.summary.setPadding(self._dp(10), self._dp(7), self._dp(10), self._dp(7))
-        theme = jclass("org.telegram.ui.ActionBar.Theme")
-        self.summary.setBackground(self._background(theme.getColor(theme.key_dialogBackgroundGray), 10))
+        self.summary.setBackground(self._background(self.colors[4], 10))
         panel.addView(self.summary, Linear.LayoutParams(-1, -2))
         controls = Linear(self.context)
         self.files_tab = self._button(controls, "", lambda: self._select_tab(False))
@@ -892,6 +1023,7 @@ class FloatingMonitor:
         self.spikes_tab.setSelected(self.show_spikes)
         panel.addView(controls)
         self.scroll = jclass("android.widget.ScrollView")(self.context)
+        self.scroll.setOnTouchListener(TouchListener(self._scroll_touch))
         self.items = Linear(self.context)
         self.items.setOrientation(1)
         self.scroll.addView(self.items)
@@ -901,69 +1033,82 @@ class FloatingMonitor:
         panel.addView(self.note)
         self.panel = panel
 
-    def _expand(self, tall):
-        self.tall = tall
-        self._size_dialog()
+    def _scroll_touch(self, view, event):
+        # Keep downward list scrolling inside the list until it reaches the top.
+        if event.getActionMasked() == 0 and self.scroll.canScrollVertically(-1):
+            self.scroll.requestDisallowInterceptTouchEvent(True)
+        return False
 
-    def _resize(self, view, event):
-        action, y = int(event.getActionMasked()), event.getRawY()
-        if action == 0:
-            self.sheet_start = y
-        elif action in (1, 3) and self.sheet_start is not None:
-            delta, self.sheet_start = y - self.sheet_start, None
-            if action == 1:
-                if delta > self._dp(42):
-                    self._toggle_panel(False)
-                elif delta < -self._dp(32):
-                    self._expand(True)
-                elif abs(delta) < self._dp(6):
-                    view.performClick()
-        return True
+    def _size_sheet(self):
+        h = self.host.getHeight() or self._dp(640)
+        target = max(1, min(h - self._dp(44), max(self._dp(320), round(h * 0.62))))
+        if self.native_sheet:
+            params = self.panel.getLayoutParams()
+            if params.height != target:
+                params.height = target
+                self.panel.setLayoutParams(params)
+        else:
+            width = min(self.host.getWidth() or self._dp(360), self._dp(600))
+            if self.sheet_size != (width, target):
+                self.dialog.getWindow().setLayout(width, target)
+                self.sheet_size = width, target
 
-    def _size_dialog(self):
-        width = self.host.getWidth() or self._dp(360)
-        height = self.host.getHeight() or self._dp(640)
-        size = (min(width, self._dp(600)),
-                max(1, min(height - self._dp(36), max(self._dp(310), round(height * (0.90 if self.tall else 0.58))))))
-        if size != self.sheet_size:
-            self.dialog.getWindow().setLayout(*size)
-            self.sheet_size = size
+    def _open_sheet(self, native):
+        self.native_sheet = native
+        self.sheet_size = None
+        activity = self.monitor.activity
+        if native:
+            dialog = jclass("org.telegram.ui.ActionBar.BottomSheet")(activity, False)
+        else:
+            dialog = jclass("android.app.Dialog")(activity)
+            dialog.requestWindowFeature(1)
+        self.dialog = dialog
+        self._make_panel()
+        if native:
+            # BottomSheet wraps customView with WRAP_CONTENT. Give its child a
+            # fixed viewport so the weighted file list scrolls within the sheet.
+            linear = jclass("android.widget.LinearLayout")
+            self.sheet_root = linear(self.context)
+            self.sheet_root.setOrientation(1)
+            self.sheet_root.addView(self.panel, linear.LayoutParams(-1, -2))
+            self._size_sheet()
+            dialog.setCustomView(self.sheet_root)
+            dialog.setApplyTopPadding(False)
+            dialog.setCanDismissWithSwipe(True)
+        else:
+            dialog.setContentView(self.panel)
+            window = dialog.getWindow()
+            window.setGravity(81)
+            window.setBackgroundDrawable(jclass("android.graphics.drawable.ColorDrawable")(0))
+            window.addFlags(2)
+            window.setDimAmount(0.32)
+        dialog.setCancelable(True)
+        dialog.setCanceledOnTouchOutside(True)
+        dialog.setOnDismissListener(DismissListener(self._closed))
+        try:
+            flags = int(self.host.getRootView().getLayoutParams().flags)
+        except Exception:
+            flags = 0x2000
+        if flags & 0x2000:
+            dialog.getWindow().addFlags(0x2000)
+        dialog.show()
 
     def _show_panel(self, now):
         if self.ball is not None:
             self.ball.setVisibility(8)
         if self.dialog is None:
-            try:
-                self._make_panel()
-                self.dialog = dialog = jclass("android.app.Dialog")(self.monitor.activity)
-                dialog.requestWindowFeature(1)
-                dialog.setContentView(self.panel)
-                dialog.setCancelable(True)
-                dialog.setCanceledOnTouchOutside(True)
-                dialog.setOnDismissListener(DismissListener(self._closed))
-                window = dialog.getWindow()
-                window.setGravity(81)
-                window.setBackgroundDrawable(jclass("android.graphics.drawable.ColorDrawable")(0))
-                # Mirror the host window's screen-capture policy.
+            for native in (True, False):
                 try:
-                    flags = int(self.host.getRootView().getLayoutParams().flags)
+                    self._open_sheet(native)
+                    break
                 except Exception:
-                    flags = 0x2000
-                window.addFlags(2 | (flags & 0x2000))
-                window.setDimAmount(0.32)
-                try:
-                    window.setWindowAnimations(jclass("android.R$style").Animation_InputMethod)
-                except Exception:
-                    pass
-                self.sheet_size = None
-                dialog.show()
-            except Exception:
-                self._dismiss()
-                self.open = False
-                if self.monitor.floating:
-                    self._show_ball(now)
-                raise
-        self._size_dialog()
+                    self._dismiss()
+                    if not native:
+                        self.open = False
+                        if self.monitor.floating:
+                            self._show_ball(now)
+                        raise
+        self._size_sheet()
         self._render(now)
 
     @staticmethod
@@ -1024,21 +1169,32 @@ class FloatingMonitor:
             kind = self.t("原生视频", "Original video") if info.rendition == "original" else self.t("转码视频", "Transcoded video")
         if info.height:
             kind += f" {info.height}p"
-        title = f"{direction}  {kind}  ·  {info.name or '#' + str(row.number)}"
+        title = f"{direction}  {info.chat or kind}"
+        if info.chat:
+            title += "  ·  " + kind
+        if info.duration:
+            title += f"  ·  {info.duration // 60}:{info.duration % 60:02d}"
+        if not info.chat and not info.duration:
+            title += f"  #{row.number}"
+        if info.inferred and info.chat:
+            title = "≈ " + title
         if row.done:
             status = self.t("已完成", "Done") if row.done == "done" else self.t("已结束", "Ended")
         elif row.active(now):
             status = self.t("下载中", "Downloading") if row.direction == "down" else self.t("上传中", "Uploading")
         else:
             status = self.t("近期活动", "Recent activity")
-        details = [row.stamp, status]
+        details = [status if row.active(now) or row.done else row.stamp]
         if row.preload:
             details.append(self.t("预读", "Preload"))
         if info.message is not None and self.message == info.message:
             details.append(self.t("当前消息", "Open message"))
         if row.total:
             progress = size_text(row.progress) + " / " if row.progress is not None else ""
-            details.append(progress + size_text(row.total))
+            amount = progress + size_text(row.total)
+            if row.progress is not None:
+                amount += f"  {percent(row)}%"
+            details.append(amount)
         if row.direction == "down" and not info.kind.startswith("http_"):
             details.append(self.t("实收 ", "Received ") + size_text(row.transferred))
         if row.rate and row.active(now):
@@ -1049,8 +1205,13 @@ class FloatingMonitor:
             source = row.trace.source if row.trace else "unknown"
             title += "  ▴" if expanded else "  ▾"
             if getattr(self.monitor, "tracing", True):
-                body += "\n" + self.t(*SOURCES[source])
+                if source != "unknown" or expanded:
+                    body += "\n" + self.t(*SOURCES[source])
             if expanded:
+                if row.active(now) or row.done:
+                    body += "\n" + row.stamp
+                if info.inferred:
+                    body += "\n" + self.t("按近期同一文件匹配", "Matched by recent file")
                 if info.message_id:
                     body += "\n" + (info.chat or self.t("消息", "Message")) + f"  #{info.message_id}"
                 if row.initial is not None:
@@ -1072,31 +1233,96 @@ class FloatingMonitor:
         if item.direction == "down" and item.info.kind == "video":
             self._toggle_details(item.number)
 
+    def _bind_cover(self, slot, item):
+        key = (item.number, item.info.message, item.info.kind, item.info.inferred) if item else None
+        if slot.key == key:
+            return
+        slot.key = key
+        slot.icon.removeAllViews()
+        slot.icon.setVisibility(0 if item else 8)
+        if not item:
+            return
+        if item.info.cover_ref is not None:
+            try:
+                image = jclass("org.telegram.ui.Components.BackupImageView")(self.context)
+                image.setRoundRadius(self._dp(9))
+                if local_cover(item.info, image):
+                    slot.icon.addView(image, self.frame_params(-1, -1))
+                    return
+            except Exception:
+                pass
+        glyph = {"video": "▶", "audio": "♪", "image": "▧", "http_image": "▧",
+                 "manifest": "≡"}.get(item.info.kind, "↑" if item.direction == "up" else "↓")
+        placeholder = self._text(19, self.colors[3], True)
+        placeholder.setText(glyph)
+        placeholder.setGravity(17)
+        placeholder.setBackground(self._background(self.colors[4], 9))
+        slot.icon.addView(placeholder, self.frame_params(-1, -1))
+
     def _render_rows(self, content, transfers):
         Linear = jclass("android.widget.LinearLayout")
+        self.frame_params = jclass("android.widget.FrameLayout$LayoutParams")
         while len(self.item_views) < len(content):
             row = Linear(self.context)
-            row.setOrientation(1)
-            row.setPadding(self._dp(4), self._dp(7), self._dp(4), self._dp(7))
-            title, detail = self._text(14, self.colors[1], True), self._text(12, self.colors[2])
+            row.setOrientation(0)
+            row.setPadding(self._dp(2), self._dp(10), self._dp(2), self._dp(10))
+            icon = jclass("android.widget.FrameLayout")(self.context)
+            params = Linear.LayoutParams(self._dp(52), self._dp(52))
+            params.rightMargin = self._dp(11)
+            row.addView(icon, params)
+            column = Linear(self.context)
+            column.setOrientation(1)
+            row.addView(column, Linear.LayoutParams(0, -2, 1.0))
+            title, detail = self._text(15, self.colors[1], True), self._text(12, self.colors[2])
             title.setMaxLines(2)
             title.setEllipsize(jclass("android.text.TextUtils$TruncateAt").END)
-            row.addView(title)
-            row.addView(detail)
+            column.addView(title)
+            try:
+                bar = jclass("org.telegram.ui.Components.LineProgressView")(self.context)
+                bar.setProgressColor(self.colors[3])
+                bar.setBackColor(self.colors[4])
+            except Exception:
+                bar = None
+            if bar is not None:
+                params = Linear.LayoutParams(-1, self._dp(3))
+                params.topMargin = params.bottomMargin = self._dp(5)
+                column.addView(bar, params)
+            column.addView(detail)
             self.items.addView(row, Linear.LayoutParams(-1, -2))
-            # Bind once. Resolve the current row after live reordering.
             index = len(self.item_views)
             row.setOnClickListener(OnClickListener(lambda view, idx=index: self._click_row(idx)))
-            self.item_views.append((row, title, detail))
-        for i, ((row, title, detail), (heading, text)) in enumerate(zip(self.item_views, content)):
+            row.setOnTouchListener(TouchListener(self._scroll_touch))
+            self.item_views.append(TransferViews(row, title, detail, icon, bar))
+        for i, (slot, (heading, text)) in enumerate(zip(self.item_views, content)):
             item = transfers[i] if i < len(transfers) else None
-            row.setClickable(bool(item and item.direction == "down" and item.info.kind == "video"))
-            row.setVisibility(0)
-            self._set_text(title, heading)
-            self._set_text(detail, text)
-            detail.setVisibility(0 if text else 8)
-        for row, _, _ in self.item_views[len(content):]:
-            row.setVisibility(8)
+            slot.row.setClickable(bool(item and item.direction == "down" and item.info.kind == "video"))
+            slot.row.setVisibility(0)
+            self._bind_cover(slot, item)
+            self._set_text(slot.title, heading)
+            self._set_text(slot.detail, text)
+            slot.detail.setVisibility(0 if text else 8)
+            if slot.bar is not None:
+                show = item and item.progress is not None and item.total > 0 and item.done != "done"
+                slot.bar.setVisibility(0 if show else 8)
+                if show:
+                    slot.bar.setProgress(clamp(item.progress / item.total, 0., 1.), False)
+        for slot in self.item_views[len(content):]:
+            slot.row.setVisibility(8)
+            self._bind_cover(slot, None)
+
+
+@dataclass
+class TransferViews:
+    row: object
+    title: object
+    detail: object
+    icon: object
+    bar: object
+    key: tuple | None = None
+
+
+def percent(row):
+    return clamp(int(100 * row.progress / row.total), 0, 100)
 
 
 class Monitor:

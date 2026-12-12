@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Traffic Monitor 0.2.2 — Android test preview / 安卓测试预览
+
+- Use Telegram’s native bottom sheet. Show local thumbnails, chat sources, duration and progress. Mark inferred matches with ≈ and skip ambiguous matches.
+- 流量监控使用 Telegram 原生底部面板，展示本地封面、聊天来源、时长和进度。推测的聊天来源标记 ≈，多个候选时不猜测。
+
 ## Cache First 0.2.2 / Traffic Monitor 0.2.1 — Android test previews
 
 - Cache First uses native playback controls for local previews and removes the extra quality badge. 本地预览复用原生播放状态，移除右上角画质标识。

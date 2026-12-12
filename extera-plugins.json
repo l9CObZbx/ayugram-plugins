@@ -19,15 +19,15 @@
     {
       "id": "ayu_traffic_monitor",
       "name": "流量监控 · Traffic Monitor",
-      "description": "流量突增时显示网速，点开查看文件和视频来源。 / Show speed bursts and inspect transfers.",
-      "version": "0.2.1",
+      "description": "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress.",
+      "version": "0.2.2",
       "author": "ayugram-plugins contributors",
       "category": [
         "tools"
       ],
       "file": "plugins/ayu_traffic_monitor.plugin",
-      "sha256": "fb2f9af34415e002f1918a4cd2627d1bb585c120f4337b6c96fa475a02593c4e",
-      "size": 55161
+      "sha256": "cdcdd75812ae3605f37517f464fc2ac6f1439688e236a44dab690568a8d8d7fc",
+      "size": 65794
     },
     {
       "id": "ayu_batch_download",

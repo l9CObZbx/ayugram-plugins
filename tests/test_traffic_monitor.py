@@ -48,6 +48,7 @@ class TrafficMonitorTests(unittest.TestCase):
         self.assertEqual((row.trace.source, row.initial, row.transferred), ("preview", 150, 200))
         panel = traffic.FloatingMonitor(self.monitor)
         panel.zh = True
+        self.assertIn("Channel", panel._row_text(row, 4)[0])
         self.assertNotIn("Channel", panel._row_text(row, 4)[1])
         panel.expanded = row.number
         body = panel._row_text(row, 4)[1]
@@ -167,7 +168,7 @@ class TrafficMonitorTests(unittest.TestCase):
         alt = self.native.metadata(operation, "alternate")
         self.assertEqual((orig.rendition, alt.rendition), ("original", "alternate"))
         self.assertEqual((orig.height, alt.height), (720, 720))
-        self.assertEqual(orig.name, "sample.mp4")
+        self.assertEqual(orig.name, "")
         self.assertEqual(orig.message, alt.message)
         self.assertEqual(self.native.metadata(operation, "unknown").rendition, "")
         parent.messageOwner.noforwards = True
@@ -316,14 +317,66 @@ class TrafficMonitorTests(unittest.TestCase):
         self.monitor.plugin.set_setting.assert_any_call("dock_y", 0)
         view.performClick.assert_not_called()
 
-    def test_sheet_handle_swipe_up_and_down(self):
+    def test_scroll_leaves_top_edge_for_native_swipe(self):
         from unittest.mock import Mock
         ui = traffic.FloatingMonitor(self.monitor)
-        ui.density, ui._size_dialog, ui._toggle_panel = 1, Mock(), Mock()
-        for action, y in [(0, 300), (1, 200), (0, 200), (1, 300)]:
-            ui._resize(None, Obj(getActionMasked=lambda: action, getRawY=lambda: y))
-        self.assertTrue(ui.tall)
-        ui._toggle_panel.assert_called_once_with(False)
+        ui.scroll = Mock()
+        for scrolled in (False, True):
+            ui.scroll.canScrollVertically.return_value = scrolled
+            self.assertFalse(ui._scroll_touch(None, Obj(getActionMasked=lambda: 0)))
+            self.assertEqual(ui.scroll.requestDisallowInterceptTouchEvent.called, scrolled)
+        ui.scroll.requestDisallowInterceptTouchEvent.assert_called_once_with(True)
+
+    def test_stream_context_requires_unique_recent_account_file_match(self):
+        self.monitor.tracing = True
+        self.native.kinds = {1: "video"}
+        self.native.loader = Obj(getAttachFileName=lambda doc: doc.native_key)
+        self.native.msg_class = Obj
+        self.native.chat_details = lambda msg: "Channel"
+        doc = Obj(native_key="v.mp4", mime_type="video/mp4", attributes=[])
+        msg = Obj(currentAccount=1, getId=lambda: 42, getDialogId=lambda: -10,
+                  isVideo=lambda: True, messageOwner=Obj(media=Obj(document=doc)))
+        op = Obj(currentAccount=1, getCurrentType=lambda: 1, parentObject=None)
+        lookup = lambda: self.native.metadata(op, "v.mp4")
+        with patch.object(traffic, "safe_video", return_value=True), patch.object(
+                traffic, "jclass", return_value=lambda v: Obj(get=lambda: v)), patch.object(
+                traffic, "monotonic", return_value=1) as clock:
+            self.native.remember(msg)
+            self.assertEqual(lookup().chat, "Channel")
+            self.assertTrue(lookup().inferred)
+            self.assertIs(lookup().cover_ref.get(), msg)
+            op.currentAccount = 2
+            self.assertFalse(lookup().chat)
+            op.currentAccount = 1
+            self.native.remember(Obj(**{**vars(msg), "getDialogId": lambda: -11}))
+            self.assertFalse(lookup().chat)
+            clock.return_value = 50
+            self.native.remember(msg)
+            self.assertTrue(lookup().chat)
+            clock.return_value = 96
+            self.assertFalse(lookup().chat)
+
+    def test_cover_only_uses_cached_thumb_and_rechecks_access(self):
+        from unittest.mock import Mock
+        image, loader = Mock(), Mock()
+        thumb = Obj(location=1, w=160, h=90, getClass=lambda: Obj(getSimpleName=lambda: "TL_photoSize"))
+        doc = Obj(mime_type="video/mp4", thumbs=[thumb])
+        msg = Obj(currentAccount=0, getDialogId=lambda: -1, getId=lambda: 12,
+                  messageOwner=Obj(media=Obj(document=doc)))
+        info = traffic.FileInfo("video", message=traffic.message_tag(msg), cover_ref=Obj(get=lambda: msg))
+        file = loader.getPathToAttach.return_value
+        file.length.return_value = 4000
+        file.getAbsolutePath.return_value = "/cache/cover.jpg"
+        with patch.object(traffic, "safe_video", return_value=True) as safe, patch.object(
+                traffic, "jclass", return_value=Obj(getInstance=lambda account: loader)):
+            self.assertTrue(traffic.local_cover(info, image))
+            loader.getPathToAttach.assert_called_once_with(thumb, True)
+            file.isFile.return_value = False
+            self.assertFalse(traffic.local_cover(info, image))
+            safe.return_value = False
+            file.isFile.return_value = True
+            self.assertFalse(traffic.local_cover(info, image))
+            image.setImage.assert_called_once_with("/cache/cover.jpg", "52_52", None)
 
     def test_ball_moves_to_fullscreen_panel_shows_details_and_lock_detaches_it(self):
         class View:
@@ -347,6 +400,9 @@ class TrafficMonitorTests(unittest.TestCase):
                 view.parent = self
                 view.layoutParams = params
 
+            def removeAllViews(self):
+                self.children.clear()
+
             def removeView(self, view):
                 self.children.remove(view)
                 view.parent = None
@@ -364,6 +420,9 @@ class TrafficMonitorTests(unittest.TestCase):
             return Obj(width=width, height=height, gravity=args[0] if args else 0)
 
         class Dialog(View):
+            def __init__(self, context, *args):
+                super().__init__(context)
+
             def requestWindowFeature(self, feature):
                 pass
 
@@ -394,7 +453,8 @@ class TrafficMonitorTests(unittest.TestCase):
             hasInstance=lambda: True, getInstance=lambda: viewer),
             "org.telegram.ui.ActionBar.Theme": theme, "android.widget.TextView": View,
             "android.widget.LinearLayout": View, "android.widget.ScrollView": View,
-            "android.widget.FrameLayout$LayoutParams": layout,
+            "android.widget.FrameLayout$LayoutParams": layout, "android.widget.FrameLayout": View,
+            "org.telegram.ui.ActionBar.BottomSheet": Dialog, "org.telegram.ui.Components.LineProgressView": View,
             "android.graphics.drawable.GradientDrawable": lambda: View(context),
             "android.text.TextUtils$TruncateAt": Obj(END=0)}
         monitor = Obj(active=True, floating=True, observation_error=False, quiet=True, threshold=131072, activity=activity,
@@ -404,7 +464,7 @@ class TrafficMonitorTests(unittest.TestCase):
             overlay.zh = True
             overlay.viewer_container = Obj(get=lambda target: viewer_frame)
             row = traffic.Transfer(1, "down", traffic.FileInfo("video", "example.mp4", "alternate", 720),
-                                   1, "00:00:01", total=1024, transferred=128)
+                                   1, "00:00:01", total=1024, progress=256, transferred=128)
             snapshot = ((1024, 0), [row], [])
             monitor.redraw = lambda: overlay.update(activity, 9 if viewer.visible else 2, snapshot)
             monitor.redraw()
@@ -428,23 +488,28 @@ class TrafficMonitorTests(unittest.TestCase):
             viewer_frame.children[0].onClickListener(None)
             self.assertTrue(overlay.dialog.cancelable)
             self.assertTrue(overlay.dialog.canceledOnTouchOutside)
-            self.assertEqual(overlay.dialog.gravity, 81)
+            self.assertTrue(overlay.dialog.canDismissWithSwipe)
+            self.assertIs(overlay.dialog.customView, overlay.sheet_root)
+            self.assertEqual(overlay.item_views[0].bar.progress, 0.25)
+            self.assertIn("25%", overlay.item_views[0].detail.text)
             self.assertIn("最近峰值", overlay.summary.text)
             self.assertEqual(overlay.ball.visibility, 8)
-            self.assertIn("转码视频 720p", overlay.item_views[0][1].text)
-            self.assertIn("example.mp4", overlay.item_views[0][1].text)
-            self.assertIn("实收 128 B", overlay.item_views[0][2].text)
+            self.assertIn("转码视频 720p", overlay.item_views[0].title.text)
+            self.assertNotIn("example.mp4", overlay.item_views[0].title.text)
+            self.assertIn("实收 128 B", overlay.item_views[0].detail.text)
 
-            overlay.item_views[0][0].onClickListener(None)
+            overlay.item_views[0].row.onClickListener(None)
             self.assertEqual(overlay.expanded, 1)
-            overlay.item_views[0][0].onClickListener(None)
+            overlay.item_views[0].row.onClickListener(None)
             self.assertIsNone(overlay.expanded)
             overlay.dialog.dismiss()
             self.assertFalse(overlay.open)
             self.assertIsNone(overlay.dialog)
             self.assertEqual(overlay.ball.visibility, 0)
+            del classes["org.telegram.ui.ActionBar.BottomSheet"]
             overlay.ball.onClickListener(None)
             dialog = overlay.dialog
+            self.assertEqual(dialog.gravity, 81)
             config.appLocked = True
             monitor.redraw()
             self.assertEqual(viewer_frame.children, [])
