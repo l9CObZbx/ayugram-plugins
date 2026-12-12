@@ -181,8 +181,113 @@ class CacheFirstTests(unittest.TestCase):
         self.assertEqual(param.writes, 0)
         return param.args[:2]
 
+    def static_cover(self, system=True, flags=None):
+        self.ordinary_message()
+        self.plugin.cached_previews = True
+        self.plugin.badges = {}
+        msg = self.msg
+        msg.type = 3
+        msg.isHiddenSensitive = msg.hasVideoCover = msg.hasMediaSpoilers = lambda: False
+        msg.isRepostPreview = msg.isMediaSpoilersRevealed = False
+        msg.sendPreviewEntry = msg.videoEditedInfo = None
+        msg.hasVideoQualities = lambda: True
+        msg.videoQualities = List([self.quality(1080), self.quality(480, True)])
+        msg.highestQuality = msg.videoQualities[0].uris[0]
+        msg.mediaExists = False
+        msg_class = type("Message", (Obj,), {"TYPE_VIDEO": 3})
+        msg.__class__ = msg_class
+        files[p.M + "MessageObject"] = msg_class
+        files[p.M + "ImageLoader"] = Obj(AUTOPLAY_FILTER="g", AUTOPLAY_FILTER_NONLOOP="gl")
+        files[p.M + "ImageLocation"] = Obj(getForVideoPath=lambda path: "local:" + path)
+        files[p.M + "SharedConfig"] = Obj(isAutoplayVideo=lambda: system)
+        files[p.CELL] = Obj
+        files[p.VIEWER].isPlayingMessage = lambda m: False
+        cell = Obj(getMessageObject=lambda: msg, getCurrentPosition=lambda:
+                   None if flags is None else Obj(flags=flags))
+        receiver = Obj(getParentView=lambda: cell)
+        cell.getPhotoImage = lambda: receiver
+        param = Param(None, None)
+        param.thisObject = receiver
+        param.args.extend(["photo", "filter", "thumb", "small", "placeholder", 0, None, msg, 0])
+        return param
+
+    def test_static_cover_uses_480p_without_retargeting_1080p_download(self):
+        param = self.static_cover(flags=3)
+        before = param.args[2:]
+        p.PreviewHook(self.plugin).before_hooked_method(param)
+        self.assertEqual(param.args[:2], ["local:480", "g"])
+        self.assertEqual(param.args[2:], before)
+        self.assertFalse(self.msg.mediaExists)
+        self.assertEqual(self.msg.highestQuality.docId, 1080)
+        self.assertEqual(self.plugin.counts["封面转本地预览"], 1)
+        self.assertEqual(param.writes, 0)
+
+    def test_static_cover_checks_stale_stream_without_mutating_uri(self):
+        param = self.static_cover()
+        src = self.msg.videoQualities[1].uris[0]
+        src.uri = uri("tg", "480")
+        file = Obj(isFile=lambda: True, length=lambda: 100, getAbsolutePath=lambda: "cached480")
+        loader = Obj(getPathToAttach=lambda doc, force: file if force and doc.id == 480 else None)
+        files[p.M + "FileLoader"] = Obj(getInstance=lambda a: loader)
+        p.PreviewHook(self.plugin).before_hooked_method(param)
+        self.assertEqual(param.args[:2], ["local:cached480", "g"])
+        self.assertFalse(src.isCached())
+        file.length = lambda: 99
+        self.assertIsNone(p.cached_variant(self.msg))
+
+    def test_static_cover_respects_system_switch_and_message_guards(self):
+        param = self.static_cover()
+        hook = p.PreviewHook(self.plugin)
+        for owner, field, value in [
+                (self.plugin, "cached_previews", False),
+                (files[p.M + "SharedConfig"], "isAutoplayVideo", lambda: False),
+                (files[p.VIEWER], "isPlayingMessage", lambda m: True),
+                (self.msg, "hasMediaSpoilers", lambda: True),
+                (self.msg, "hasVideoCover", lambda: True),
+                (self.msg, "isHiddenSensitive", lambda: True),
+                (self.msg.messageOwner, "noforwards", True),
+                (param.thisObject.getParentView(), "getCurrentPosition", lambda: Obj(flags=1)),
+                (param.thisObject.getParentView(), "getMessageObject", lambda: None)]:
+            with self.subTest(field=field), patch.object(owner, field, value):
+                hook.before_hooked_method(param)
+                self.assertEqual(param.args[:2], [None, None])
+        self.sizes["480"] = 99
+        hook.before_hooked_method(param)
+        self.assertEqual(param.args[:2], [None, None])
+
+    def test_badge_without_autoplay_and_recycled_cell_cleanup(self):
+        from unittest.mock import MagicMock
+        param = self.static_cover(system=False)
+        cell = param.thisObject.getParentView()
+        cell.isAttachedToWindow = lambda: True
+        overlay = MagicMock()
+        cell.getOverlay = lambda: overlay
+        context = MagicMock()
+        context.getResources().getDisplayMetrics().density = 1.0
+        cell.getContext = lambda: context
+        cell.getWidth = cell.getHeight = lambda: 400
+        photo = cell.getPhotoImage()
+        photo.getVisible = lambda: True
+        photo.getImageX = photo.getImageY = lambda: 10
+        photo.getImageWidth = photo.getImageHeight = lambda: 250
+        files["java.lang.System"] = Obj(identityHashCode=id)
+        label = MagicMock()
+        label.getMeasuredWidth.return_value = 90
+        label.getMeasuredHeight.return_value = 20
+        files["android.widget.TextView"] = lambda ctx: label
+        files["android.graphics.drawable.GradientDrawable"] = MagicMock
+        p.update_badge(self.plugin, cell)
+        label.setText.assert_called_once_with("已缓存 · 480p")
+        overlay.add.assert_called_once_with(label)
+        self.assertEqual(param.args[:2], [None, None])
+        cell.getMessageObject = lambda: None
+        p.update_badge(self.plugin, cell)
+        overlay.remove.assert_called_once_with(label)
+        self.assertFalse(self.plugin.badges)
+
     def test_cache_settings_preserve_existing_defaults(self):
-        preview, notice, diagnostics = self.plugin.create_settings()
+        preview, badge, notice, diagnostics = self.plugin.create_settings()
+        self.assertTrue(badge.default)
         self.assertFalse(preview.default)
         self.assertTrue(notice.default)
         preview.on_change(True)

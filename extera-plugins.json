@@ -6,15 +6,15 @@
     {
       "id": "ayu_cache_first_playback",
       "name": "缓存优先播放 · Cache First",
-      "description": "全屏优先播放完整缓存，可让聊天列表只预览本地视频。 / Prefer cached playback and optional local-only previews.",
+      "description": "显示已缓存画质，可让聊天列表只播放本地视频。 / Show cached quality and optionally preview only local videos.",
       "author": "ayugram-plugins contributors",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "category": [
         "media"
       ],
       "file": "plugins/ayu_cache_first_playback.plugin",
-      "sha256": "6cd38ecde429820d56012aac9cf518429cf0b6118b99c448741f2678e5342fba",
-      "size": 42287
+      "sha256": "ef517971e956aa89054dfbf54edbbb32e6745070220fb9331ca50b7ab0f4b2d9",
+      "size": 49258
     },
     {
       "id": "ayu_traffic_monitor",

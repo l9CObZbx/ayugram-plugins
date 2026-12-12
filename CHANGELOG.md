@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Cache First 0.2.1 — Android test preview / 安卓测试预览
+
+- Show the best verified local quality on video covers. Allow eligible static covers to preview a complete local variant when both autoplay switches are enabled. Keep the native download target.
+- 多画质视频封面可显示最高完整缓存档。两个自动播放开关均开启时，允许普通静态封面预览本地缓存，保留原下载目标。
+
 ## 0.2.0 — Android test preview / 安卓测试预览
 
 - Cache First adds an opt-in local-only chat preview mode and a cache notice switch. 缓存优先播放增加仅本地自动预览和提示开关。
