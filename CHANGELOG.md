@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Traffic Monitor 0.2.3 — Android test preview / 安卓测试预览
+
+- Center both empty states and remove the unused thumbnail gap from unattributed rows.
+- 两个标签页的空列表提示居中显示，未归属记录不再预留封面位置。
+
 ## Traffic Monitor 0.2.2 — Android test preview / 安卓测试预览
 
 - Use Telegram’s native bottom sheet. Show local thumbnails, chat sources, duration and progress. Mark inferred matches with ≈ and skip ambiguous matches.

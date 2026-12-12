@@ -13,7 +13,7 @@ from ui.settings import Switch, Text
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
 __description__ = "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress."
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -800,7 +800,7 @@ class FloatingMonitor:
                 dialog.dismiss()
             except Exception:
                 pass
-        self.panel = self.scroll = self.items = None
+        self.panel = self.scroll = self.items = self.empty_hint = None
         self.summary = self.files_tab = self.spikes_tab = self.note = None
         self.item_views.clear()
         self.sheet_root = None
@@ -1028,6 +1028,10 @@ class FloatingMonitor:
         self.items.setOrientation(1)
         self.scroll.addView(self.items)
         panel.addView(self.scroll, Linear.LayoutParams(-1, 0, 1.0))
+        self.empty_hint = self._text(14, self.colors[2])
+        self.empty_hint.setGravity(17)  # CENTER within the entire list viewport
+        self.empty_hint.setPadding(self._dp(12), 0, self._dp(12), 0)
+        panel.addView(self.empty_hint, Linear.LayoutParams(-1, 0, 1.0))
         self.note = self._text(11, self.colors[2])
         self.note.setPadding(0, self._dp(5), 0, 0)
         panel.addView(self.note)
@@ -1153,7 +1157,11 @@ class FloatingMonitor:
         else:
             note = self.t("最近 5 分钟 · 应用总流量含协议开销", "Last 5 minutes · App total includes protocol overhead")
         self._set_text(self.note, note)
-        self._render_rows(content or [(empty, "")], [] if self.show_spikes else transfers)
+        self.scroll.setVisibility(0 if content else 8)
+        self.empty_hint.setVisibility(8 if content else 0)
+        if not content:
+            self._set_text(self.empty_hint, empty)
+        self._render_rows(content, [] if self.show_spikes else transfers)
 
     def _row_text(self, row, now):
         info = row.info
@@ -1267,6 +1275,7 @@ class FloatingMonitor:
             row.setOrientation(0)
             row.setPadding(self._dp(2), self._dp(10), self._dp(2), self._dp(10))
             icon = jclass("android.widget.FrameLayout")(self.context)
+            icon.setVisibility(8)  # A new spike row has no cover key.
             params = Linear.LayoutParams(self._dp(52), self._dp(52))
             params.rightMargin = self._dp(11)
             row.addView(icon, params)

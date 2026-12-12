@@ -1,6 +1,6 @@
 # 流量监控 · Traffic Monitor
 
-插件 ID 为 `ayu_traffic_monitor`。0.2.2 是 AyuGram Full 的安卓测试预览，可以与「缓存优先播放」一起启用。
+插件 ID 为 `ayu_traffic_monitor`。0.2.3 是 AyuGram Full 的安卓测试预览，可以与「缓存优先播放」一起启用。
 
 ## 查看流量
 
