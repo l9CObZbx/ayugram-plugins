@@ -170,17 +170,17 @@ class AuthorizationsTest(unittest.TestCase):
         self.source.migrated_to = NS(channel_id=43)
         self.assertFalse(self.allowed())
 
-    def test_diagnostics_distinguish_copy_flags_from_chat_flags(self):
+    def test_selection_hints_cover_message_and_chat_restrictions(self):
         cases = [
-            (self.owner, "ayuNoforwards", True, "MO03"),
-            (self.message, "isRestrictedMessage", True, "MO04"),
-            (self.owner, "ayuDeleted", True, "MO05"),
-            (self.media, "ttl_seconds", 1, "MO06"),
-            (self.media, "extended_media", NS(size=lambda: 1), "MO07"),
-            (self.message, "needDrawBluredPreview", lambda: True, "MO08"),
-            (self.source, "ayuNoforwards", True, "MO11"),
-            (self.source, "restricted", True, "MO12"),
-            (self.source, "left", True, "MO13"),
+            (self.owner, "ayuNoforwards", True, "protected"),
+            (self.message, "isRestrictedMessage", True, "protected"),
+            (self.owner, "ayuDeleted", True, "unsupported"),
+            (self.media, "ttl_seconds", 1, "unsupported"),
+            (self.media, "extended_media", NS(size=lambda: 1), "unsupported"),
+            (self.message, "needDrawBluredPreview", lambda: True, "unsupported"),
+            (self.source, "ayuNoforwards", True, "protected"),
+            (self.source, "restricted", True, "protected"),
+            (self.source, "left", True, "unavailable"),
         ]
         for obj, field, value, code in cases:
             with self.subTest(code=code), patch.object(obj, field, value, create=True):
@@ -200,6 +200,31 @@ class AuthorizationsTest(unittest.TestCase):
         self.assertFalse(self.allowed())
         self.message.currentAccount = 1
         self.message.getDialogId = lambda: 999
+        self.assertFalse(self.allowed())
+
+    def test_migrated_history_allows_only_verified_deactivated_origin(self):
+        self.source.id = 42
+        self.source.deactivated = True
+        self.assertFalse(self.allowed())
+        self.owner.peer_id = NS(chat_id=42, channel_id=0, user_id=0)
+        self.source.migrated_to = NS(channel_id=91)
+        current = NS(id=91, noforwards=False, min=False, migrated_to=None)
+        self.chat.getDialogId = lambda: -91
+        self.chat.getCurrentChat = lambda: current
+        self.controller.getChat = lambda did: {42: self.source, 91: current}.get(did)
+        self.assertTrue(self.allowed())
+        for group in (self.source, current):
+            for flag in ("left", "kicked", "noforwards", "ayuNoforwards", "restricted", "min"):
+                with self.subTest(flag=flag, group=group.id), patch.object(group, flag, True, create=True):
+                    self.assertFalse(self.allowed())
+        with patch.object(current, "deactivated", True, create=True):
+            self.assertFalse(self.allowed())
+        for migration in (None, NS(channel_id=92)):
+            with patch.object(self.source, "migrated_to", migration):
+                self.assertFalse(self.allowed())
+        with patch.object(self.owner.peer_id, "channel_id", 42):
+            self.assertFalse(self.allowed())
+        self.controller.isChatNoForwards = lambda g: g is self.source
         self.assertFalse(self.allowed())
 
     def test_direct_chat_no_forward_snapshot(self):
@@ -222,7 +247,7 @@ class AuthorizationsTest(unittest.TestCase):
         self.owner.peer_id = NS(user_id=0, channel_id=0, chat_id=42)
         self.chat.getDialogId = lambda: -43
         self.assertEqual(self.p._source_rejection(self.chat, self.controller, self.message, self.owner, self.media),
-                         "MO15")
+                         "unverified")
 
     def test_forwarded_group_copy_with_empty_reference_reaches_editor(self):
         class Photo:
@@ -258,18 +283,18 @@ class AuthorizationsTest(unittest.TestCase):
         self.message.canForwardMessage = lambda: False
         p._open(self.chat)
         p._editor.assert_not_called()
-        self.assertIn("MO01 · 客户端不允许转发所选副本", p._alert.call_args.args[1])
+        self.assertEqual("所选消息不允许转发。", p._alert.call_args.args[1])
         self.message.canForwardMessage = lambda: True
         self.owner.noforwards = True
         p._open(self.chat)
         p._editor.assert_not_called()
-        self.assertIn("MO02 · 这条副本标记了禁止转发", p._alert.call_args.args[1])
+        self.assertEqual("所选消息不允许转发。", p._alert.call_args.args[1])
         self.owner.noforwards = False
         self.controller.getChat.return_value = None
         self.controller.getChat.side_effect = None
         p._open(self.chat)
         p._editor.assert_not_called()
-        self.assertIn("MO14 · 无法核实副本所在聊天", p._alert.call_args.args[1])
+        self.assertEqual("请重新打开聊天后再选择媒体。", p._alert.call_args.args[1])
 
         p._editor.reset_mock()
         p._alert.reset_mock()
@@ -282,7 +307,7 @@ class AuthorizationsTest(unittest.TestCase):
             p._open(self.chat)
         self.assertEqual(len(p._editor.call_args.args[2]), 1)
         self.assertEqual(p._editor.call_args.args[3], 1)
-        self.assertEqual(p._editor.call_args.args[4], ["MO02 · 这条副本标记了禁止转发。"])
+        self.assertEqual(len(p._editor.call_args.args), 4)
         p._alert.assert_not_called()
 
 
@@ -609,7 +634,7 @@ class CopyRefreshTest(unittest.TestCase):
     # Only synthetic, self-owned media. Run the real selection and refresh checks.
     def refresh(self, source=7, channel=False, saved_topic=False, element="java.lang.Integer",
                 protected=False, changed=False, error=False, missing=False, local_id=12,
-                migrated=False, unchanged=False, fresh_flags=None):
+                migrated=False, unchanged=False, fresh_flags=None, fresh_group=None):
         class Vec(list):
             add, size, get = list.append, list.__len__, list.__getitem__
 
@@ -650,7 +675,7 @@ class CopyRefreshTest(unittest.TestCase):
                       getChannelId=Mock(return_value=123), scheduled=False, getSize=lambda: 12,
                       needDrawBluredPreview=lambda: False, canForwardMessage=lambda: True, isSecretMedia=lambda: False)
 
-        group = NS(id=-source, min=False, noforwards=False, migrated_to=NS(channel_id=91) if migrated else None)
+        group = NS(id=-source, min=False, noforwards=False, deactivated=migrated, migrated_to=NS(channel_id=91) if migrated else None)
         destination_group = NS(id=91, min=False, noforwards=False, migrated_to=None)
         chat = NS(MODE_SAVED=8, getChatMode=lambda: 8 if saved_topic else 0,
                   getCurrentAccount=lambda: 4, getDialogId=lambda: -91 if saved_topic or migrated else source,
@@ -665,7 +690,7 @@ class CopyRefreshTest(unittest.TestCase):
         if not unchanged:
             raw[0] = 42
         fresh = owner(True)
-        result = NS(messages=Vec([] if missing else [fresh]), chats=Vec([group]) if source < 0 else Vec())
+        result = NS(messages=Vec([] if missing else [fresh]), chats=Vec([NS(**{**vars(group), **(fresh_group or {})})]) if source < 0 else Vec())
         requests, results = [], []
 
         def send(req, callback, flags):
@@ -708,6 +733,14 @@ class CopyRefreshTest(unittest.TestCase):
             self.assertEqual(requests[0].api, "channels" if channel else "messages")
             self.assertEqual(requests[0].id[0].id, 12)
             self.assertEqual(entries[0].key, (-42, 12))
+
+    def test_migrated_refresh_rejects_changed_or_protected_group(self):
+        for flags in ({"migrated_to": None}, {"migrated_to": NS(channel_id=92)},
+                      {"left": True}, {"kicked": True}, {"noforwards": True}, {"min": True}):
+            with self.subTest(flags=flags):
+                requests, result = self.refresh(source=-42, migrated=True, fresh_group=flags)
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(result, (None, "copy_policy"))
 
     def test_failures_have_distinct_stages_and_no_fallback(self):
         for options, stage, reads in (

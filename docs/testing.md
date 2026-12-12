@@ -81,18 +81,15 @@ after a network change. With Wi-Fi-only off, one tap can use mobile data for the
 whole selection, including files of unknown size.
 
 
-### Media Organizer selection codes / 媒体整理排除码
+### Media Organizer migration checks / 媒体整理迁移检查
 
-With v0.1.9, try the **same** forwarded copy that native forwarding accepts.
-When nothing is eligible, the dialog shows a short MO code and reason. When
-only part of a selection is eligible, open **More → Excluded items** in
-the editor. A group with genuine forwarding protection must still be rejected.
-No send, edit, or download is needed to see these diagnostics.
+In an upgraded group, select media from before and after migration. Check that
+both appear in the editor. Cancel the preview without sending. A partial
+selection shows an excluded count. An empty selection shows one short hint.
 
-单测报告请只提供 AyuGram Full 构建号和 MO 编号，不需要发聊天内容。
-重点区分 MO02（副本禁止转发）、MO03（AyuGram 保留标记）、MO07（媒体特殊封装）、
-MO08（要求模糊预览）、MO11（所在聊天禁止转发）和 MO14（无法核实聊天设置）。
-MO 编号是插件本地诊断，不是 Telegram 服务端错误。普通转发成功不能代替重组发送的授权校验。
+在升级过的超级群组里，分别选择升级前、升级后的普通媒体，再混选两者。
+确认都能进入整理界面，取消预览即可。原群迁移目标不匹配、已退群、
+被移除或禁止转发的情况仍应拦截。刷新媒体引用时也要重新核验迁移关系。
 
 ## Cache First / 缓存优先播放
 

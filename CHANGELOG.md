@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Media Organizer 0.2.1 — Android test preview / 安卓测试预览
+
+- Allow eligible older media in a verified successor supergroup. Show one short hint for empty selections and a skipped count for partial selections.
+- 修复普通群升级后旧媒体被误拦的问题。部分可用时仅显示跳过数量，全部不可用时仅提示一句原因。
+
 ## Traffic Monitor 0.2.5 — Android test preview / 安卓测试预览
 
 - Reuse verified static previews on native download rows, match cached image thumbnails, and keep source metadata when video attributes are unavailable.
