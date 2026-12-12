@@ -13,7 +13,7 @@ from ui.settings import Switch, Text
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
 __description__ = "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress."
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -135,6 +135,8 @@ class FileInfo:
     duration: int = 0
     inferred: bool = False
     from_queue: bool = False
+    cell_ref: object = None
+    thumb_key: int | None = None
 
 
 @dataclass
@@ -173,6 +175,7 @@ class TrafficBook:
         self.tokens = OrderedDict()
         self.requests = OrderedDict()
         self.contexts = OrderedDict()
+        self.cells = OrderedDict()
         self.spikes = []
         self.last_file = {"down": float("-inf"), "up": float("-inf")}
         self.sequence = 0
@@ -206,11 +209,7 @@ class TrafficBook:
                 frames = request_frames()
             except Exception:
                 frames = ()
-            height = 0
-            for attr in getattr(doc, "attributes", ()) or ():
-                if str(attr.getClass().getSimpleName()) == "TL_documentAttributeVideo":
-                    height = min(int(attr.w), int(attr.h))
-                    break
+            height, _ = dimensions(doc)
             self.requests[key] = Trace(origin(entry, queued, frames), frames, tag, now, height)
             self.requests.move_to_end(key)
             if len(self.requests) > 128:
@@ -286,6 +285,7 @@ class TrafficBook:
             self.files.clear()
             self.requests.clear()
             self.contexts.clear()
+            self.cells.clear()
             self.spikes.clear()
             self.pending_spikes.clear()
             self.last_file = {"down": float("-inf"), "up": float("-inf")}
@@ -348,7 +348,8 @@ def field(owner, name):
 
 
 class Callback(MethodHook):
-    def __init__(self, monitor, callback, after=False):
+    def __init__(self, monitor, callback, after=False, method=""):
+        self.method = method
         self.monitor = monitor
         self.callback = callback
         self.after = after
@@ -358,8 +359,9 @@ class Callback(MethodHook):
             return
         try:
             self.callback(param)
-        except Exception:
+        except Exception as exc:
             self.monitor.observation_error = True
+            self.monitor.callback_error = (self.method + " · " + type(exc).__name__)[:72]
 
     def before_hooked_method(self, param):
         if not self.after:
@@ -370,26 +372,74 @@ class Callback(MethodHook):
             self._invoke(param)
 
 
+def values(items, limit=32):
+    # Chaquopy collections can expose size/get without Python iteration.
+    if items is None:
+        return
+    if hasattr(items, "size"):
+        for i in range(min(limit, items.size())):
+            yield items.get(i)
+    else:
+        yield from items[:limit]
+
+
+def dimensions(doc):
+    try:
+        for attr in values(getattr(doc, "attributes", None)):
+            if str(attr.getClass().getSimpleName()) == "TL_documentAttributeVideo":
+                return min(int(attr.w), int(attr.h)), int(getattr(attr, "duration", 0) or 0)
+    except Exception:
+        pass  # Optional metadata must not discard a matched message or trace.
+    return 0, 0
+
+
 def documents(media):
-    yield media.document
-    alternatives = getattr(media, "alt_documents", None)
-    if alternatives is not None:
-        for i in range(min(32, alternatives.size())):
-            yield alternatives.get(i)
+    yield getattr(media, "document", None)
+    yield from values(getattr(media, "alt_documents", None))
 
 
-def safe_video(msg):
+def thumbnails(media):
+    photo = getattr(media, "photo", None)
+    yield from values(getattr(photo, "sizes", None))
+    for doc in documents(media):
+        yield from values(getattr(doc, "thumbs", None))
+
+
+def attachments(media, loader):
+    for index, doc in enumerate(documents(media)):
+        if doc is not None:
+            name = str(loader.getAttachFileName(doc) or "")
+            if name:
+                yield name, doc, index
+    for thumb in thumbnails(media):
+        if getattr(thumb, "location", None) is not None:
+            name = str(loader.getAttachFileName(thumb) or "")
+            if name:
+                yield name, None, -1
+
+
+def safe_preview(msg):
     try:
         raw = msg.messageOwner
         media = raw.media
-        if (not msg.isVideo() or msg.isSecretMedia() or msg.needDrawBluredPreview()
+        media_type = str(media.getClass().getName())
+        if media_type == T + "TLRPC$TL_messageMediaDocument":
+            if media.document is None or media.document.key is not None:
+                return False
+            if not (msg.isVideo() or msg.isGif() or str(media.document.mime_type or "").startswith("image/")):
+                return False
+        elif media_type == T + "TLRPC$TL_messageMediaPhoto":
+            if media.photo is None or media.photo.key is not None:
+                return False
+        else:
+            return False
+        if (msg.isSecretMedia() or msg.needDrawBluredPreview()
                 or msg.isEphemeral() or msg.isHiddenSensitive() or msg.hasMediaSpoilers()
                 or raw.noforwards or getattr(raw, "ayuNoforwards", False)
                 or getattr(raw, "deleted", False) or getattr(raw, "ayuDeleted", False)
                 or getattr(msg, "deleted", False) or raw.ttl or raw.ttl_period or media.ttl_seconds
                 or not raw.restriction_reason.isEmpty() or not media.extended_media.isEmpty()
-                or media.document.key is not None or not msg.canForwardMessage()
-                or str(media.getClass().getName()) != T + "TLRPC$TL_messageMediaDocument"):
+                or not msg.canForwardMessage()):
             return False
         account, did = int(msg.currentAccount), int(msg.getDialogId())
         if not did or account != int(jclass(M + "UserConfig").selectedAccount):
@@ -410,20 +460,37 @@ def local_cover(info, image):
     if info.cover_ref is None:
         return False
     msg = info.cover_ref.get()
-    if msg is None or message_tag(msg) != info.message or not safe_video(msg):
+    if msg is None or message_tag(msg) != info.message or not safe_preview(msg):
         return False
-    loader = jclass(M + "FileLoader").getInstance(msg.currentAccount)
     image.getImageReceiver().setCurrentAccount(msg.currentAccount)
+    loader = jclass(M + "FileLoader").getInstance(msg.currentAccount)
+    if info.cell_ref is not None and info.kind == "video":
+        try:
+            cell = info.cell_ref.get()
+            if cell is not None and cell.isAttachedToWindow() and cell.getMessage().equals(msg):
+                receiver = cell.getImageView().getImageReceiver()
+                drawable = receiver.getDrawable()
+                if str(drawable.getClass().getName()) == "android.graphics.drawable.BitmapDrawable":
+                    bitmap = drawable.getBitmap()
+                    if (not bitmap.isRecycled() and 0 < max(bitmap.getWidth(), bitmap.getHeight()) <= 640):
+                        # The cell and its cache can recycle their bitmap independently.
+                        copy = bitmap.copy(jclass("android.graphics.Bitmap$Config").ARGB_8888, False)
+                        if copy is not None:
+                            image.setImageBitmap(copy)
+                            return True
+        except Exception:
+            pass
     embedded = getattr(msg, "strippedThumb", None)
     stripped = None
-    for doc in documents(msg.messageOwner.media):
-        if doc is None or not str(doc.mime_type or "").startswith("video/"):
-            continue
-        for thumb in sorted(getattr(doc, "thumbs", None) or (), key=lambda t: abs(max(int(t.w), int(t.h)) - 160)):
+    thumbs = sorted(thumbnails(msg.messageOwner.media), key=lambda t: abs(max(int(t.w), int(t.h)) - 160))
+    for thumb in thumbs:
+        try:
             if str(thumb.getClass().getSimpleName()) == "TL_photoStrippedSize":
                 stripped = thumb
                 continue
             if thumb.location is None or max(int(thumb.w), int(thumb.h)) > 640:
+                continue
+            if info.thumb_key is not None and hash(str(loader.getAttachFileName(thumb))) != info.thumb_key:
                 continue
             file = loader.getPathToAttach(thumb, True)
             if file is not None and file.isFile() and 0 < file.length() <= 1024 * 1024:
@@ -431,6 +498,8 @@ def local_cover(info, image):
                 if path.startswith("/") and "://" not in path:
                     image.setImage(path, "52_52", embedded)
                     return True
+        except Exception:
+            continue
     bitmap = embedded.getBitmap() if embedded is not None else None
     if bitmap is None and stripped is not None:
         bitmap = jclass(IMAGE).getStrippedPhotoBitmap(stripped.bytes, None)
@@ -479,6 +548,8 @@ class NativeTransfers:
     def _install_sources(self):
         loader, doc, obj = M + "FileLoader", T + "TLRPC$Document", "java.lang.Object"
         loc, string = M + "ImageLocation", "java.lang.String"
+        self._try("download_cell", lambda: self.monitor.install("org.telegram.ui.Cells.SharedDocumentCell",
+                  "setDocument", (M + "MessageObject", "boolean"), "void", self.bound_document, after=True))
         self._try("cell", lambda: self.monitor.install("org.telegram.ui.Cells.ChatMessageCell",
                   "setMessageObject", (M + "MessageObject", M + "MessageObject$GroupedMessages",
                   "boolean", "boolean", "boolean", "boolean"), "void",
@@ -506,40 +577,53 @@ class NativeTransfers:
                   (loc, string, loc, string, loc, string, "android.graphics.drawable.Drawable",
                    "long", string, obj, "int"), "void", self.preview, after=True))
 
+    def bound_document(self, param):
+        msg = param.args[0]
+        if not self.monitor.tracing or msg is None:
+            return
+        tag = message_tag(msg)
+        with self.book.lock:
+            self.book.cells[tag] = jclass("java.lang.ref.WeakReference")(param.thisObject)
+            self.book.cells.move_to_end(tag)
+            if len(self.book.cells) > 64:
+                self.book.cells.popitem(last=False)
+        self.remember(msg, bound=True)
+        self.next_lookup = 0
+
     def match_downloads(self, now):
         # Read the same in-memory lists as SearchDownloadsContainer. FileLoader's
         # getters also set isDownloadingFile on messages, so avoid those writes.
         if not self.monitor.tracing or now < self.next_lookup:
             return
-        self.next_lookup = now + 5
         with self.book.lock:
             pending = {k: r.number for k, r in self.book.files.items()
-                       if k[0] == "down" and r.info.kind in ("video", "file")
+                       if k[0] == "down" and r.info.kind in ("video", "file", "image")
                        and r.info.cover_ref is None}
         if not pending:
             return
+        self.next_lookup = now + 5
         try:
             account = int(jclass(M + "UserConfig").selectedAccount)
             controller = jclass(M + "DownloadController").getInstance(account)
             matches = {}
             for entries in (controller.downloadingFiles, controller.recentDownloadingFiles):
                 for i in range(min(80, entries.size())):
-                    msg = entries.get(i)
-                    if int(msg.currentAccount) != account or not msg.isVideo():
-                        continue
-                    for doc in documents(msg.messageOwner.media):
-                        if doc is None or not str(doc.mime_type or "").startswith("video/"):
+                    try:
+                        msg = entries.get(i)
+                        if int(msg.currentAccount) != account:
                             continue
-                        name = str(self.loader.getAttachFileName(doc) or "")
-                        key = task_key("down", account, name)
-                        if name and key in pending:
-                            matches.setdefault(key, {})[message_tag(msg)] = (msg, name)
+                        for name, doc, _ in attachments(msg.messageOwner.media, self.loader):
+                            key = task_key("down", account, name)
+                            if key in pending:
+                                matches.setdefault(key, {})[message_tag(msg)] = (msg, name)
+                    except Exception:
+                        continue
             for key, candidates in matches.items():
                 if len(candidates) != 1:
                     continue
                 tag, (msg, name) = next(iter(candidates.items()))
-                info = self.describe(msg, name, "video", True)
-                if info.cover_ref is None:
+                info = self.describe(msg, name, "file", True)
+                if info.message != tag:
                     continue
                 with self.book.lock:
                     row = self.book.files.get(key)
@@ -553,23 +637,20 @@ class NativeTransfers:
         except Exception:
             self.lookup_failed = True
 
-    def remember(self, msg):
+    def remember(self, msg, bound=False):
         # A stream may carry only a reconstructed document, with no parent.
         # Save weak links for the exact files, never infer identity from size.
         if not self.monitor.tracing or not isinstance(msg, self.msg_class):
             return
         try:
-            if not msg.isVideo():
-                return
             media = msg.messageOwner.media
+            if media is None:
+                return
             account, tag = int(msg.currentAccount), message_tag(msg)
             ref = jclass("java.lang.ref.WeakReference")(msg)
             now = monotonic()
-            for doc in documents(media):
-                if doc is None or not str(doc.mime_type or "").startswith("video/"):
-                    continue
-                name = str(self.loader.getAttachFileName(doc) or "")
-                if not name:
+            for name, doc, _ in attachments(media, self.loader):
+                if doc is not None and not str(doc.mime_type or "").startswith(("video/", "image/")):
                     continue
                 key = task_key("down", account, name)
                 with self.book.lock:
@@ -582,11 +663,12 @@ class NativeTransfers:
                         known.popitem(last=False)
                     row = self.book.files.get(key)
                     if row and row.info.inferred and conflict:
-                        row.info = FileInfo("video", height=row.info.height)
-                    elif (row and not conflict and row.info.message is None and 0 <= now - row.seen <= 12
-                          and row.info.kind in ("video", "file")
+                        row.info = FileInfo(row.info.kind, height=row.info.height)
+                    elif (row and not conflict and row.info.message in (None, tag)
+                          and (bound or (row.info.cover_ref is None and 0 <= now - row.seen <= 12))
+                          and row.info.kind in ("video", "file", "image")
                           and (not row.trace or row.trace.tag in (None, tag))):
-                        row.info = self.describe(msg, name, "video", True)
+                        row.info = self.describe(msg, name, row.info.kind, row.info.message is None or row.info.inferred)
         except Exception:
             pass
 
@@ -704,7 +786,7 @@ class NativeTransfers:
             if int(parent.currentAccount) != int(getattr(operation, "currentAccount", parent.currentAccount)):
                 return FileInfo(kind)
             return self.describe(parent, name, kind)
-        if name and getattr(self.monitor, "tracing", False) and kind in ("video", "file"):
+        if name and getattr(self.monitor, "tracing", False) and kind in ("video", "file", "image"):
             key = task_key("down", int(operation.currentAccount), name)
             hint = self.book.contexts.get(key)
             if hint and hint[2] and monotonic() - hint[0] <= 45:
@@ -717,34 +799,40 @@ class NativeTransfers:
         try:
             tag = message_tag(parent)
             media = parent.messageOwner.media
-            for i, doc in enumerate(documents(media)):
-                if doc is None or str(self.loader.getAttachFileName(doc)) != name:
+            for candidate, doc, i in attachments(media, self.loader):
+                if candidate != name:
                     continue
+                if doc is None:
+                    info = FileInfo("image", message=tag, inferred=inferred, thumb_key=hash(name))
+                    return self.enrich(parent, info)
                 if str(doc.mime_type or "") == "application/x-mpegurl":
                     return FileInfo("manifest", message=tag)
-                height = duration = 0
-                if str(doc.mime_type or "").startswith("video/"):
+                height, duration = dimensions(doc)
+                if str(doc.mime_type or "").startswith("video/") or height:
                     kind = "video"
-                for attr in doc.attributes:
-                    if str(attr.getClass().getSimpleName()) == "TL_documentAttributeVideo":
-                        height = min(int(attr.w), int(attr.h))
-                        duration = int(getattr(attr, "duration", 0) or 0)
-                        kind = "video"
+                elif str(doc.mime_type or "").startswith("image/"):
+                    kind = "image"
                 rendition = ("alternate" if i else "original") if kind == "video" else ""
                 info = FileInfo(kind, rendition=rendition, height=height, message=tag,
                                 duration=duration, inferred=inferred)
-                if kind != "video" or not getattr(self.monitor, "tracing", False) or not safe_video(parent):
-                    return info
-                try:
-                    info = replace(info, message_id=int(parent.getId()),
-                                   cover_ref=jclass("java.lang.ref.WeakReference")(parent))
-                    info = replace(info, chat=self.chat_details(parent))
-                except Exception:
-                    pass
-                return info
+                return self.enrich(parent, info)
             return FileInfo(kind, message=None if inferred else tag)
         except Exception:
             return FileInfo(kind)
+
+    def enrich(self, parent, info):
+        if info.kind not in ("video", "image") or not getattr(self.monitor, "tracing", False) or not safe_preview(parent):
+            return info
+        try:
+            info = replace(info, message_id=int(parent.getId()), chat=self.chat_details(parent))
+        except Exception:
+            pass
+        try:
+            info = replace(info, cover_ref=jclass("java.lang.ref.WeakReference")(parent),
+                           cell_ref=self.book.cells.get(info.message))
+        except Exception:
+            pass
+        return info
 
     def event(self, param):
         event, args = param.args
@@ -1041,6 +1129,7 @@ class FloatingMonitor:
         self.expanded = None
         self.reset_peak()
         self.monitor.book.clear()
+        self.monitor.callback_error = ""
         self.current = (self.current[0], [], [])
         self.monitor.redraw()
 
@@ -1206,6 +1295,8 @@ class FloatingMonitor:
                    if source not in available]
         if getattr(self.monitor, "tracing", False) and not {"stream", "queue", "preview", "warmup"} <= available:
             missing.append(self.t("部分来源", "some sources"))
+        if getattr(self.monitor, "tracing", False) and "download_cell" not in available:
+            missing.append(self.t("原生下载行", "native download rows"))
         if getattr(self.monitor.native, "lookup_failed", False):
             missing.append(self.t("下载列表", "download list"))
         if missing or self.monitor.observation_error:
@@ -1213,6 +1304,8 @@ class FloatingMonitor:
                     else self.t("曾有监控回调出错，部分信息可能缺失", "Monitor error earlier · some details may be missing"))
             if missing:
                 note += " · " + " / ".join(missing)
+            if getattr(self.monitor, "callback_error", ""):
+                note += " · " + self.monitor.callback_error
         else:
             note = self.t("最近 5 分钟 · 应用总流量含协议开销", "Last 5 minutes · App total includes protocol overhead")
         self._set_text(self.note, note)
@@ -1267,7 +1360,7 @@ class FloatingMonitor:
         if row.rate and row.active(now):
             details.append(size_text(row.rate) + "/s")
         body = "  ·  ".join(details)
-        if row.direction == "down" and info.kind == "video":
+        if row.direction == "down" and info.kind in ("video", "image"):
             expanded = self.expanded == row.number
             source = row.trace.source if row.trace else "unknown"
             title += "  ▴" if expanded else "  ▾"
@@ -1278,7 +1371,7 @@ class FloatingMonitor:
                 if row.active(now) or row.done:
                     body += "\n" + row.stamp
                 if not getattr(self.monitor, "tracing", True):
-                    body += "\n" + self.t("视频来源追踪已关闭", "Video tracing off")
+                    body += "\n" + self.t("媒体来源追踪已关闭", "Media tracing off")
                 elif info.message is None:
                     body += "\n" + self.t("封面不可用 · 未匹配到原消息", "No cover · no matching message")
                 elif info.cover_ref is None:
@@ -1305,11 +1398,11 @@ class FloatingMonitor:
         if self.show_spikes or index >= len(self.current[1]):
             return
         item = self.current[1][index]
-        if item.direction == "down" and item.info.kind == "video":
+        if item.direction == "down" and item.info.kind in ("video", "image"):
             self._toggle_details(item.number)
 
     def _bind_cover(self, slot, item):
-        key = (item.number, item.info.message, item.info.kind, item.info.inferred, item.info.cover_ref is not None) if item else None
+        key = (item.number, item.info.message, item.info.kind, item.info.inferred, item.info.cover_ref is not None, item.info.cell_ref is not None) if item else None
         now = monotonic()
         if slot.key == key:
             if not slot.retry_at or now < slot.retry_at:
@@ -1393,7 +1486,7 @@ class FloatingMonitor:
             slot.section.setVisibility(0 if header else 8)
             if header:
                 self._set_text(slot.section, header)
-            slot.row.setClickable(bool(item and item.direction == "down" and item.info.kind == "video"))
+            slot.row.setClickable(bool(item and item.direction == "down" and item.info.kind in ("video", "image")))
             slot.row.setVisibility(0)
             self._bind_cover(slot, item)
             if item and item.number == self.expanded and slot.attempts and item.info.cover_ref is not None:
@@ -1454,7 +1547,7 @@ class Monitor:
             raise LookupError(name)
         member = methods[0]
         member.setAccessible(True)
-        handle = self.plugin.hook_method(member, Callback(self, callback, after))
+        handle = self.plugin.hook_method(member, Callback(self, callback, after, name))
         if handle is None:
             raise RuntimeError(name)
         self.handles.append(handle)
@@ -1602,9 +1695,9 @@ class TrafficMonitorPlugin(BasePlugin):
                    subtext="将显示门槛降至 32 KiB/s，正常传输也会触发。" if zh else
                    "Lower the threshold to 32 KiB/s. Normal transfers also trigger it.",
                    on_change=self._sensitive_changed),
-            Switch(key=TRACE, text="追踪视频来源" if zh else "Trace video requests", default=True,
-                   subtext="点视频记录查看消息、已有进度和调用栈。关闭会清空记录。" if zh else
-                   "Tap a video for the message, initial progress and stack. Turning off clears history.",
+            Switch(key=TRACE, text="追踪媒体来源" if zh else "Trace media requests", default=True,
+                   subtext="点视频或图片查看来源和预览状态。关闭会清空记录。" if zh else
+                   "Tap videos or images for source and preview details. Turning off clears history.",
                    on_change=self._trace_changed),
             Text(text="打开流量面板" if zh else "Open traffic monitor", accent=True, on_click=self._show),
             Text(text="清空监控记录" if zh else "Clear transfer history", on_click=self._clear),

@@ -338,7 +338,7 @@ class TrafficMonitorTests(unittest.TestCase):
                   isVideo=lambda: True, messageOwner=Obj(media=Obj(document=doc)))
         op = Obj(currentAccount=1, getCurrentType=lambda: 1, parentObject=None)
         lookup = lambda: self.native.metadata(op, "v.mp4")
-        with patch.object(traffic, "safe_video", return_value=True), patch.object(
+        with patch.object(traffic, "safe_preview", return_value=True), patch.object(
                 traffic, "jclass", return_value=lambda v: Obj(get=lambda: v)), patch.object(
                 traffic, "monotonic", return_value=1) as clock:
             self.native.remember(msg)
@@ -373,7 +373,7 @@ class TrafficMonitorTests(unittest.TestCase):
         self.book.payload(key, 1, 16, 19, lambda: traffic.FileInfo("video"), 1, False)
         self.book.finish(key, "ended")
         with patch.object(traffic, "jclass", side_effect=classes.__getitem__), patch.object(
-                traffic, "safe_video", return_value=True):
+                traffic, "safe_preview", return_value=True):
             self.native.match_downloads(2)
             self.assertFalse(self.book.files[key].info.chat)
             controller.downloadingFiles = entries([])
@@ -383,6 +383,93 @@ class TrafficMonitorTests(unittest.TestCase):
             self.assertTrue(row.info.from_queue)
             self.assertIs(row.info.cover_ref.get(), msg)
             self.assertEqual(len(self.book.files), 1)
+
+    def test_bound_download_cell_recovers_video_and_thumbnail_after_completion(self):
+        from unittest.mock import Mock
+        indexed = lambda *items: Obj(size=lambda: len(items), get=items.__getitem__)
+        self.native.loader = Obj(getAttachFileName=lambda item: item.native_key)
+        self.native.msg_class = Obj
+        self.monitor.tracing = True
+        self.native.chat_details = lambda msg: "Group"
+        attr = Obj(w=720, h=1280, duration=22, getClass=lambda: Obj(getSimpleName=lambda: "TL_documentAttributeVideo"))
+        thumb = Obj(location=1, native_key="3_8.jpg", w=160, h=90,
+                    getClass=lambda: Obj(getSimpleName=lambda: "TL_photoSize"))
+        doc = Obj(native_key="2_47.mp4", mime_type="video/mp4", attributes=indexed(attr), thumbs=indexed(thumb))
+        msg = Obj(currentAccount=1, getId=lambda: 42, getDialogId=lambda: -10,
+                  messageOwner=Obj(media=Obj(document=doc, alt_documents=indexed())))
+        msg.equals = lambda other: msg is other
+        keys = []
+        for name, kind in [(doc.native_key, "video"), (thumb.native_key, "image")]:
+            key = traffic.task_key("down", 1, name)
+            keys.append(key)
+            self.book.payload(key, len(keys), 3, 19, lambda: traffic.FileInfo(kind), 1, False)
+            self.book.finish(key, "done")
+        cell, loader, image = Mock(), Mock(), Mock()
+        cell.getMessage.return_value = msg
+        drawable = cell.getImageView.return_value.getImageReceiver.return_value.getDrawable.return_value
+        drawable.getClass.return_value.getName.return_value = "android.graphics.drawable.BitmapDrawable"
+        bitmap = drawable.getBitmap.return_value
+        bitmap.isRecycled.return_value = False
+        bitmap.getWidth.return_value = bitmap.getHeight.return_value = 100
+        loader.getAttachFileName = self.native.loader.getAttachFileName
+        loader.getPathToAttach.return_value.isFile.return_value = False
+        classes = {"java.lang.ref.WeakReference": lambda value: Obj(get=lambda: value),
+                   "android.graphics.Bitmap$Config": Obj(ARGB_8888=1),
+                   traffic.M + "FileLoader": Obj(getInstance=lambda account: loader)}
+        with patch.object(traffic, "jclass", side_effect=classes.__getitem__), patch.object(
+                traffic, "safe_preview", return_value=True), patch.object(traffic, "monotonic", return_value=100):
+            self.native.bound_document(Obj(thisObject=cell, args=[msg, True]))
+            video, photo = (self.book.files[key].info for key in keys)
+            self.assertEqual((video.chat, video.height, video.duration), ("Group", 720, 22))
+            self.assertEqual((photo.kind, photo.chat, photo.thumb_key), ("image", "Group", hash(thumb.native_key)))
+            self.assertTrue(traffic.local_cover(video, image))
+            image.setImageBitmap.assert_called_once_with(bitmap.copy.return_value)
+            cell.getMessage.return_value = object()
+            self.assertFalse(traffic.local_cover(video, image))
+            bitmap.copy.assert_called_once()
+            file = loader.getPathToAttach.return_value
+            file.isFile.return_value = True
+            file.length.return_value = 12000
+            file.getAbsolutePath.return_value = "/cache/3_8.jpg"
+            self.assertTrue(traffic.local_cover(photo, image))
+            image.setImage.assert_called_once_with("/cache/3_8.jpg", "52_52", None)
+            self.book.clear()
+            self.assertFalse(self.book.cells)
+
+    def test_attribute_errors_do_not_lose_source_or_trace(self):
+        self.monitor.tracing = True
+        self.native.chat_details = lambda msg: "Group"
+        self.native.loader = Obj(getAttachFileName=lambda doc: "v.mp4")
+        doc = Obj(mime_type="video/mp4", attributes=Obj(size=lambda: 1, get=lambda i: object()))
+        msg = Obj(currentAccount=1, getId=lambda: 123, getDialogId=lambda: -15,
+                  messageOwner=Obj(media=Obj(document=doc)))
+        with patch.object(traffic, "safe_preview", return_value=True), patch.object(
+                traffic, "jclass", return_value=lambda value: Obj(get=lambda: value)):
+            info = self.native.describe(msg, "v.mp4", "video")
+            self.assertEqual((info.height, info.chat), (0, "Group"))
+            self.assertTrue(self.book.request("key", "preview", False, info.message, 1, doc))
+            self.assertEqual(self.book.requests["key"].source, "preview")
+
+    def test_photo_sizes_checked_against_message_and_access(self):
+        self.monitor.tracing = True
+        self.native.loader = Obj(getAttachFileName=lambda thumb: thumb.native_key)
+        self.native.chat_details = lambda msg: "Group"
+        thumb = Obj(native_key="pic.jpg", location=1)
+        media = Obj(photo=Obj(sizes=[thumb], key=None), ttl_seconds=0, extended_media=Obj(isEmpty=lambda: True),
+                    getClass=lambda: Obj(getName=lambda: traffic.T + "TLRPC$TL_messageMediaPhoto"))
+        raw = Obj(media=media, noforwards=False, ttl=0, ttl_period=0, restriction_reason=Obj(isEmpty=lambda: True))
+        msg = Obj(currentAccount=1, getDialogId=lambda: 12, getId=lambda: 123, messageOwner=raw,
+                  isSecretMedia=lambda: False, needDrawBluredPreview=lambda: False, isEphemeral=lambda: False,
+                  isHiddenSensitive=lambda: False, hasMediaSpoilers=lambda: False, canForwardMessage=lambda: True)
+        classes = {traffic.M + "UserConfig": Obj(selectedAccount=1),
+                   traffic.M + "MessagesController": Obj(getInstance=lambda a: Obj(isPeerNoForwards=lambda d: False)),
+                   traffic.M + "DialogObject": Obj(isEncryptedDialog=lambda d: False),
+                   "java.lang.ref.WeakReference": lambda value: Obj(get=lambda: value)}
+        with patch.object(traffic, "jclass", side_effect=classes.__getitem__):
+            self.assertIs(self.native.describe(msg, "pic.jpg", "image").cover_ref.get(), msg)
+            self.assertIsNone(self.native.describe(msg, "other.jpg", "image").cover_ref)
+            raw.noforwards = True
+            self.assertIsNone(self.native.describe(msg, "pic.jpg", "image").cover_ref)
 
     def test_cover_only_uses_cached_thumb_and_rechecks_access(self):
         from unittest.mock import Mock
@@ -395,7 +482,7 @@ class TrafficMonitorTests(unittest.TestCase):
         file = loader.getPathToAttach.return_value
         file.length.return_value = 4000
         file.getAbsolutePath.return_value = "/cache/cover.jpg"
-        with patch.object(traffic, "safe_video", return_value=True) as safe, patch.object(
+        with patch.object(traffic, "safe_preview", return_value=True) as safe, patch.object(
                 traffic, "jclass", return_value=Obj(getInstance=lambda account: loader)):
             self.assertTrue(traffic.local_cover(info, image))
             loader.getPathToAttach.assert_called_once_with(thumb, True)

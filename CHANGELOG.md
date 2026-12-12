@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Traffic Monitor 0.2.5 — Android test preview / 安卓测试预览
+
+- Reuse verified static previews on native download rows, match cached image thumbnails, and keep source metadata when video attributes are unavailable.
+- 匹配原生下载行的静态封面和本地图片缩略图。视频属性读取失败时保留消息来源。回调报错时显示方法和异常类型。
+
 ## Traffic Monitor 0.2.4 — Android test preview / 安卓测试预览
 
 - Separate unfinished and completed transfers. Match observed video files against chat cells and native download lists, retry local covers and explain missing previews.
