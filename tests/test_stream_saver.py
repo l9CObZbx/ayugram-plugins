@@ -78,12 +78,13 @@ class SaverTests(unittest.TestCase):
         return s
 
     def test_channel_access_without_mocking_eligibility(self):
-        empty = Obj(isEmpty=lambda: True)
+        empty = Obj(isEmpty=lambda: True, size=lambda: 0)
         media = Obj(document=Obj(key=None), ttl_seconds=0, extended_media=empty, live_photo=False,
                     getClass=lambda: Obj(getName=lambda: m.TL+"TL_messageMediaDocument"))
         raw = Obj(media=media, ttl=0, ttl_period=0, noforwards=False, restriction_reason=empty,
                   id=3, send_state=0, getClass=lambda: Obj(getName=lambda: m.TL+"TL_message"))
         msg = Obj(messageOwner=raw, currentAccount=1, getDialogId=lambda: -11, isVideo=lambda: True,
+                  isRestrictedMessage=False, isHiddenSensitive=lambda: False, hasMediaSpoilers=lambda: False,
                   isRoundVideo=lambda: False, isGif=lambda: False, isSecretMedia=lambda: False,
                   needDrawBluredPreview=lambda: False, canForwardMessage=lambda: True)
         chat = Obj(noforwards=False)
@@ -97,6 +98,15 @@ class SaverTests(unittest.TestCase):
             self.assertTrue(m.eligible(msg))
             chat.noforwards = True
             self.assertFalse(m.eligible(msg))
+            self.assertTrue(self.p.allowed(msg))
+            raw.restriction_reason = array(Obj(reason="sensitive"))
+            self.assertTrue(self.p.allowed(msg))
+            msg.isHiddenSensitive = lambda: True
+            self.assertFalse(self.p.allowed(msg))
+            msg.isHiddenSensitive = lambda: False
+            raw.restriction_reason = array(Obj(reason="other"))
+            self.assertFalse(self.p.allowed(msg))
+            raw.restriction_reason = empty
             chat.noforwards = False
             media.live_photo = True
             self.assertFalse(m.eligible(msg))
@@ -324,7 +334,7 @@ class SaverTests(unittest.TestCase):
                 getVideoPlayer=lambda: Obj(isStreaming=lambda: False, isPlaying=lambda: True))
         self.p.inline = Field("inline")
         viewer = Obj(hasInstance=lambda: True, getInstance=lambda: v)
-        with patch.object(m, "jclass", return_value=viewer), patch.object(m, "eligible", return_value=True):
+        with patch.object(m, "jclass", return_value=viewer), patch.object(m, "playback_block", return_value=""):
             self.assertEqual(self.p.viewer_window(s), 2*m.MIB)
             v.getVideoPlayer = lambda: Obj(isStreaming=lambda: True, isPlaying=lambda: True,
                                           getCurrentPosition=lambda: 22000, getBufferedPosition=lambda: 28000)
@@ -355,7 +365,7 @@ class SaverTests(unittest.TestCase):
         msg = Obj(currentAccount=1, messageOwner=Obj(media=media), getDuration=lambda: 500)
         v = Obj(inline=False, isVisible=True, currentMessageObject=msg, videoPlayer=Obj())
         self.p.inline = Field("inline")
-        with patch.object(m, "current_viewer", return_value=v), patch.object(m, "field", side_effect=lambda _, name: Field(name)), patch.object(m, "eligible", return_value=True):
+        with patch.object(m, "current_viewer", return_value=v), patch.object(m, "field", side_effect=lambda _, name: Field(name)), patch.object(m, "playback_block", return_value=""):
             self.p.sample(s)
         self.assertEqual(self.p.timing, 1)
         self.assertIs(s.viewer, v)
@@ -444,7 +454,8 @@ class PlaybackPathTests(unittest.TestCase):
                    m.VIEWER: Obj(hasInstance=lambda: True, getInstance=lambda: self.viewer),
                    "java.io.File": lambda path: Obj(isFile=lambda: True, length=lambda: self.length)}
         self.loader.equals = lambda other: other is self.loader
-        for ctx in [patch.object(m, "eligible", return_value=True), patch.object(m, "jclass", side_effect=classes.__getitem__)]:
+        for ctx in [patch.object(m, "eligible", return_value=True), patch.object(m, "playback_block", return_value=""),
+                    patch.object(m, "jclass", side_effect=classes.__getitem__)]:
             ctx.start()
             self.addCleanup(ctx.stop)
 
@@ -452,7 +463,7 @@ class PlaybackPathTests(unittest.TestCase):
         doc = Obj(key=None, mime_type="video/mp4", dc_id=4, id=len(self.docs)+1, size=size*m.MIB)
         self.docs.append(doc)
         uri = Obj(getScheme=lambda: "tg", getQueryParameter=lambda k: {"account": 1, "id": doc.id}[k])
-        src = Obj(document=doc, docId=doc.id, currentAccount=1, size=doc.size, fileVideoOffset=0, uri=uri)
+        src = Obj(isCached=lambda: False, document=doc, docId=doc.id, currentAccount=1, size=doc.size, fileVideoOffset=0, uri=uri)
         q = Obj(original=original, p=lambda: height, getDownloadUri=lambda: src, uris=array(src))
         q.equals = lambda obj: q is obj
         return q
@@ -495,7 +506,7 @@ class PlaybackPathTests(unittest.TestCase):
         self.viewer.inline = True
         self.assertIsNone(self.select("prepare", self.choices, None).args[1])
         self.viewer.inline = False
-        with patch.object(m, "eligible", return_value=False):
+        with patch.object(m, "playback_block", return_value="private"):
             self.assertIsNone(self.select("prepare", self.choices, None).args[1])
 
     def start(self, doc, inner=False, manual=False, short=False):
@@ -575,7 +586,10 @@ class PlaybackPathTests(unittest.TestCase):
         param.setResult.assert_called_once_with(None)
         self.msg.putInDownloadsStore = True
         hook.before_hooked_method(param)
-        self.assertEqual(param.setResult.call_count, 1)
+        self.assertEqual(param.setResult.call_count, 2)
+        self.p.stream_ready = False
+        hook.before_hooked_method(param)
+        self.assertEqual(param.setResult.call_count, 2)
 
     def test_pending_manual_token_blocks_inner_and_release(self):
         p = self.p
@@ -617,6 +631,83 @@ class PlaybackPathTests(unittest.TestCase):
         self.assertIs(s.stream, new)
         self.assertFalse(s.exiting)
         op.cancel.assert_not_called()
+
+    def test_nested_builder_keeps_budget_without_streaming_getter(self):
+        p = self.p
+        p.scope = Obj(goal=20000)
+        param = Obj(thisObject=Obj(), args=[])
+        hook = m.PlayerScope(p)
+        hook.before_hooked_method(param)
+        self.assertEqual(p.scope.goal, 20000)
+        hook.after_hooked_method(param)
+        self.assertEqual((p.scope.goal, p.errors), (0, 0))
+
+    def test_repeated_listed_reads_retain_one_session(self):
+        self.msg.putInDownloadsStore = True
+        p, doc = self.p, self.docs[2]
+        op = self.start(doc, inner=True)
+        s = p.sessions[op]
+        p.sample(s)
+        outer, inner = m.ReaderLoad(p), m.ObserveLoad(p)
+        a = Obj(args=[op.stream,doc,None,self.msg,0,False,3,0], thisObject=self.loader,
+                getResult=lambda: op, hasThrowable=lambda: False)
+        b = Obj(args=[doc]+[None]*4+[self.msg]+[None]*3+[op.stream,0,False,0],
+                thisObject=self.loader, getResult=lambda: op)
+        for _ in range(284):
+            outer.before_hooked_method(a)
+            inner.before_hooked_method(b)
+            self.loader.tokens[s.name] = object()
+            inner.after_hooked_method(b)
+            outer.after_hooked_method(a)
+        self.assertIs(p.sessions[op], s)
+        self.assertEqual((p.reads, p.existing, p.skipped, p.errors), (285, 0, 0, 0))
+        self.assertTrue(p.exclusive(s))
+
+    def test_native_menu_pins_without_reading_files_or_changing_manifest(self):
+        with patch.object(m, "eligible", return_value=False), patch.object(m, "source_kind", side_effect=AssertionError):
+            self.assertIs(self.select("prepare", self.choices, None).args[1], self.low)
+            self.select("manifest", self.choices).setResult.assert_not_called()
+            self.high.getDownloadUri().isCached = lambda: True
+            self.assertIs(self.select("prepare", self.choices, None).args[1], self.high)
+            self.assertEqual(self.select("auto", 0).args[0], 0)
+
+    def test_listed_reader_exit_and_manual_takeover(self):
+        self.msg.putInDownloadsStore = True
+        for inner in (True, False):
+            op = self.start(self.docs[int(inner)], inner=inner)
+            s = self.p.sessions[op]
+            self.p.sample(s)
+            self.assertTrue(s.valid_until)
+            if inner:
+                m.ManualLoad(self.p).before_hooked_method(Obj(thisObject=self.loader, args=[self.docs[1]]))
+                self.assertNotIn(op, self.p.sessions)
+            op.stream.opened = False
+            m.Closed(self.p, True).after_hooked_method(Obj(thisObject=self.viewer))
+            if not inner:
+                self.p.queue.postRunnable.call_args.args[0].run()
+                op.cancel.assert_called_once_with()
+            else:
+                op.cancel.assert_not_called()
+
+    def test_boxed_priority_and_cache_modes(self):
+        doc = self.docs[0]
+        self.assertEqual(m.stream_block(doc, Obj(booleanValue=lambda: False), 1), "")
+        self.assertEqual(m.stream_block(doc, True, 0), "priority")
+        self.assertEqual(m.stream_block(doc, False, 2), "cache")
+        self.assertEqual(m.stream_block(doc, False, 10), "cache")
+
+    def test_auto_after_prepare_retries_once(self):
+        selected = [-1]
+        self.player.getSelectedQuality = lambda: selected[0]
+        self.player.setSelectedQuality = lambda i: selected.__setitem__(0, i)
+        hook = m.QualityPolicy(self.p, "prepare")
+        param = Obj(thisObject=self.player, args=[self.choices, None], hasThrowable=lambda: False)
+        hook.before_hooked_method(param)
+        hook.after_hooked_method(param)
+        self.assertEqual((selected[0], self.p.actual), (2, "480p"))
+        selected[0] = 1
+        hook.after_hooked_method(param)
+        self.assertEqual(selected[0], 1)
 
     def test_first_batch_before_reader_returns_and_after_manual_takeover(self):
         p = self.p
@@ -695,7 +786,7 @@ class PlaybackPathTests(unittest.TestCase):
         p.policy = True
         scope = m.QualityPolicy(p, "prepare")
         p.seconds = 20
-        call = Obj(thisObject=self.player, args=[self.choices, None])
+        call = Obj(thisObject=self.player, args=[self.choices, None], hasThrowable=lambda: False)
         scope.before_hooked_method(call)
         config = Obj(args=[50000,50000,100,5000])
         m.BufferPolicy(p).before_hooked_method(config)

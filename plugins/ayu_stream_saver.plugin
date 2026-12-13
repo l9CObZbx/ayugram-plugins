@@ -12,7 +12,7 @@ __id__ = "ayu_stream_saver"
 __name__ = "全屏播放省流 · Stream Saver"
 __description__ = "全屏优先缓存，按网络固定画质，限制预读并在退出时停止独占播放下载。 / Prefer cached video, pin quality by network and limit playback transfers."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 __category__ = ["media"]
 
 M = "org.telegram.messenger."
@@ -119,34 +119,46 @@ def ephemeral(msg):
         return jclass(M + "MessageObject").isEphemeral(msg.messageOwner)
 
 
-def eligible(msg):
-    # Only ordinary, unrestricted video messages. No exports or downloads.
+def playback_block(msg):
+    # Only control playback the viewer has already authorized. Never authorize
+    # a media source, forward, save, or decide whether content can be shown.
     if msg is None or not msg.isVideo() or msg.isRoundVideo() or msg.isGif():
-        return False
+        return "type"
     raw = msg.messageOwner
     if raw is None or str(raw.getClass().getName()) != TL + "TL_message":
-        return False
+        return "message"
     media = raw.media
     if media is None or str(media.getClass().getName()) != TL + "TL_messageMediaDocument":
-        return False
-    if (raw.id <= 0 or raw.send_state or raw.noforwards
-            or getattr(raw, "ayuNoforwards", False)
-            or getattr(raw, "deleted", False) or getattr(raw, "ayuDeleted", False)
-            or getattr(msg, "deleted", False)
-            or raw.ttl or raw.ttl_period or media.ttl_seconds
-            or not raw.restriction_reason.isEmpty()
-            or not media.extended_media.isEmpty()
+        return "media"
+    if (raw.id <= 0 or raw.send_state or getattr(raw, "deleted", False)
+            or getattr(raw, "ayuDeleted", False) or getattr(msg, "deleted", False)):
+        return "state"
+    if (raw.ttl or raw.ttl_period or media.ttl_seconds or not media.extended_media.isEmpty()
             or media.document is None or media.document.key is not None
             or msg.isSecretMedia() or msg.needDrawBluredPreview()
-            or ephemeral(msg) or live_photo(msg)
-            or not msg.canForwardMessage()):
-        return False
-    account = int(msg.currentAccount)
-    if account != int(jclass(M + "UserConfig").selectedAccount):
-        return False
+            or ephemeral(msg) or live_photo(msg)):
+        return "private"
+    if (msg.isRestrictedMessage or msg.isHiddenSensitive()
+            or (msg.hasMediaSpoilers() and not msg.isMediaSpoilersRevealed)
+            or any(str(r.reason) != "sensitive" for r in items(raw.restriction_reason))):
+        return "hidden"
+    if int(msg.currentAccount) != int(jclass(M + "UserConfig").selectedAccount):
+        return "account"
     did = int(msg.getDialogId())
     if not did or jclass(M + "DialogObject").isEncryptedDialog(jlong(did)):
+        return "dialog"
+    return ""
+
+
+def eligible(msg):
+    # Stricter checks for inspecting a local file or changing manifest handling.
+    if playback_block(msg):
         return False
+    raw = msg.messageOwner
+    if (raw.noforwards or getattr(raw, "ayuNoforwards", False) or msg.hasMediaSpoilers()
+            or not raw.restriction_reason.isEmpty() or not msg.canForwardMessage()):
+        return False
+    account, did = int(msg.currentAccount), int(msg.getDialogId())
     controller = jclass(M + "MessagesController").getInstance(account)
     if controller.isPeerNoForwards(jlong(did)):
         return False
@@ -215,6 +227,41 @@ def choose(choices, msg, target):
     return min(candidates, key=lambda row: row[0]) if candidates else None
 
 
+def menu_pick(choices, target):
+    # Native-only mode uses the same group as the quality menu. No URLs,
+    # filesystem access, manifest changes or new sources.
+    candidates = []
+    for i, group in enumerate(choices):
+        height = int(group.p())
+        if height <= 0 or not group.uris.size():
+            continue
+        if any(u.isCached() for u in items(group.uris)):
+            rank = (0, -height)
+        elif target == -1:
+            rank = (1, not group.original, -height)
+        else:
+            rank = (1, bool(group.original), height > target,
+                    -height if height <= target else height)
+        candidates.append((rank, i, group, "menu"))
+    return min(candidates, key=lambda x: x[0]) if candidates else None
+
+
+def stream_block(doc, priority, cache):
+    # Java hooks may expose boxed primitives. Never interpret a non-empty
+    # "false" as True or use a boxed object's repr as its boolean value.
+    if hasattr(priority, "booleanValue"):
+        priority = priority.booleanValue()
+    if str(priority).lower() not in ("false", "0"):
+        return "priority"
+    if int(cache) not in (0, 1):
+        return "cache"
+    if doc.key is not None or doc.size <= 0:
+        return "document"
+    if str(doc.mime_type).lower().split(";")[0].strip() != "video/mp4":
+        return "mime"
+    return ""
+
+
 def viewer_for(p, player):
     if not jclass("android.os.Looper").getMainLooper().isCurrentThread():
         return None
@@ -248,7 +295,7 @@ class Startup(MethodHook):
                     or not msg.equals(viewer_value(v, "getCurrentMessageObject", "currentMessageObject"))
                     or not p.allowed(msg)):
                 return
-            pick = choose(list(items(choices)), msg, p.network_target())
+            pick = p.pick(list(items(choices)), msg)
             if pick:
                 _, _, quality, kind = pick
                 param.setResult(quality)
@@ -267,6 +314,7 @@ class QualityPolicy(MethodHook):
         p = self.p
         if self.action == "prepare" and p.active:
             p.prepares += 1
+            p.actual = p.last_pick = p.gate = "—"
             if p.policy:
                 p.scope.goal = 0
         if not p.active or not (p.quality_ready or self.action in p.quality_hooks):
@@ -279,7 +327,10 @@ class QualityPolicy(MethodHook):
             if msg is None:
                 return
             if self.action == "prepare" and p.limit:
-                p.remember_start(msg)
+                try:
+                    p.remember_start(msg)
+                except Exception as exc:
+                    p.error("Start budget", exc)
                 if p.policy:
                     p.scope.goal = p.seconds * 1000
             if not p.pin:
@@ -287,6 +338,8 @@ class QualityPolicy(MethodHook):
             if self.action == "manifest":
                 # Only suppress the manifest for a concrete, verified group.
                 # Native setSelectedQuality falls through to its direct URI path.
+                if not eligible(msg):
+                    return
                 index = int(player.getSelectedQuality())
                 if 0 <= index < args[0].size():
                     q = args[0].get(index)
@@ -300,7 +353,7 @@ class QualityPolicy(MethodHook):
                 choices = [player.getQuality(i) for i in range(player.getQualitiesCount())]
             if not choices:
                 return
-            pick = choose(choices, msg, p.network_target())
+            pick = p.pick(choices, msg)
             if pick:
                 _, index, quality, kind = pick
                 args[1 if self.action == "prepare" else 0] = quality if self.action == "prepare" else jint(index)
@@ -310,8 +363,29 @@ class QualityPolicy(MethodHook):
             p.error(self.action, exc)
 
     def after_hooked_method(self, param):
-        if self.action == "prepare" and self.p.policy:
-            self.p.scope.goal = 0
+        p = self.p
+        if self.action != "prepare" or not p.active:
+            return
+        if p.policy:
+            p.scope.goal = 0
+        if not p.pin:
+            return
+        try:
+            player = param.thisObject
+            if param.hasThrowable() or viewer_for(p, player) is None:
+                return
+            index = int(player.getSelectedQuality())
+            if index == -1 and param.args[1] is not None and p.last_pick != "—":
+                # Some builds restore Auto during preparation. Retry only
+                # when our selected group is still in this exact player.
+                for i in range(player.getQualitiesCount()):
+                    if param.args[1].equals(player.getQuality(i)):
+                        player.setSelectedQuality(jint(i))
+                        index = int(player.getSelectedQuality())
+                        break
+            p.actual = "Auto" if index < 0 else str(int(player.getQuality(index).p())) + "p"
+        except Exception as exc:
+            p.error("Selected", exc)
 
 
 class SkipWarmup(MethodHook):
@@ -326,7 +400,7 @@ class SkipWarmup(MethodHook):
         try:
             doc, msg = param.args
             if (jclass("android.os.Looper").getMainLooper().isCurrentThread()
-                    and eligible(msg) and not getattr(msg, "putInDownloadsStore", False)
+                    and p.stream_ready and p.allowed(msg)
                     and contains_video(msg, key(doc))
                     and param.thisObject.equals(jclass(LOADER).getInstance(msg.currentAccount))):
                 # The real reader starts its own operation, so a warmup cannot outlive it.
@@ -398,10 +472,17 @@ class ObserveLoad(MethodHook):
                         p.existing += 1
                     return
             warm = stream is not None and stream == p.warm
-            if (stream is None or (not warm and not reader)
-                    or str(a[11]).lower() != "false" or int(a[12]) != 0 or doc.key is not None
-                    or str(doc.mime_type) != "video/mp4" or doc.size <= 0
-                    or getattr(a[5], "putInDownloadsStore", False)):
+            reason = stream_block(doc, a[11], a[12]) if reader or warm else "other"
+            # didPressImage also sets putInDownloadsStore for playback. For a
+            # listed file require the outer reader's pre-call ownership proof.
+            if not reason and (getattr(a[5], "putInDownloadsStore", False) or int(a[12]) == 1):
+                proof = p.pending_streams.get(stream) if reader else None
+                if (not proof or proof[0] != p.account.getInt(param.thisObject) or proof[1] != key(doc)
+                        or proof[2] != name or proof[5] != op or proof[6] is not s):
+                    reason = "unverified queue"
+            if reason:
+                if reader:
+                    p.read_gate = reason
                 if reader or s is not None:
                     p.skipped += 1
                 p.sessions.pop(op, None)
@@ -499,13 +580,15 @@ class ReaderLoad(MethodHook):
             op = paths.get(name)
             old = p.sessions.get(op)
             token = tokens.get(name)
-            if (not name or str(doc.mime_type) != "video/mp4" or doc.key is not None or doc.size <= 0
-                    or str(a[5]).lower() != "false" or (len(a) > 7 and int(a[7]) != 0)
-                    or getattr(a[3], "putInDownloadsStore", False)):
+            reason = stream_block(doc, a[5], a[7] if len(a) > 7 else 0)
+            if not name or reason:
+                p.read_gate = reason or "name"
                 p.sessions.pop(op, None)
                 return
             if old is None:
                 if token is not None or (op is not None and not op.isPreloadVideoOperation()):
+                    if p.read_gate == "—":
+                        p.read_gate = "existing queue"
                     return  # Already queued, ownership cannot be proven.
             elif (old.video != key(doc) or old.ui_token != token or
                   (old.stream is not None and old.stream != stream and p.opened.getBoolean(old.stream))):
@@ -561,6 +644,10 @@ class PlayerScope(MethodHook):
 
     def before_hooked_method(self, param):
         p = self.p
+        # Nested ensurePlayerCreated must not erase the outer prepare budget
+        # when this build has no isStreaming getter.
+        if not self.preparing and getattr(p.scope, "goal", 0):
+            return
         p.scope.goal = 0
         if not p.active or not p.limit:
             return
@@ -579,7 +666,7 @@ class PlayerScope(MethodHook):
                 if self.preparing:
                     p.remember_start(msg)
         except Exception as exc:
-            p.error("Player", exc)
+            p.error("URI player" if self.preparing else "Player builder", exc)
 
     def after_hooked_method(self, param):
         self.p.scope.goal = 0
@@ -772,11 +859,28 @@ class StreamSaver(BasePlugin):
     quality_hooks = frozenset()
     lookups = start_picks = raw_reads = denied = closes = 0
 
+    gate = read_gate = actual = "—"
+
     def allowed(self, msg):
-        if eligible(msg):
-            return True
-        self.denied += 1
-        return False
+        reason = playback_block(msg)
+        if reason:
+            self.gate = reason
+            self.denied += 1
+            return False
+        return True
+
+    def pick(self, choices, msg):
+        target = self.network_target()
+        try:
+            if eligible(msg):
+                pick = choose(choices, msg, target)
+                if pick:
+                    self.gate = "verified"
+                    return pick
+        except Exception as exc:
+            self.error("Source", exc)
+        self.gate = "native menu"
+        return menu_pick(choices, target)
 
     def error(self, stage, exc):
         self.errors += 1
@@ -811,6 +915,7 @@ class StreamSaver(BasePlugin):
             return
         self.sessions, self.handles = {}, []
         self.quality_hooks = set()
+        self.gate = self.read_gate = self.actual = "—"
         self.startup, self.bursts = None, 0
         self.lookups = self.start_picks = self.raw_reads = self.denied = self.closes = 0
         self.holds = self.errors = self.matches = self.stops = self.players = 0
@@ -962,9 +1067,6 @@ class StreamSaver(BasePlugin):
             return 0
         if not contains_video(msg, s.video):
             return 0
-        if getattr(msg, "putInDownloadsStore", False):
-            self.sessions.pop(s.op, None)
-            return 0
         s.viewer = v
         s.selected = False
         if s.closed:
@@ -1042,8 +1144,6 @@ class StreamSaver(BasePlugin):
     def remember_start(self, msg):
         # Keep only short-lived document keys, never a viewer or MessageObject.
         self.startup = None
-        if getattr(msg, "putInDownloadsStore", False):
-            return
         media = msg.messageOwner.media
         keys = {key(media.document)}
         alternatives = getattr(media, "alt_documents", None)
@@ -1187,6 +1287,8 @@ class StreamSaver(BasePlugin):
                  f"Existing {self.existing} · Passed {self.skipped} · Unmatched {self.misses} · Skipped {self.blocked}\n"
                  f"Player policies {self.players} · Peak {peak} · Timing unavailable {self.timing}")
         body = self.summary(zh) + "\n" + extra + "\n" + " ".join(sorted(self.quality_hooks))
+        body += (f"\n起播后 {self.actual} · 选档 {self.gate} · 读取让出 {self.read_gate}" if zh else
+                 f"\nAfter prepare {self.actual} · Selection {self.gate} · Read skip {self.read_gate}")
         if self.last_error:
             body += "\n" + self.last_error
         try:

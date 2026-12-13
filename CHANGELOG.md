@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Stream Saver 0.3.2 — Android test preview / 安卓测试预览
+
+- Use the native quality menu independently of forwarding permission for authorized playback. Read back the starting selection and retry once if still on Auto. Distinguish stream-created download entries from explicit downloads.
+- 已获准播放的视频可独立按原生画质菜单选档。起播后确认选中档位，仍为自动时重试一次。区分播放器创建的下载记录和手动下载。
+
 ## Stream Saver 0.3.1 / Traffic Monitor 0.2.13 — Android test preview / 安卓测试预览
 
 - Check the viewer message at saved-quality lookup. Install quality hooks independently, limit the first verified stream batch before UI sampling and check ownership before deferred release. Show live counters in a timestamped dialog.
