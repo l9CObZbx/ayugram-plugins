@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Traffic Monitor 0.2.10 — Android test preview / 安卓测试预览
+
+- Undo 0.2.9's visibility handoff. Keep the chat bubble and frost in place, and follow the viewer backdrop opacity with only the upper tint on supported builds.
+- 撤销 0.2.9 的跨窗口隐藏逻辑，主页面悬浮球和磨砂层保留。支持的版本仅调整全屏球的底色透明度，避免退出时整个球短暂消失。
+
 ## Traffic Monitor 0.2.9 — Android test preview / 安卓测试预览
 
 - Hide the underlying bubble during full-screen viewing. Keep its frost registered and restore visibility during viewer detach to reduce tint flashes.

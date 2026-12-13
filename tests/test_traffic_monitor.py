@@ -293,13 +293,33 @@ class TrafficMonitorTests(unittest.TestCase):
     def test_window_transition_redraw_does_not_resample(self):
         from unittest.mock import Mock
         seen = []
-        monitor = Obj(activity=object(), floating=True, overlay=Obj(open=False, _hand_back=Mock()), redraw=Mock())
+        monitor = Obj(activity=object(), floating=True, overlay=Obj(open=False), redraw=Mock())
         with patch.object(traffic, "run_on_ui_thread", side_effect=lambda fn, delay: seen.append((fn, delay))):
-            traffic.Monitor.window_changed(monitor, True, "viewer")
+            traffic.Monitor.window_changed(monitor, True)
             monitor.redraw.assert_called_once_with()
-            traffic.Monitor.window_changed(monitor, False, "viewer")
-            monitor.overlay._hand_back.assert_called_once_with("viewer")
+            traffic.Monitor.window_changed(monitor, False)
         self.assertEqual(seen, [(monitor.redraw, 1)])
+
+    def test_viewer_exit_only_fades_matching_tint_and_never_hides_bubbles(self):
+        from unittest.mock import Mock
+        main = self.monitor.overlay = traffic.FloatingMonitor(self.monitor)
+        other = main.mirror = traffic.FloatingMonitor(self.monitor, main)
+        main.ball, other.ball, other.tint = Mock(), Mock(), Mock()
+        other.backdrop = Mock()
+        other.backdrop.equals.side_effect = lambda x: x is other.backdrop
+        change = lambda obj, a: traffic.Monitor.backdrop_changed(self.monitor, Obj(thisObject=obj, args=[a]))
+        change(object(), 0)
+        change(other.backdrop, 255)
+        other.tint.setAlpha.assert_not_called()
+        for value in (127, 31, 0, 255):
+            change(other.backdrop, value)
+            other.tint.setAlpha.assert_called_with(value / 255.0)
+        main.ball.setVisibility.assert_not_called()
+        other.ball.setVisibility.assert_not_called()
+        other.ball.setAlpha.assert_not_called()
+        main.mirror = None
+        change(other.backdrop, 0)
+        self.assertEqual(other.tint.setAlpha.call_count, 4)
 
     def test_screen_anchor_and_fullscreen_drag_use_decor_coordinates(self):
         params = patch.object(traffic, "jclass", return_value=lambda w,h,g: Obj(width=w, height=h, gravity=g))
@@ -339,28 +359,6 @@ class TrafficMonitorTests(unittest.TestCase):
         self.assertEqual(main.height_fraction, mirror.height_fraction)
         self.assertEqual(main.ball.setLayoutParams.call_args.args[0].topMargin, y + 90 - 72)
         self.assertEqual(mirror.ball.layout.call_args.args[:2], (22, y + 90))
-
-    def test_handoff_waits_for_layout_and_never_reveals_locked_or_hidden_ball(self):
-        from unittest.mock import Mock
-        main = traffic.FloatingMonitor(self.monitor)
-        other = main.mirror = traffic.FloatingMonitor(self.monitor, main)
-        self.monitor.floating = True
-        main.ball, other.ball, other.host = Mock(), Mock(), Mock()
-        main.ball_mode = other.ball_mode = "idle"
-        other.manual_layout = True
-        other._take_over()
-        main.ball.setVisibility.assert_not_called()
-        other.last_rect = (10, 12, 54, 56)
-        other._take_over()
-        main.ball.setVisibility.assert_called_once_with(4)
-        with patch.object(traffic, "jclass", return_value=Obj(isWaitingForPasscodeEnter=False, appLocked=True)):
-            main._hand_back(other.host)
-        main.ball.setVisibility.assert_called_once_with(4)
-        other._take_over()
-        main.ball_mode = "hidden"
-        main._hand_back(other.host)
-        self.assertFalse(main.covered)
-        main.ball.setVisibility.assert_called_with(4)
 
     def test_glass_uses_page_source_once_and_releases_on_video(self):
         from unittest.mock import Mock
@@ -770,33 +768,29 @@ class TrafficMonitorTests(unittest.TestCase):
             overlay.sample(9, snapshot)
 
             from unittest.mock import Mock
-            engine, tint = Mock(), object()
-            overlay.glass = (engine, tint)
+            engine = Mock()
+            overlay.glass = (engine, object())
             viewer.visible = True
             monitor.redraw()
             engine.unregisterDrawable.assert_not_called()
             self.assertEqual(decor.children, [original])
             second = viewer_frame.children[0]
             self.assertIsNot(second, original)
-            self.assertEqual((original.visibility, second.visibility), (4, 0))
+            self.assertEqual((original.visibility, second.visibility), (0, 0))
             self.assertEqual(original.layoutParams.topMargin, second.layoutParams.topMargin)
             self.assertEqual(overlay.readout.text, overlay.mirror.readout.text)
             monitor.redraw()
             self.assertEqual(viewer_frame.children, [second])
-            self.assertEqual((original.visibility, second.visibility), (4, 0))
-            overlay._hand_back(decor)
-            self.assertEqual((original.visibility, second.visibility), (4, 0))
-            overlay._hand_back(viewer_frame)
+            self.assertEqual(original.visibility, 0)
             engine.unregisterDrawable.assert_not_called()
-            self.assertEqual((original.visibility, second.visibility), (0, 4))
             viewer.visible = False
             monitor.redraw()
             self.assertEqual(decor.children, [original])
             self.assertEqual(viewer_frame.children, [])
+            self.assertEqual(original.visibility, 0)
             viewer.visible = True
             monitor.redraw()
             self.assertIs(viewer_frame.children[0], second)
-            self.assertEqual((original.visibility, second.visibility), (4, 0))
             second.onClickListener(None)
             self.assertEqual(second.visibility, 8)
             self.assertTrue(overlay.dialog.cancelable)
@@ -861,7 +855,7 @@ class TrafficMonitorTests(unittest.TestCase):
             overlay.dialog.dismiss()
             self.assertFalse(overlay.open)
             self.assertIsNone(overlay.dialog)
-            self.assertEqual((original.visibility, second.visibility), (4, 0))
+            self.assertEqual(overlay.ball.visibility, 0)
             del classes["org.telegram.ui.ActionBar.BottomSheet"]
             second.onClickListener(None)
             dialog = overlay.dialog

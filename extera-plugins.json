@@ -33,14 +33,14 @@
       "id": "ayu_traffic_monitor",
       "name": "流量监控 · Traffic Monitor",
       "description": "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress.",
-      "version": "0.2.9",
+      "version": "0.2.10",
       "author": "ayugram-plugins contributors",
       "category": [
         "tools"
       ],
       "file": "plugins/ayu_traffic_monitor.plugin",
-      "sha256": "6ad491572574dc58df6bbb830ce3472f90ba70690898b3748ca8c81dae7a7d61",
-      "size": 91774
+      "sha256": "7de3f3aa1e6992f7e5ed99033d44aac027145e3f8a1994eac6c7d6d7d09d6653",
+      "size": 91691
     },
     {
       "id": "ayu_batch_download",

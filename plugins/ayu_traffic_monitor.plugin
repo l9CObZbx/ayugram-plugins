@@ -14,7 +14,7 @@ from ui.settings import Switch, Text
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
 __description__ = "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress."
-__version__ = "0.2.9"
+__version__ = "0.2.10"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -901,8 +901,8 @@ class FloatingMonitor:
     def __init__(self, monitor, owner=None):
         self.owner, self.mirror, self.spare = owner, None, None
         self.panel_host = None
-        self.screen_pos = self.last_rect = None
-        self.covered = False
+        self.screen_pos = self.last_rect = self.backdrop = None
+        self.tint_alpha = 255
         self.manual_layout = owner is not None and getattr(monitor, "viewer_layout", False)
         self.monitor = monitor
         self.zh = language()
@@ -1012,36 +1012,7 @@ class FloatingMonitor:
         self.context = host.getContext()
         self.density = float(self.context.getResources().getDisplayMetrics().density)
 
-    def _take_over(self):
-        # INVISIBLE keeps the decor bubble measured and its frost registered.
-        # A transparent viewer must never draw two tints at the same location.
-        main = self.owner
-        if (main is None or main.mirror is not self or main.covered or main.open
-                or self.ball is None or self.ball_mode in (None, "hidden")
-                or (self.manual_layout and self.last_rect is None)):
-            return
-        main.covered = True
-        if main.ball is not None:
-            main.ball.setVisibility(4)
-
-    def _hand_back(self, host):
-        # Called during window detach. Only switch visibility here. Reparenting
-        # during Android's child traversal must wait until after dispatch.
-        other = self.mirror
-        if not self.covered or other is None or not other.host.equals(host):
-            return
-        if other.ball is not None:
-            other.ball.setVisibility(4)
-        self.covered = False
-        if (self.open or not self.monitor.floating or self.ball is None
-                or self.ball_mode in (None, "hidden")):
-            return
-        config = jclass(M + "SharedConfig")
-        if not config.isWaitingForPasscodeEnter and not config.appLocked:
-            self.ball.setVisibility(0)
-
     def _park_viewer(self):
-        self.covered = False
         other = self.mirror
         if other is None:
             return
@@ -1055,7 +1026,7 @@ class FloatingMonitor:
             other.ball_mode = None
             other.ball.setVisibility(8)
             other.ball_alpha = 0.0
-        other.host = None
+        other.host = other.backdrop = None
         self.spare, self.mirror = other, None
 
     def update(self, activity, now, snapshot):
@@ -1088,12 +1059,24 @@ class FloatingMonitor:
                     self.mirror = self.spare or FloatingMonitor(self.monitor, self)
                     self.spare = None
                     self.mirror._bind(viewer)
+                    if self.mirror.manual_layout and getattr(self.monitor, "follow_backdrop", False):
+                        self.mirror.backdrop = viewer.getBackground()
                 other = self.mirror
                 other.rates, other.peak, other.last_burst = self.rates, self.peak, self.last_burst
                 other.left, other.height_fraction = self.left, self.height_fraction
                 other._show_ball(now)
                 other._layout_viewer()
-                other._take_over()
+                if other.ball is not None:
+                    # A reused viewer may start at a different animation phase.
+                    other._set_tint_alpha(other.backdrop.getAlpha() if other.backdrop is not None else 255)
+
+    def _set_tint_alpha(self, value):
+        # Both windows keep their bubble. Only the upper tint should fade
+        # as the viewer reveals the already rendered chat underneath it.
+        value = clamp(int(value), 0, 255)
+        if value != self.tint_alpha:
+            self.tint.setAlpha(value / 255.0)
+            self.tint_alpha = value
 
     def _hide_ball(self):
         if self.ball is not None:
@@ -1394,7 +1377,7 @@ class FloatingMonitor:
         alpha = 0.0 if mode == "hidden" else 1.0
         self.ball_mode = mode
         if mode != "hidden":
-            self.ball.setVisibility(4 if self.covered else 0)
+            self.ball.setVisibility(0)
         joining = self.owner is not None and opacity == 0 and self.owner.ball_alpha > 0
         if joining or (start, opacity) == (width, alpha):
             self._ball_frame(width, alpha)
@@ -1448,7 +1431,7 @@ class FloatingMonitor:
             self._animate_ball(mode)
         if mode == "hidden":
             return
-        self.ball.setVisibility(4 if self.covered else 0)
+        self.ball.setVisibility(0)
         if self.owner is None and self.host.equals(self.panel_host):
             self._sync_glass()
         description = self.t("打开流量面板", "Open traffic monitor")
@@ -1919,31 +1902,41 @@ class Monitor:
             self.viewer_layout = True
         except Exception:
             root = VIEWER + "$FrameLayoutDrawer"
+        self.follow_backdrop = False
+        if self.viewer_layout:
+            try:
+                self.install(VIEWER + "$BackgroundDrawable", "setAlpha", ("int",), "void",
+                             self.backdrop_changed, after=True)
+                self.follow_backdrop = True
+            except Exception:
+                pass  # Keep both bubbles visible on builds without this drawable.
         for name in ("onAttachedToWindow", "onDetachedFromWindow"):
             try:
                 self.install(root, name, (), "void",
-                             lambda p, attach=name == "onAttachedToWindow": self.window_changed(attach, p.thisObject),
+                             lambda p, attach=name == "onAttachedToWindow": self.window_changed(attach),
                              after=True)
             except Exception:
                 pass  # the 1 s sample still checks the host
         run_on_ui_thread(self.bootstrap)
 
+    def backdrop_changed(self, param):
+        other = self.overlay.mirror
+        if (other is not None and other.ball is not None and other.backdrop is not None
+                and other.backdrop.equals(param.thisObject)):
+            other._set_tint_alpha(param.args[0])
+
     def viewer_laid_out(self, param):
         other = self.overlay.mirror
         if other is not None and other.host.equals(param.thisObject):
             other._layout_viewer()
-            other._take_over()
 
-    def window_changed(self, attached, host):
+    def window_changed(self, attached):
         if self.activity is not None and (self.overlay.open or self.floating):
             if attached:
                 self.redraw()
             else:
-                try:
-                    self.overlay._hand_back(host)
-                finally:
-                    # Wait for dispatchDetachedFromWindow to clear the attach info.
-                    run_on_ui_thread(self.redraw, 1)
+                # Wait for dispatchDetachedFromWindow to clear the attach info.
+                run_on_ui_thread(self.redraw, 1)
 
     def bootstrap(self):
         if not self.active:
