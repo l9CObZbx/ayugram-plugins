@@ -396,48 +396,91 @@ class TrafficMonitorTests(unittest.TestCase):
                 self.assertTrue(0 < alpha < 255)
                 ui.tint.setBackground.assert_called_with(ui._background.return_value)
 
-    def test_ball_reverses_mid_fade_without_jumping_or_hiding(self):
+    def motion_fixture(self, width, left=False):
         from unittest.mock import Mock
         ui = traffic.FloatingMonitor(self.monitor)
-        ui.density = 1
-        ui.ball, ui.readout = Mock(), Mock()
-        ui.ball.getLayoutParams.return_value = Obj(width=152)
-        ui.ball_width, ui.ball_alpha = 152, 1.0
+        ui.density, ui.left = 1, left
+        ui.ball, ui.surface, ui.readout = Mock(), Mock(), Mock()
+        ui.ball_mode = "idle" if width == 44 else "live"
+        ui.ball_width, ui.ball_alpha = width, 1.0
+        params = Obj(width=width)
+        ui.ball.getLayoutParams.return_value = params
+        ui.ball.getWidth.side_effect = lambda: params.width
+        for view in (ui.ball, ui.surface, ui.readout):
+            animator = view.animate.return_value
+            for name in ("translationX", "alpha", "setDuration", "setInterpolator", "withEndAction"):
+                getattr(animator, name).return_value = animator
+        classes = {"android.animation.ValueAnimator": Obj(areAnimatorsEnabled=lambda: True),
+                   "android.view.animation.DecelerateInterpolator": object}
+        ctx = patch.object(traffic, "jclass", side_effect=classes.__getitem__)
+        ctx.start()
+        self.addCleanup(ctx.stop)
+        return ui
 
-        def animation(*args):
-            a = Mock()
-            a.equals.side_effect = lambda other: other is a
-            return a
+    def test_ball_reverses_mid_fade_without_jumping_or_hiding(self):
+        ui = self.motion_fixture(152)
+        ui._animate_ball("hidden")
+        old = ui.motion
+        ui.surface.animate.return_value.withEndAction.assert_called_once_with(old)
+        ui._animate_ball("live")
+        ui.surface.animate.return_value.cancel.assert_called_once()
+        ui.surface.setTranslationX.assert_not_called()
+        old.run()
+        self.assertIsNotNone(ui.motion)
+        ui.motion.run()
+        self.assertEqual((ui.ball_width, ui.ball_alpha), (152, 1.0))
+        self.assertIsNone(ui.motion)
+        ui.ball.setVisibility.assert_called_with(0)
+        ui.ball.setLayoutParams.assert_not_called()
 
-        factory = Obj(ofInt=animation, areAnimatorsEnabled=lambda: True)
-        with patch.object(traffic, "jclass", side_effect={
-                "android.animation.ValueAnimator": factory,
-                "android.view.animation.DecelerateInterpolator": object}.__getitem__):
-            ui._animate_ball("hidden")
-            old = ui.motion
-            listener = old.addUpdateListener.call_args.args[0]
-            old.getAnimatedFraction.return_value = 0.5
-            listener.onAnimationUpdate(old)
-            self.assertEqual((ui.ball_width, ui.ball_alpha), (98, 0.5))
+    def test_native_reveal_one_resize_per_transition_and_touch_passthrough(self):
+        for left in (False, True):
+            ui = self.motion_fixture(44, left)
             ui._animate_ball("live")
-            old.cancel.assert_called_once()
-            old.getAnimatedFraction.return_value = 1.0
-            listener.onAnimationUpdate(old)
-            self.assertEqual((ui.ball_width, ui.ball_alpha), (98, 0.5))
-            current = ui.motion
-            current.getAnimatedFraction.return_value = 1.0
-            current.addUpdateListener.call_args.args[0].onAnimationUpdate(current)
-            self.assertEqual((ui.ball_width, ui.ball_alpha), (152, 1.0))
-            self.assertIsNone(ui.motion)
-            ui.ball.setVisibility.assert_called_with(0)
+            sign = -1 if left else 1
+            ui.surface.setTranslationX.assert_called_once_with(sign * 108.0)
+            ui.readout.setTranslationX.assert_called_once_with(-sign * 108.0)
+            ui.ball.setLayoutParams.assert_called_once()
+            ui.ball.setClickable.assert_called_with(False)
+            action = ui.motion
+            ui._animate_ball("peak")
+            self.assertIs(ui.motion, action)
+            ui.surface.animate.return_value.start.assert_called_once()
+            for offset in range(108, 0, -1):
+                ui.surface.getTranslationX.return_value = sign * offset
+                self.assertTrue(ui._hit_ball(10 if left else 142))
+                self.assertFalse(ui._hit_ball(152 if left else 0))
+            event = Obj(getActionMasked=lambda: 0, getRawX=lambda: 2, getRawY=lambda: 3,
+                        getX=lambda: 152 if left else 0)
+            self.assertFalse(ui._move(ui.ball, event))
+            self.assertIsNone(ui.drag)
+            action.run()
+            ui.ball.setLayoutParams.assert_called_once()
+            ui.ball.setClickable.assert_called_with(True)
+            ui._animate_ball("idle")
+            ui.surface.animate.return_value.translationX.assert_called_with(sign * 108.0)
+            ui.ball.setLayoutParams.assert_called_once()
+            ui.motion.run()
+            self.assertEqual(ui.ball.setLayoutParams.call_count, 2)
+            self.assertEqual(ui.ball.getLayoutParams().width, 44)
+            ui.readout.setAlpha.assert_called_with(0.0)
+
+    def test_native_completion_after_detach_is_inert(self):
+        ui = self.motion_fixture(44)
+        ui._animate_ball("live")
+        action = ui.motion
+        ui._stop_motion()
+        ui.ball = ui.surface = ui.readout = None
+        action.run()
+        self.assertIsNone(ui.motion)
 
     def test_disabled_animations_and_mirrored_ball(self):
         from unittest.mock import Mock
         ui = traffic.FloatingMonitor(self.monitor)
         ui.density = 2
-        ui.ball, ui.glyph, ui.readout = Mock(), Mock(), Mock()
+        ui.ball, ui.glyph, ui.readout, ui.surface = Mock(), Mock(), Mock(), Mock()
         ui.ball.getLayoutParams.return_value = Obj(width=304)
-        ui.ball_width, ui.ball_alpha, ui.ball_side = 152, 1.0, None
+        ui.ball_width, ui.ball_alpha, ui.ball_side, ui.ball_mode = 152, 1.0, None, "live"
         with patch.object(traffic, "jclass", side_effect={
                 "android.animation.ValueAnimator": Obj(areAnimatorsEnabled=lambda: False),
                 "android.widget.FrameLayout$LayoutParams": lambda w,h,g: Obj(gravity=g)}.__getitem__):

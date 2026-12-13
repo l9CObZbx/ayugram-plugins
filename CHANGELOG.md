@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Traffic Monitor 0.2.12 — Android test preview / 安卓测试预览
+
+- Use native translation and opacity animations for the traffic bubble. Resize once per expansion or collapse, reuse the tint and let touches outside the reveal pass through to chat.
+- 悬浮球改用原生位移和透明度动画，展开和收起各调整一次宽度。复用底色，过渡时未展开区域的滑动交给聊天页。
+
 ## Stream Saver 0.3.0 — Android test preview / 安卓测试预览
 
 - Prefer complete local files, pin a starting tier by network and use the native direct source for a selected group. Preserve manual quality changes. Add reader-level tracking, manual queue guards and a settings refresh action.

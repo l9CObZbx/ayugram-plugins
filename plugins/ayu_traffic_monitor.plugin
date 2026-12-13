@@ -14,7 +14,7 @@ from ui.settings import Switch, Text
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
 __description__ = "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress."
-__version__ = "0.2.11"
+__version__ = "0.2.12"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -945,13 +945,15 @@ def speed_label(rates):
                      for arrow, rate in zip(("↓", "↑"), rates) if rate >= SPIKE_MIN)
 
 
-class BallUpdate(dynamic_proxy(jclass("android.animation.ValueAnimator$AnimatorUpdateListener"))):
-    def __init__(self, callback):
+class BallEnd(dynamic_proxy(jclass("java.lang.Runnable"))):
+    """One callback at the end of a native animation, never one per frame."""
+    def __init__(self, owner):
         super().__init__()
-        self.callback = callback
+        self.owner = owner
 
-    def onAnimationUpdate(self, animation):
-        self.callback(animation)
+    def run(self):
+        if self.owner.motion is self:
+            self.owner._settle_ball()
 
 
 class FloatingMonitor:
@@ -960,6 +962,7 @@ class FloatingMonitor:
         self.panel_host = None
         self.screen_pos = self.last_rect = self.backdrop = None
         self.tint_alpha = 255
+        self.ball_shape = self.ball_description = None
         self.manual_layout = owner is not None and getattr(monitor, "viewer_layout", False)
         self.monitor = monitor
         self.zh = language()
@@ -1012,7 +1015,8 @@ class FloatingMonitor:
             self.ball.getParent().removeView(self.ball)
         self._stop_motion()
         self._release_glass()
-        self.pill = self.readout = self.glyph = self.frost = self.tint = None
+        self.ball_shape = self.ball_description = None
+        self.pill = self.surface = self.readout = self.glyph = self.frost = self.tint = None
         self.host = self.ball = self.context = None
         self.expanded = None
 
@@ -1232,11 +1236,17 @@ class FloatingMonitor:
         action = int(event.getActionMasked())
         x, y = event.getRawX(), event.getRawY()
         if action == 0:
+            left = view.getLeft()
             if self.motion is not None:
-                if self.ball_mode == "hidden":
-                    return True
-                self.motion.end()
-            self.drag = (x, y, view.getLeft(), view.getTop(), False)
+                # While the host is wide, pass taps on the unrevealed strip to chat.
+                if self.ball_mode == "hidden" or not self._hit_ball(event.getX()):
+                    return False
+                self._stop_motion()
+                self._settle_ball()
+                # The decor can apply the final right-aligned width after DOWN.
+                if not self.left:
+                    left = view.getLeft() + view.getWidth() - self._dp(self.ball_width)
+            self.drag = (x, y, left, view.getTop(), False)
             self.host.requestDisallowInterceptTouchEvent(True)
             view.setAlpha(1.0)
         elif self.drag is not None:
@@ -1291,10 +1301,16 @@ class FloatingMonitor:
         params.leftMargin = params.rightMargin = self._dp(4)
         params.topMargin = params.bottomMargin = self._dp(4)
         self.ball.addView(self.pill, params)
-        self.pill.setBackground(self._background(0x12000000, 18))
+        # Stationary rounded mask at the docked end. Slide a second rounded
+        # surface behind the mask, keeping the heartbeat and font unscaled.
+        self.pill.setBackground(self._background(0, 18))
+        self.surface = frame(self.context)
+        self.surface.setBackground(self._background(0x12000000, 18))
+        self.surface.setClipToOutline(True)
+        self.pill.addView(self.surface, jclass("android.widget.FrameLayout$LayoutParams")(-1, -1))
         self.frost, self.tint = frame(self.context), frame(self.context)
-        self.pill.addView(self.frost)
-        self.pill.addView(self.tint)
+        self.surface.addView(self.frost)
+        self.surface.addView(self.tint)
         self.pill.setElevation(float(self._dp(3)))
         self.pill.setClipToOutline(True)
         self.pill.setImportantForAccessibility(4)  # Root announces both rates.
@@ -1307,13 +1323,14 @@ class FloatingMonitor:
         except Exception:
             pass
         self.glyph = self._heartbeat(frame)
-        self.pill.addView(self.readout)
+        self.surface.addView(self.readout)
         self.pill.addView(self.glyph)
         self.ball.setOnClickListener(OnClickListener(lambda _: self._toggle_panel(True)))
         self.ball.setOnTouchListener(TouchListener(self._move))
         self.ball_mode = self.ball_side = None
         self.ball_width, self.ball_alpha = 44, 0.0
         self.ball.setAlpha(0.0)
+        self.readout.setAlpha(0.0)
 
     def _align_ball(self):
         if self.ball_side == self.left:
@@ -1398,75 +1415,101 @@ class FloatingMonitor:
             "live": (0xAB29608B, 0xCE102D4B, 0xC6BCE8FF),
             "peak": (0xA33A506A, 0xC71D2A40, 0xA2B0CDE4),
         }[mode]
-        shape = self._background(bottom - 0x100000000, 18)
+        shape = self.ball_shape
+        if shape is None:
+            shape = self._background(bottom - 0x100000000, 18)
         try:
             shape.setOrientation(jclass("android.graphics.drawable.GradientDrawable$Orientation").TL_BR)
             shape.setColors([top - 0x100000000, bottom - 0x100000000])
         except Exception:
-            pass
+            shape.setColor(bottom - 0x100000000)
         shape.setStroke(max(1, self._dp(0.75)), border - 0x100000000)
-        self.tint.setBackground(shape)
+        if self.ball_shape is None:
+            self.ball_shape = shape
+            self.tint.setBackground(shape)
 
-    def _ball_frame(self, width, alpha):
-        self.ball_width, self.ball_alpha = width, alpha
-        params = self.ball.getLayoutParams()
+    def _resize_ball(self, width):
+        if width == self.ball_width:
+            return
+        self.ball_width = width
         if self.manual_layout:
             self._layout_viewer()
-        elif params.width != self._dp(width):
-            params.width = self._dp(width)
-            self.ball.setLayoutParams(params)
-        self.readout.setAlpha(float(clamp((width - 98) / 54, 0, 1)))
-        self.ball.setAlpha(float(alpha))
-        if alpha == 0 and self.ball_mode == "hidden":
+        else:
+            params = self.ball.getLayoutParams()
+            if params.width != self._dp(width):
+                params.width = self._dp(width)
+                self.ball.setLayoutParams(params)
+
+    def _hit_ball(self, x):
+        offset = self.surface.getTranslationX()
+        return x <= self.ball.getWidth() + offset if self.left else x >= offset
+
+    def _settle_ball(self):
+        self.motion = None
+        wide = self.ball_mode in ("live", "peak")
+        hidden = self.ball_mode == "hidden"
+        self._resize_ball(152 if wide else 44)
+        self.surface.setTranslationX(0.0)
+        self.readout.setTranslationX(0.0)
+        self.readout.setAlpha(1.0 if wide else 0.0)
+        self.ball_alpha = 0.0 if hidden else 1.0
+        self.ball.setAlpha(self.ball_alpha)
+        self.ball.setClickable(not hidden)
+        if hidden:
             self._release_glass()
             self.ball.setVisibility(8)
 
     def _stop_motion(self):
-        animation, self.motion = self.motion, None
-        if animation is not None:
-            animation.removeAllUpdateListeners()
-            animation.cancel()
+        if self.motion is None:
+            return
+        self.motion = None  # Disarm completion before any cancellation callback.
+        for view in (self.surface, self.readout, self.ball):
+            try:
+                view.animate().cancel()
+            except Exception:
+                pass
 
     def _animate_ball(self, mode):
-        self._stop_motion()
-        start, opacity = self.ball_width, self.ball_alpha
-        width = 152 if mode in ("live", "peak") else 44
-        alpha = 0.0 if mode == "hidden" else 1.0
-        self.ball_mode = mode
-        if mode != "hidden":
-            self.ball.setVisibility(0)
-        joining = self.owner is not None and opacity == 0 and self.owner.ball_alpha > 0
-        if joining or (start, opacity) == (width, alpha):
-            self._ball_frame(width, alpha)
+        wide = mode in ("live", "peak")
+        if wide and self.ball_mode in ("live", "peak"):
+            # Live ↔ peak changes the label and tint only.
+            self.ball_mode = mode
             return
-
-        def step(anim):
-            if self.motion is None or not anim.equals(self.motion):
-                return
-            try:
-                t = float(anim.getAnimatedFraction())
-                self._ball_frame(start + (width - start) * t, opacity + (alpha - opacity) * t)
-                if t >= 1:
-                    anim.removeAllUpdateListeners()
-                    self.motion = None
-            except Exception:
-                # A host can detach between frames. Rebind on the next sample.
-                self.motion = self.ball_mode = None
-                self.monitor.observation_error = True
-
+        reversing = self.motion is not None
+        self._stop_motion()
+        hidden = mode == "hidden"
+        self.ball_mode = mode
+        if not hidden:
+            self.ball.setVisibility(0)
+        joining = self.owner is not None and not self.ball_alpha and self.owner.ball_alpha > 0
+        if joining or (not reversing and self.ball_width == (152 if wide else 44)
+                       and self.ball_alpha == (0.0 if hidden else 1.0)):
+            self._settle_ball()
+            return
         try:
-            animator = jclass("android.animation.ValueAnimator")
-            if not animator.areAnimatorsEnabled():
-                self._ball_frame(width, alpha)
+            if not jclass("android.animation.ValueAnimator").areAnimatorsEnabled():
+                self._settle_ball()
                 return
-            self.motion = animator.ofInt(0, 100)
-            self.motion.setDuration(jlong(280 if width > start else 220))
-            self.motion.setInterpolator(jclass("android.view.animation.DecelerateInterpolator")())
-            self.motion.addUpdateListener(BallUpdate(step))
-            self.motion.start()
+            travel = float(self._dp(152) - self._dp(44)) * (-1 if self.left else 1)
+            if wide and self.ball_width == 44:
+                self._resize_ball(152)
+                self.surface.setTranslationX(travel)
+                self.readout.setTranslationX(-travel)
+            target = 0.0 if wide or self.ball_width == 44 else travel
+            # Keep the text aligned to the window as the reveal moves over it.
+            # Only the start/end touch bounds change. No Python frame listener.
+            self.motion = BallEnd(self)
+            self.ball.setClickable(False)
+            duration = jlong(280 if wide else 220)
+            easing = jclass("android.view.animation.DecelerateInterpolator")()
+            def animate(view):
+                return view.animate().setDuration(duration).setInterpolator(easing)
+            animate(self.ball).alpha(0.0 if hidden else 1.0).start()
+            animate(self.readout).translationX(-target).alpha(1.0 if wide else 0.0).start()
+            animate(self.surface).translationX(target).withEndAction(self.motion).start()
         except Exception:
             self._stop_motion()
-            self._ball_frame(width, alpha)
+            self._settle_ball()
 
     def _show_ball(self, now):
         if self.drag is not None:
@@ -1499,7 +1542,9 @@ class FloatingMonitor:
             arrow = "↑ " if up else "↓ "
             self._set_text(self.readout, prefix + arrow + size_text(max(rates)) + "/s")
             description += " " + prefix + speed_label(rates)
-        self.ball.setContentDescription(description)
+        if description != self.ball_description:
+            self.ball.setContentDescription(description)
+            self.ball_description = description
 
     def _button(self, parent, label, callback):
         view = self._text(13, self.colors[3], True)
