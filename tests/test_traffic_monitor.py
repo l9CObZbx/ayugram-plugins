@@ -297,6 +297,42 @@ class TrafficMonitorTests(unittest.TestCase):
             traffic.Monitor.window_changed(monitor, None)
         self.assertEqual(seen, [(monitor.redraw, ms) for ms in (16,120,320)])
 
+    def test_glass_uses_page_source_once_and_releases_on_video(self):
+        from unittest.mock import Mock
+        ui = traffic.FloatingMonitor(self.monitor)
+        ui.density, ui.host, ui.frost = 2, Mock(), Mock()
+        self.monitor.activity = Mock()
+        decor = self.monitor.activity.getWindow().getDecorView()
+        ui.host.equals.side_effect = lambda v: v is decor
+        page, engine, factory = Mock(), Mock(), Mock()
+        page.equals.side_effect = lambda v: v is page
+        page.getClass().getName.return_value = "org.telegram.ui.ChatActivity"
+        factory.getSource().getClass().getName.return_value = "org.telegram.utils.glass.source.GlassSourceRenderNode"
+        def lookup(owner, name):
+            return Obj(get=lambda target: {"engine": engine, "glassBackgroundDrawableFactoryFrosted": factory}[name])
+        with patch.object(traffic, "jclass", return_value=Obj(getLastFragment=lambda: page)), patch.object(
+                traffic, "field", side_effect=lookup):
+            ui._sync_glass()
+            ui._sync_glass()
+            engine.registerDrawable.assert_called_once_with(ui.frost, factory.create.return_value)
+            ui.host.equals.return_value = False
+            ui.host.equals.side_effect = None
+            ui._sync_glass()
+            engine.unregisterDrawable.assert_called_once_with(factory.create.return_value)
+            ui.frost.setBackground.assert_called_with(None)
+            self.assertIsNone(ui.glass)
+
+    def test_translucent_tint_without_native_blur(self):
+        from unittest.mock import Mock
+        ui = traffic.FloatingMonitor(self.monitor)
+        ui.density, ui.tint, ui._background = 1, Mock(), Mock()
+        with patch.object(traffic, "jclass", side_effect=LookupError):
+            for mode in ("idle", "live", "peak"):
+                ui._style_ball(mode)
+                alpha = (ui._background.call_args.args[0] >> 24) & 255
+                self.assertTrue(0 < alpha < 255)
+                ui.tint.setBackground.assert_called_with(ui._background.return_value)
+
     def test_ball_reverses_mid_fade_without_jumping_or_hiding(self):
         from unittest.mock import Mock
         ui = traffic.FloatingMonitor(self.monitor)
@@ -644,13 +680,13 @@ class TrafficMonitorTests(unittest.TestCase):
             overlay.sample(2, snapshot)
             monitor.redraw()
             original = decor.children[0]
-            self.assertEqual(overlay.glyph.text, "↓")
-            self.assertEqual(overlay.readout.text, "256 KiB/s")
+            self.assertEqual(len(overlay.glyph.children), 5)
+            self.assertEqual(overlay.readout.text, "↓ 256 KiB/s")
             self.assertEqual(original.layoutParams.width, 152)
             overlay.sample(2.5, ((262144, 524288), [row], []))
             overlay.update(activity, 2.5, snapshot)
-            self.assertEqual(overlay.glyph.text, "↑")
-            self.assertEqual(overlay.readout.text, "512 KiB/s")
+            self.assertEqual(len(overlay.glyph.children), 5)
+            self.assertEqual(overlay.readout.text, "↑ 512 KiB/s")
             self.assertEqual(original.layoutParams.width, 152)
             overlay.sample(3, ((0, 0), [row], []))
             overlay.update(activity, 3, snapshot)
@@ -661,6 +697,9 @@ class TrafficMonitorTests(unittest.TestCase):
             overlay.update(activity, 8.5, snapshot)
             self.assertEqual(original.layoutParams.width, 44)
             self.assertEqual(original.alpha, 1.0)
+            self.assertEqual(len(overlay.glyph.children), 5)
+            self.assertLess(overlay.glyph.children[1].rotation, 0)
+            self.assertGreater(overlay.glyph.children[2].rotation, 0)
             self.assertEqual(overlay.readout.alpha, 0.0)
             monitor.quiet = True
             overlay.sample(9, snapshot)

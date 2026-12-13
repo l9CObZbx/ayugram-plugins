@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Traffic Monitor 0.2.7 — Android test preview / 安卓测试预览
+
+- Keep the heartbeat visible with native line segments and move the direction arrow beside the speed. Use a translucent tint with native frost on supported chats and dialog lists.
+- 悬浮球改用原生线段绘制心跳，移除旧的双向箭头。方向移到网速旁。底色改为半透明渐变，兼容的聊天页和会话列表叠加原生磨砂效果。
+
 ## Traffic Monitor 0.2.6 — Android test preview / 安卓测试预览
 
 - The blue waveform expands inward to show the faster direction, then contracts after the six-second peak. Turn off Hide when idle to keep the waveform visible.

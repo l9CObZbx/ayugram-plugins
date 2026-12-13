@@ -2,6 +2,7 @@
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 import re
+from math import atan2, degrees, hypot
 from threading import RLock
 from time import monotonic, strftime
 
@@ -13,7 +14,7 @@ from ui.settings import Switch, Text
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
 __description__ = "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress."
-__version__ = "0.2.6"
+__version__ = "0.2.7"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -902,7 +903,7 @@ class FloatingMonitor:
         self.zh = language()
         self.host = None
         self.ball = self.panel = None
-        self.motion = self.wave = None
+        self.motion = self.glass = self.glass_page = None
         self.open = self.show_spikes = False
         self.dialog = self.drag = None
         self.left, self.height_fraction = False, 0.5
@@ -943,7 +944,8 @@ class FloatingMonitor:
         if self.ball is not None and self.ball.getParent() is not None:
             self.ball.getParent().removeView(self.ball)
         self._stop_motion()
-        self.pill = self.readout = self.glyph = self.wave = None
+        self._release_glass()
+        self.pill = self.readout = self.glyph = self.frost = self.tint = None
         self.host = self.ball = self.context = None
         self.expanded = None
 
@@ -1005,6 +1007,7 @@ class FloatingMonitor:
                 self.ball.setTranslationX(0.0)
                 self.ball.setTranslationY(0.0)
             self.drag = None
+            self._release_glass()
             self.host = host
             self.context = host.getContext()
             self.density = float(self.context.getResources().getDisplayMetrics().density)
@@ -1106,6 +1109,10 @@ class FloatingMonitor:
         params.leftMargin = params.rightMargin = self._dp(4)
         params.topMargin = params.bottomMargin = self._dp(4)
         self.ball.addView(self.pill, params)
+        self.pill.setBackground(self._background(0x12000000, 18))
+        self.frost, self.tint = frame(self.context), frame(self.context)
+        self.pill.addView(self.frost)
+        self.pill.addView(self.tint)
         self.pill.setElevation(float(self._dp(3)))
         self.pill.setClipToOutline(True)
         self.pill.setImportantForAccessibility(4)  # Root announces both rates.
@@ -1117,9 +1124,7 @@ class FloatingMonitor:
             self.readout.setAutoSizeTextTypeUniformWithConfiguration(10, 13, 1, 2)
         except Exception:
             pass
-        self.glyph = self._text(19, -1, True)
-        self.glyph.setGravity(17)
-        self.glyph.setIncludeFontPadding(False)
+        self.glyph = self._heartbeat(frame)
         self.pill.addView(self.readout)
         self.pill.addView(self.glyph)
         self.ball.setOnClickListener(OnClickListener(lambda _: self._toggle_panel(True)))
@@ -1142,39 +1147,83 @@ class FloatingMonitor:
         self.readout.setLayoutParams(label)
         self.ball_side = self.left
 
-    def _style_ball(self, mode):
-        fill, border, ink = {
-            "idle": (0x22374B, 0x6E9EBF, 0x95D6FF),
-            "live": (0x134770, 0x6DC2FF, 0xC2EBFF),
-            "peak": (0x25364A, 0x607F99, 0xB3D7F5),
-        }[mode]
-        shape = self._background(fill - 0x1000000, 18)
-        shape.setStroke(max(1, self._dp(1)), border - 0x1000000)
-        self.pill.setBackground(shape)
-        self.glyph.setTextColor(ink - 0x1000000)
-        self.glyph.setText("")
-        self.glyph.setBackground(None)
-        if mode == "idle":
+    def _heartbeat(self, frame):
+        # Same five segments as the preview, independent of fonts and bitmap APIs.
+        icon = frame(self.context)
+        layout = jclass("android.widget.FrameLayout$LayoutParams")
+        points = [(9, 19), (13.5, 19), (15.75, 11), (20.25, 25), (22.5, 17), (27, 17)]
+        for (x, y), (u, v) in zip(points, points[1:]):
+            line = frame(self.context)
+            line.setBackground(self._background(0xBCEDFF - 0x1000000, 1))
+            line.setRotation(float(degrees(atan2(v - y, u - x))))
+            line.setTranslationX(float(((u + x) / 2 - 18) * self.density))
+            line.setTranslationY(float(((v + y) / 2 - 18) * self.density))
+            icon.addView(line, layout(self._dp(hypot(u - x, v - y) + 2), self._dp(2), 17))
+        return icon
+
+    def _release_glass(self):
+        if self.glass is not None:
+            engine, drawable = self.glass
+            self.glass = None
+            self.frost.setBackground(None)
             try:
-                # Draw once per density, independent of font and emoji support.
-                if self.wave is None:
-                    side = self._dp(36)
-                    bitmap = jclass("android.graphics.Bitmap").createBitmap(
-                        side, side, jclass("android.graphics.Bitmap$Config").ARGB_8888)
-                    canvas = jclass("android.graphics.Canvas")(bitmap)
-                    canvas.scale(side / 36.0, side / 36.0)
-                    paint = jclass("android.graphics.Paint")(1)
-                    paint.setColor(ink - 0x1000000)
-                    paint.setStrokeWidth(1.9)
-                    paint.setStrokeCap(jclass("android.graphics.Paint$Cap").ROUND)
-                    points = [(10,19), (14,19), (16,12), (20,24), (22,17), (26,17)]
-                    for (x, y), (u, v) in zip(points, points[1:]):
-                        canvas.drawLine(float(x), float(y), float(u), float(v), paint)
-                    self.wave = bitmap
-                self.glyph.setBackground(jclass("android.graphics.drawable.BitmapDrawable")(
-                    self.context.getResources(), self.wave))
+                engine.unregisterDrawable(drawable)
             except Exception:
-                self.glyph.setText("↕")
+                pass
+        self.glass_page = None
+
+    def _sync_glass(self):
+        # Only borrow the visible fragment's own frosted source. Never capture
+        # the window or put the chat behind a video, passcode screen or dialog.
+        try:
+            page = jclass(LAUNCH).getLastFragment()
+            if (page is None or not self.host.equals(self.monitor.activity.getWindow().getDecorView())
+                    or not page.getFragmentView().isShown()
+                    or not page.getFragmentView().getRootView().equals(self.host)):
+                self._release_glass()
+                return
+            if self.glass_page is not None and self.glass_page.equals(page):
+                return
+            self._release_glass()
+            owner = str(page.getClass().getName())
+            member = {
+                "org.telegram.ui.ChatActivity": "glassBackgroundDrawableFactoryFrosted",
+                "org.telegram.ui.DialogsActivity": "iBlur3FactoryBlur",
+            }.get(owner)
+            if member is None:
+                return
+            factory = field(owner, member).get(page)
+            engine = field("org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory",
+                           "engine").get(factory)
+            if engine is None or not str(factory.getSource().getClass().getName()).endswith(".GlassSourceRenderNode"):
+                return
+            # Register explicitly so a persistent overlay can unregister on page changes.
+            drawable = factory.create()
+            drawable.setPadding(0)
+            drawable.setRadius(float(self._dp(18)))
+            engine.registerDrawable(self.frost, drawable)
+            self.glass = (engine, drawable)
+            self.frost.setBackground(drawable)
+            self.glass_page = page
+            engine.invalidate()
+        except Exception:
+            self._release_glass()
+
+    def _style_ball(self, mode):
+        # Transparent highlight over a dark tint, with a clear rim on dark themes.
+        top, bottom, border = {
+            "idle": (0x99395873, 0xC018283C, 0xB4B5DDFA),
+            "live": (0xAB29608B, 0xCE102D4B, 0xC6BCE8FF),
+            "peak": (0xA33A506A, 0xC71D2A40, 0xA2B0CDE4),
+        }[mode]
+        shape = self._background(bottom - 0x100000000, 18)
+        try:
+            shape.setOrientation(jclass("android.graphics.drawable.GradientDrawable$Orientation").TL_BR)
+            shape.setColors([top - 0x100000000, bottom - 0x100000000])
+        except Exception:
+            pass
+        shape.setStroke(max(1, self._dp(0.75)), border - 0x100000000)
+        self.tint.setBackground(shape)
 
     def _ball_frame(self, width, alpha):
         self.ball_width, self.ball_alpha = width, alpha
@@ -1185,6 +1234,7 @@ class FloatingMonitor:
         self.readout.setAlpha(float(clamp((width - 98) / 54, 0, 1)))
         self.ball.setAlpha(float(alpha))
         if alpha == 0 and self.ball_mode == "hidden":
+            self._release_glass()
             self.ball.setVisibility(8)
 
     def _stop_motion(self):
@@ -1254,13 +1304,14 @@ class FloatingMonitor:
         if mode == "hidden":
             return
         self.ball.setVisibility(0)
+        self._sync_glass()
         description = self.t("打开流量面板", "Open traffic monitor")
         if recent:
             rates = self.rates if mode == "live" else self.peak
             up = rates[1] > rates[0]
             prefix = self.t("峰值 ", "Peak ") if mode == "peak" else ""
-            self._set_text(self.glyph, "↑" if up else "↓")
-            self._set_text(self.readout, prefix + size_text(max(rates)) + "/s")
+            arrow = "↑ " if up else "↓ "
+            self._set_text(self.readout, prefix + arrow + size_text(max(rates)) + "/s")
             description += " " + prefix + speed_label(rates)
         self.ball.setContentDescription(description)
 
@@ -1398,6 +1449,7 @@ class FloatingMonitor:
         if self.ball is not None:
             self._stop_motion()
             self.ball_mode = None
+            self._release_glass()
             self.ball.setVisibility(8)
         if self.dialog is None:
             for native in (True, False):
