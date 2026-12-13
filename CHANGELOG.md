@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Unreleased / 未发布
+
+- Removed Stream Saver from the repository and subscription catalog. Uninstall any existing copy in AyuGram.
+- 已从仓库和订阅目录移除「全屏播放省流」。已安装的版本请在 AyuGram 中手动卸载。
+
 ## Stream Saver 0.3.4 / Traffic Monitor 0.2.15 — Android test preview / 安卓测试预览
 
 - Retain verified streams across presentation changes. Gate new requests on pause and playback progress, including empty reader queues. Report available quality tiers.

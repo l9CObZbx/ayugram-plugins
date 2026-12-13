@@ -99,17 +99,3 @@ selection shows an excluded count. An empty selection shows one short hint.
 ## Cache First / 缓存优先播放
 
 See the [compatibility notes and offline Android test](cache-first-playback.md).
-
-## Stream Saver 0.3.0 / 全屏播放省流
-
-- Use Wi-Fi for the [device matrix](stream-saver.md). Check a cached lower tier, two encodings at the same height, one direct source, manual changes and Auto. Refresh stats after exit. Compare per-file bytes, not recent peak.
-- 使用 Wi-Fi 做[真机核对](stream-saver.md)，覆盖低档已缓存、同高度多个编码、单文件、手动切档和自动选档。退出后刷新统计，查看各文件实收增量。
-
-- On Wi-Fi, switch from cached medium to uncached high quality, close to chat and home. Check per-file received bytes after outstanding requests settle. Repeat with each switch independently off, each boost level and 5/10/20/30 s targets. Reopen the viewer each time. A stop request counter alone does not prove cancellation.
-- 用 Wi-Fi 从已缓存的中画质切到未缓存的高清，退回频道和首页，检查在途请求结束后该文件接收量是否停止增长。分别关闭两个开关，切换加速档和目标秒数，每次重新打开视频。请求停止次数仅代表发出请求。
-
-
-- On Wi-Fi, disable auto-download and use an ordinary uncached long MP4. Observe received bytes during play, pause for 30 seconds, seek beyond the buffer, resume and exit. Reopen settings to inspect stream matches and holds. Repeat with a comparable uncached clip and the plugin off. The player's own buffer and already issued requests still count.
-- Start an explicit download before playback, then try starting one during playback. Check that it continues after closing the viewer. Repeat with batch caching and an unrelated concurrent transfer. Test switching quality, PiP, local playback and disabling the plugin during a hold.
-- 在 Wi-Fi 下关闭自动下载，用未缓存的长视频测试播放、暂停 30 秒、快进、继续和退出。观察实际接收量，重新打开插件设置查看匹配与暂缓次数。关闭插件后用同画质、相近码率的另一条未缓存视频对照。
-- 分别在播放前、播放中发起手动下载或批量缓存，退出播放器后检查下载能否继续。另测并行下载、切换画质、画中画、本地视频以及暂缓期间停用插件。
