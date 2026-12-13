@@ -293,11 +293,12 @@ class TrafficMonitorTests(unittest.TestCase):
     def test_window_transition_redraw_does_not_resample(self):
         from unittest.mock import Mock
         seen = []
-        monitor = Obj(activity=object(), floating=True, overlay=Obj(open=False), redraw=Mock())
+        monitor = Obj(activity=object(), floating=True, overlay=Obj(open=False, _hand_back=Mock()), redraw=Mock())
         with patch.object(traffic, "run_on_ui_thread", side_effect=lambda fn, delay: seen.append((fn, delay))):
-            traffic.Monitor.window_changed(monitor, True)
+            traffic.Monitor.window_changed(monitor, True, "viewer")
             monitor.redraw.assert_called_once_with()
-            traffic.Monitor.window_changed(monitor, False)
+            traffic.Monitor.window_changed(monitor, False, "viewer")
+            monitor.overlay._hand_back.assert_called_once_with("viewer")
         self.assertEqual(seen, [(monitor.redraw, 1)])
 
     def test_screen_anchor_and_fullscreen_drag_use_decor_coordinates(self):
@@ -338,6 +339,28 @@ class TrafficMonitorTests(unittest.TestCase):
         self.assertEqual(main.height_fraction, mirror.height_fraction)
         self.assertEqual(main.ball.setLayoutParams.call_args.args[0].topMargin, y + 90 - 72)
         self.assertEqual(mirror.ball.layout.call_args.args[:2], (22, y + 90))
+
+    def test_handoff_waits_for_layout_and_never_reveals_locked_or_hidden_ball(self):
+        from unittest.mock import Mock
+        main = traffic.FloatingMonitor(self.monitor)
+        other = main.mirror = traffic.FloatingMonitor(self.monitor, main)
+        self.monitor.floating = True
+        main.ball, other.ball, other.host = Mock(), Mock(), Mock()
+        main.ball_mode = other.ball_mode = "idle"
+        other.manual_layout = True
+        other._take_over()
+        main.ball.setVisibility.assert_not_called()
+        other.last_rect = (10, 12, 54, 56)
+        other._take_over()
+        main.ball.setVisibility.assert_called_once_with(4)
+        with patch.object(traffic, "jclass", return_value=Obj(isWaitingForPasscodeEnter=False, appLocked=True)):
+            main._hand_back(other.host)
+        main.ball.setVisibility.assert_called_once_with(4)
+        other._take_over()
+        main.ball_mode = "hidden"
+        main._hand_back(other.host)
+        self.assertFalse(main.covered)
+        main.ball.setVisibility.assert_called_with(4)
 
     def test_glass_uses_page_source_once_and_releases_on_video(self):
         from unittest.mock import Mock
@@ -746,15 +769,26 @@ class TrafficMonitorTests(unittest.TestCase):
             monitor.quiet = True
             overlay.sample(9, snapshot)
 
+            from unittest.mock import Mock
+            engine, tint = Mock(), object()
+            overlay.glass = (engine, tint)
             viewer.visible = True
             monitor.redraw()
+            engine.unregisterDrawable.assert_not_called()
             self.assertEqual(decor.children, [original])
             second = viewer_frame.children[0]
             self.assertIsNot(second, original)
+            self.assertEqual((original.visibility, second.visibility), (4, 0))
             self.assertEqual(original.layoutParams.topMargin, second.layoutParams.topMargin)
             self.assertEqual(overlay.readout.text, overlay.mirror.readout.text)
             monitor.redraw()
             self.assertEqual(viewer_frame.children, [second])
+            self.assertEqual((original.visibility, second.visibility), (4, 0))
+            overlay._hand_back(decor)
+            self.assertEqual((original.visibility, second.visibility), (4, 0))
+            overlay._hand_back(viewer_frame)
+            engine.unregisterDrawable.assert_not_called()
+            self.assertEqual((original.visibility, second.visibility), (0, 4))
             viewer.visible = False
             monitor.redraw()
             self.assertEqual(decor.children, [original])
@@ -762,6 +796,7 @@ class TrafficMonitorTests(unittest.TestCase):
             viewer.visible = True
             monitor.redraw()
             self.assertIs(viewer_frame.children[0], second)
+            self.assertEqual((original.visibility, second.visibility), (4, 0))
             second.onClickListener(None)
             self.assertEqual(second.visibility, 8)
             self.assertTrue(overlay.dialog.cancelable)
@@ -826,9 +861,9 @@ class TrafficMonitorTests(unittest.TestCase):
             overlay.dialog.dismiss()
             self.assertFalse(overlay.open)
             self.assertIsNone(overlay.dialog)
-            self.assertEqual(overlay.ball.visibility, 0)
+            self.assertEqual((original.visibility, second.visibility), (4, 0))
             del classes["org.telegram.ui.ActionBar.BottomSheet"]
-            overlay.ball.onClickListener(None)
+            second.onClickListener(None)
             dialog = overlay.dialog
             self.assertEqual(dialog.gravity, 81)
             config.appLocked = True

@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Traffic Monitor 0.2.9 — Android test preview / 安卓测试预览
+
+- Hide the underlying bubble during full-screen viewing. Keep its frost registered and restore visibility during viewer detach to reduce tint flashes.
+- 全屏查看图片或视频时隐藏下层悬浮球，保留主页面磨砂层。退出时直接交接显示，减少半透明底色叠加造成的闪烁。
+
 ## Traffic Monitor 0.2.8 — Android test preview / 安卓测试预览
 
 - Keep the main bubble mounted while a reusable viewer bubble shares its screen position, drag settings and traffic sample. Use the viewer root when available to avoid the photo fade.

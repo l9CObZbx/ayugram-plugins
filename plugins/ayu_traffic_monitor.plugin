@@ -14,7 +14,7 @@ from ui.settings import Switch, Text
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
 __description__ = "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress."
-__version__ = "0.2.8"
+__version__ = "0.2.9"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -902,6 +902,7 @@ class FloatingMonitor:
         self.owner, self.mirror, self.spare = owner, None, None
         self.panel_host = None
         self.screen_pos = self.last_rect = None
+        self.covered = False
         self.manual_layout = owner is not None and getattr(monitor, "viewer_layout", False)
         self.monitor = monitor
         self.zh = language()
@@ -1011,7 +1012,36 @@ class FloatingMonitor:
         self.context = host.getContext()
         self.density = float(self.context.getResources().getDisplayMetrics().density)
 
+    def _take_over(self):
+        # INVISIBLE keeps the decor bubble measured and its frost registered.
+        # A transparent viewer must never draw two tints at the same location.
+        main = self.owner
+        if (main is None or main.mirror is not self or main.covered or main.open
+                or self.ball is None or self.ball_mode in (None, "hidden")
+                or (self.manual_layout and self.last_rect is None)):
+            return
+        main.covered = True
+        if main.ball is not None:
+            main.ball.setVisibility(4)
+
+    def _hand_back(self, host):
+        # Called during window detach. Only switch visibility here. Reparenting
+        # during Android's child traversal must wait until after dispatch.
+        other = self.mirror
+        if not self.covered or other is None or not other.host.equals(host):
+            return
+        if other.ball is not None:
+            other.ball.setVisibility(4)
+        self.covered = False
+        if (self.open or not self.monitor.floating or self.ball is None
+                or self.ball_mode in (None, "hidden")):
+            return
+        config = jclass(M + "SharedConfig")
+        if not config.isWaitingForPasscodeEnter and not config.appLocked:
+            self.ball.setVisibility(0)
+
     def _park_viewer(self):
+        self.covered = False
         other = self.mirror
         if other is None:
             return
@@ -1063,6 +1093,7 @@ class FloatingMonitor:
                 other.left, other.height_fraction = self.left, self.height_fraction
                 other._show_ball(now)
                 other._layout_viewer()
+                other._take_over()
 
     def _hide_ball(self):
         if self.ball is not None:
@@ -1363,7 +1394,7 @@ class FloatingMonitor:
         alpha = 0.0 if mode == "hidden" else 1.0
         self.ball_mode = mode
         if mode != "hidden":
-            self.ball.setVisibility(0)
+            self.ball.setVisibility(4 if self.covered else 0)
         joining = self.owner is not None and opacity == 0 and self.owner.ball_alpha > 0
         if joining or (start, opacity) == (width, alpha):
             self._ball_frame(width, alpha)
@@ -1417,12 +1448,9 @@ class FloatingMonitor:
             self._animate_ball(mode)
         if mode == "hidden":
             return
-        self.ball.setVisibility(0)
-        if self.owner is None:
-            if self.host.equals(self.panel_host):
-                self._sync_glass()
-            else:
-                self._release_glass()
+        self.ball.setVisibility(4 if self.covered else 0)
+        if self.owner is None and self.host.equals(self.panel_host):
+            self._sync_glass()
         description = self.t("打开流量面板", "Open traffic monitor")
         if recent:
             rates = self.rates if mode == "live" else self.peak
@@ -1894,7 +1922,7 @@ class Monitor:
         for name in ("onAttachedToWindow", "onDetachedFromWindow"):
             try:
                 self.install(root, name, (), "void",
-                             lambda p, attach=name == "onAttachedToWindow": self.window_changed(attach),
+                             lambda p, attach=name == "onAttachedToWindow": self.window_changed(attach, p.thisObject),
                              after=True)
             except Exception:
                 pass  # the 1 s sample still checks the host
@@ -1904,14 +1932,18 @@ class Monitor:
         other = self.overlay.mirror
         if other is not None and other.host.equals(param.thisObject):
             other._layout_viewer()
+            other._take_over()
 
-    def window_changed(self, attached):
+    def window_changed(self, attached, host):
         if self.activity is not None and (self.overlay.open or self.floating):
             if attached:
                 self.redraw()
             else:
-                # Wait for dispatchDetachedFromWindow to clear the attach info.
-                run_on_ui_thread(self.redraw, 1)
+                try:
+                    self.overlay._hand_back(host)
+                finally:
+                    # Wait for dispatchDetachedFromWindow to clear the attach info.
+                    run_on_ui_thread(self.redraw, 1)
 
     def bootstrap(self):
         if not self.active:
