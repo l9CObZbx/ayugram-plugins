@@ -291,11 +291,53 @@ class TrafficMonitorTests(unittest.TestCase):
         self.assertEqual(ui.peak, (0, 0))
 
     def test_window_transition_redraw_does_not_resample(self):
+        from unittest.mock import Mock
         seen = []
-        monitor = Obj(activity=object(), floating=True, overlay=Obj(open=False), redraw=object())
+        monitor = Obj(activity=object(), floating=True, overlay=Obj(open=False), redraw=Mock())
         with patch.object(traffic, "run_on_ui_thread", side_effect=lambda fn, delay: seen.append((fn, delay))):
-            traffic.Monitor.window_changed(monitor, None)
-        self.assertEqual(seen, [(monitor.redraw, ms) for ms in (16,120,320)])
+            traffic.Monitor.window_changed(monitor, True)
+            monitor.redraw.assert_called_once_with()
+            traffic.Monitor.window_changed(monitor, False)
+        self.assertEqual(seen, [(monitor.redraw, 1)])
+
+    def test_screen_anchor_and_fullscreen_drag_use_decor_coordinates(self):
+        params = patch.object(traffic, "jclass", return_value=lambda w,h,g: Obj(width=w, height=h, gravity=g))
+        params.start()
+        self.addCleanup(params.stop)
+        from unittest.mock import Mock
+        self.monitor.viewer_layout = True
+        self.monitor.plugin = Mock()
+        self.monitor.plugin.get_setting.side_effect = lambda k,d: d
+        main = traffic.FloatingMonitor(self.monitor)
+        mirror = main.mirror = traffic.FloatingMonitor(self.monitor, main)
+        for ui, width, height in ((main, 400, 800), (mirror, 450, 1020)):
+            ui.density, ui.host, ui.ball = 1, Mock(), Mock()
+            ui.host.getWidth.return_value, ui.host.getHeight.return_value = width, height
+            ui.ball_mode, ui.ball_width = "idle", 44
+            ui.ball.getWidth.return_value = 44
+            ui.ball.getLayoutParams.return_value = Obj(topMargin=0, gravity=0)
+            ui._align_ball = Mock()
+        main.host.getPaddingTop.return_value = 12
+        main.host.getPaddingLeft.return_value = 0
+        main.host.getPaddingRight.return_value = 0
+        mirror._screen_origin = lambda host: (18, 70) if host is main.host else (4, 10)
+        main._dock()
+        mirror._layout_viewer()
+        x, y, right, bottom = mirror.ball.layout.call_args.args
+        self.assertEqual(x + 4, 18 + 400 - 44 - 8)
+        self.assertEqual(y + 10, 82 + main.ball.setLayoutParams.call_args.args[0].topMargin)
+        self.assertEqual((right - x, bottom - y), (44, 44))
+        mirror.ball.isLayoutRequested.return_value = False
+        mirror._layout_viewer()
+        mirror.ball.measure.assert_called_once()
+        mirror.ball.getLeft.return_value, mirror.ball.getTop.return_value = x, y
+        for action, dx, dy in [(0,0,0), (2,-310,90), (1,-310,90)]:
+            mirror._move(mirror.ball, Obj(getActionMasked=lambda: action, getRawX=lambda: x+dx,
+                                          getRawY=lambda: y+dy))
+        self.assertTrue(main.left)
+        self.assertEqual(main.height_fraction, mirror.height_fraction)
+        self.assertEqual(main.ball.setLayoutParams.call_args.args[0].topMargin, y + 90 - 72)
+        self.assertEqual(mirror.ball.layout.call_args.args[:2], (22, y + 90))
 
     def test_glass_uses_page_source_once_and_releases_on_video(self):
         from unittest.mock import Mock
@@ -585,7 +627,7 @@ class TrafficMonitorTests(unittest.TestCase):
             self.assertFalse(traffic.local_cover(info, image))
             image.setImage.assert_called_once_with("/cache/cover.jpg", "52_52", None)
 
-    def test_ball_moves_to_fullscreen_panel_shows_details_and_lock_detaches_it(self):
+    def test_dual_balls_share_panel_and_lock_detaches_both(self):
         class View:
             def __init__(self, context):
                 self.context = context
@@ -706,9 +748,22 @@ class TrafficMonitorTests(unittest.TestCase):
 
             viewer.visible = True
             monitor.redraw()
-            self.assertEqual(decor.children, [])
-            self.assertIs(viewer_frame.children[0], original)
-            viewer_frame.children[0].onClickListener(None)
+            self.assertEqual(decor.children, [original])
+            second = viewer_frame.children[0]
+            self.assertIsNot(second, original)
+            self.assertEqual(original.layoutParams.topMargin, second.layoutParams.topMargin)
+            self.assertEqual(overlay.readout.text, overlay.mirror.readout.text)
+            monitor.redraw()
+            self.assertEqual(viewer_frame.children, [second])
+            viewer.visible = False
+            monitor.redraw()
+            self.assertEqual(decor.children, [original])
+            self.assertEqual(viewer_frame.children, [])
+            viewer.visible = True
+            monitor.redraw()
+            self.assertIs(viewer_frame.children[0], second)
+            second.onClickListener(None)
+            self.assertEqual(second.visibility, 8)
             self.assertTrue(overlay.dialog.cancelable)
             self.assertTrue(overlay.dialog.canceledOnTouchOutside)
             self.assertTrue(overlay.dialog.canDismissWithSwipe)
@@ -779,6 +834,7 @@ class TrafficMonitorTests(unittest.TestCase):
             config.appLocked = True
             monitor.redraw()
             self.assertEqual(viewer_frame.children, [])
+            self.assertEqual(decor.children, [])
             self.assertFalse(dialog.showing)
 
 

@@ -14,7 +14,7 @@ from ui.settings import Switch, Text
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
 __description__ = "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress."
-__version__ = "0.2.7"
+__version__ = "0.2.8"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -898,7 +898,11 @@ class BallUpdate(dynamic_proxy(jclass("android.animation.ValueAnimator$AnimatorU
 
 
 class FloatingMonitor:
-    def __init__(self, monitor):
+    def __init__(self, monitor, owner=None):
+        self.owner, self.mirror, self.spare = owner, None, None
+        self.panel_host = None
+        self.screen_pos = self.last_rect = None
+        self.manual_layout = owner is not None and getattr(monitor, "viewer_layout", False)
         self.monitor = monitor
         self.zh = language()
         self.host = None
@@ -938,6 +942,11 @@ class FloatingMonitor:
             self.peak = tuple(map(max, self.peak, rates))
 
     def detach(self):
+        self._park_viewer()
+        if self.spare is not None:
+            self.spare.detach()
+            self.spare = None
+        self.panel_host = None
         self.open = False
         self.drag = None
         self._dismiss()
@@ -968,56 +977,99 @@ class FloatingMonitor:
             self._dismiss()
             self.monitor.redraw()
 
-    def _host(self, activity):
+    def _viewer_host(self):
         self.message = None
-        config = jclass(M + "SharedConfig")
-        if config.isWaitingForPasscodeEnter or config.appLocked:
-            return None
-        viewer_class = jclass(VIEWER)
         try:
-            if viewer_class.hasInstance():
-                viewer = viewer_class.getInstance()
-                if viewer.isVisible():
-                    if not hasattr(self, "viewer_container"):
-                        self.viewer_container = field(VIEWER, "containerView")
-                    container = self.viewer_container.get(viewer)
-                    if container is not None and container.isAttachedToWindow():
-                        try:
-                            msg = viewer.getCurrentMessageObject()
-                            if msg is not None:
-                                self.message = message_tag(msg)
-                        except AttributeError:
-                            pass
-                        return container
+            cls = jclass(VIEWER)
+            if not cls.hasInstance():
+                return None
+            viewer = cls.getInstance()
+            # The root remains attached through the exit animation even when
+            # isVisible() has already changed. Its content fades independently.
+            root = getattr(self.monitor, "viewer_layout", False)
+            if not root and not viewer.isVisible():
+                return None
+            if not hasattr(self, "viewer_container"):
+                self.viewer_container = field(VIEWER, "windowView" if root else "containerView")
+            host = self.viewer_container.get(viewer)
+            if host is None or not host.isAttachedToWindow():
+                return None
+            try:
+                msg = viewer.getCurrentMessageObject()
+                if msg is not None:
+                    self.message = message_tag(msg)
+            except AttributeError:
+                pass
+            return host
         except Exception:
             self.monitor.observation_error = True
-        decor = activity.getWindow().getDecorView()
-        return decor if decor.isAttachedToWindow() else None
+            return None
+
+    def _bind(self, host):
+        self.host = host
+        self.last_rect = None
+        self.context = host.getContext()
+        self.density = float(self.context.getResources().getDisplayMetrics().density)
+
+    def _park_viewer(self):
+        other = self.mirror
+        if other is None:
+            return
+        other._stop_motion()
+        other.drag = None
+        if other.ball is not None:
+            other.ball.setTranslationX(0.0)
+            other.ball.setTranslationY(0.0)
+            if other.ball.getParent() is not None:
+                other.ball.getParent().removeView(other.ball)
+            other.ball_mode = None
+            other.ball.setVisibility(8)
+            other.ball_alpha = 0.0
+        other.host = None
+        self.spare, self.mirror = other, None
 
     def update(self, activity, now, snapshot):
         self.current = snapshot
-        host = self._host(activity) if self.open or self.monitor.floating else None
-        if host is None:
+        config = jclass(M + "SharedConfig")
+        decor = activity.getWindow().getDecorView()
+        if (config.isWaitingForPasscodeEnter or config.appLocked or not decor.isAttachedToWindow()
+                or not (self.open or self.monitor.floating)):
             self.detach()
             return
-        if self.host is None or not self.host.equals(host):
-            if self.ball is not None and self.ball.getParent() is not None:
-                self.ball.getParent().removeView(self.ball)
-            if self.drag is not None:
-                self.ball.setTranslationX(0.0)
-                self.ball.setTranslationY(0.0)
-            self.drag = None
-            self._release_glass()
-            self.host = host
-            self.context = host.getContext()
-            self.density = float(self.context.getResources().getDisplayMetrics().density)
+        if self.host is not None and not self.host.equals(decor):
+            self.detach()
+        if self.host is None:
+            self._bind(decor)
             theme = jclass("org.telegram.ui.ActionBar.Theme")
             self.colors = [theme.getColor(getattr(theme, "key_" + key)) for key in (
                 "dialogBackground", "dialogTextBlack", "dialogTextGray2", "dialogButton", "dialogBackgroundGray")]
+        viewer = self._viewer_host()
+        if self.mirror is not None and (viewer is None or not self.mirror.host.equals(viewer)):
+            self._park_viewer()
+        self.panel_host = viewer if viewer is not None else decor
         if self.open:
+            if self.mirror is not None:
+                self.mirror._hide_ball()
             self._show_panel(now)
         elif self.monitor.floating:
             self._show_ball(now)
+            if viewer is not None:
+                if self.mirror is None:
+                    self.mirror = self.spare or FloatingMonitor(self.monitor, self)
+                    self.spare = None
+                    self.mirror._bind(viewer)
+                other = self.mirror
+                other.rates, other.peak, other.last_burst = self.rates, self.peak, self.last_burst
+                other.left, other.height_fraction = self.left, self.height_fraction
+                other._show_ball(now)
+                other._layout_viewer()
+
+    def _hide_ball(self):
+        if self.ball is not None:
+            self._stop_motion()
+            self.ball_mode = None
+            self._release_glass()
+            self.ball.setVisibility(8)
 
     def _dp(self, value):
         return round(self.density * value)
@@ -1036,12 +1088,61 @@ class FloatingMonitor:
             view.setTypeface(view.getTypeface(), 1)
         return view
 
+    def _screen_origin(self, host):
+        # Android writes into int[], not a Python list.
+        from java import jarray, jint
+        if self.screen_pos is None:
+            self.screen_pos = jarray(jint)(2)
+        host.getLocationOnScreen(self.screen_pos)
+        return int(self.screen_pos[0]), int(self.screen_pos[1])
+
+    def _origin_delta(self):
+        if self.owner is None:
+            return 0, 0
+        try:
+            a, b = self._screen_origin(self.owner.host)
+            x, y = self._screen_origin(self.host)
+            # FrameLayout applies the decor padding in addition to margins.
+            main = self.owner.host
+            dx = main.getPaddingLeft() if self.left else -main.getPaddingRight()
+            return a - x + dx, b - y + main.getPaddingTop()
+        except Exception:
+            return 0, 0
+
     def _bounds(self):
+        if self.owner is not None:
+            top, bottom = self.owner._bounds()
+            dy = self._origin_delta()[1]
+            return top + dy, bottom + dy
         top = self._dp(48)
         bottom = max(top, self.host.getHeight() - self._dp(110))
         return top, bottom
 
+    def _layout_viewer(self):
+        # PhotoViewerWindowView lays out just its own three children. Measure
+        # only our fourth child after native layout, outside the fading drawer.
+        if (not self.manual_layout or self.ball is None or (self.ball_mode == "hidden" and self.motion is None)
+                or self.host.getWidth() <= 0 or self.host.getHeight() <= 0):
+            return
+        dx, dy = self._origin_delta()
+        main = self.owner.host
+        top, bottom = self.owner._bounds()
+        w, h = self._dp(self.ball_width), self._dp(44)
+        x = dx + (self._dp(8) if self.left else main.getWidth() - self._dp(8) - w)
+        y = dy + round(top + (bottom - top) * self.height_fraction)
+        x = clamp(x, 0, max(0, self.host.getWidth() - w))
+        y = clamp(y, 0, max(0, self.host.getHeight() - h))
+        rect = x, y, x + w, y + h
+        if rect == self.last_rect and not self.ball.isLayoutRequested():
+            return
+        exact = 0x40000000
+        self.ball.measure(exact | w, exact | h)
+        self.ball.layout(*rect)
+        self.last_rect = rect
+
     def _dock(self):
+        if self.manual_layout and self.ball.getParent() is not None:
+            return
         top, bottom = self._bounds()
         y = round(top + (bottom - top) * self.height_fraction)
         gravity = 48 | (3 if self.left else 5)
@@ -1089,6 +1190,14 @@ class FloatingMonitor:
                     self._dock()
                     if self.ball is not None:
                         self._align_ball()
+                    other = self.owner if self.owner is not None else self.mirror
+                    if other is not None:
+                        other.left, other.height_fraction = self.left, self.height_fraction
+                        if other.ball is not None:
+                            other._dock()
+                            other._align_ball()
+                            other._layout_viewer()
+                    self._layout_viewer()
                     self.monitor.plugin.set_setting("dock_left", self.left)
                     self.monitor.plugin.set_setting("dock_y", round(1000 * self.height_fraction))
                 elif action == 1:
@@ -1096,6 +1205,8 @@ class FloatingMonitor:
         return True
 
     def _toggle_panel(self, visible):
+        if self.owner is not None:
+            return self.owner._toggle_panel(visible)
         self.open = visible
         if not visible:
             self._dismiss()
@@ -1228,7 +1339,9 @@ class FloatingMonitor:
     def _ball_frame(self, width, alpha):
         self.ball_width, self.ball_alpha = width, alpha
         params = self.ball.getLayoutParams()
-        if params.width != self._dp(width):
+        if self.manual_layout:
+            self._layout_viewer()
+        elif params.width != self._dp(width):
             params.width = self._dp(width)
             self.ball.setLayoutParams(params)
         self.readout.setAlpha(float(clamp((width - 98) / 54, 0, 1)))
@@ -1251,7 +1364,8 @@ class FloatingMonitor:
         self.ball_mode = mode
         if mode != "hidden":
             self.ball.setVisibility(0)
-        if (start, opacity) == (width, alpha):
+        joining = self.owner is not None and opacity == 0 and self.owner.ball_alpha > 0
+        if joining or (start, opacity) == (width, alpha):
             self._ball_frame(width, alpha)
             return
 
@@ -1304,7 +1418,11 @@ class FloatingMonitor:
         if mode == "hidden":
             return
         self.ball.setVisibility(0)
-        self._sync_glass()
+        if self.owner is None:
+            if self.host.equals(self.panel_host):
+                self._sync_glass()
+            else:
+                self._release_glass()
         description = self.t("打开流量面板", "Open traffic monitor")
         if recent:
             rates = self.rates if mode == "live" else self.peak
@@ -1392,7 +1510,7 @@ class FloatingMonitor:
         return False
 
     def _size_sheet(self):
-        h = self.host.getHeight() or self._dp(640)
+        h = self.panel_host.getHeight() or self._dp(640)
         target = max(1, min(h - self._dp(44), max(self._dp(320), round(h * 0.62))))
         if self.native_sheet:
             params = self.panel.getLayoutParams()
@@ -1400,7 +1518,7 @@ class FloatingMonitor:
                 params.height = target
                 self.panel.setLayoutParams(params)
         else:
-            width = min(self.host.getWidth() or self._dp(360), self._dp(600))
+            width = min(self.panel_host.getWidth() or self._dp(360), self._dp(600))
             if self.sheet_size != (width, target):
                 self.dialog.getWindow().setLayout(width, target)
                 self.sheet_size = width, target
@@ -1438,7 +1556,7 @@ class FloatingMonitor:
         dialog.setCanceledOnTouchOutside(True)
         dialog.setOnDismissListener(DismissListener(self._closed))
         try:
-            flags = int(self.host.getRootView().getLayoutParams().flags)
+            flags = int(self.panel_host.getRootView().getLayoutParams().flags)
         except Exception:
             flags = 0x2000
         if flags & 0x2000:
@@ -1446,11 +1564,7 @@ class FloatingMonitor:
         dialog.show()
 
     def _show_panel(self, now):
-        if self.ball is not None:
-            self._stop_motion()
-            self.ball_mode = None
-            self._release_glass()
-            self.ball.setVisibility(8)
+        self._hide_ball()
         if self.dialog is None:
             for native in (True, False):
                 try:
@@ -1767,19 +1881,37 @@ class Monitor:
                 self.install(LAUNCH, method, (), "void", lambda p, fn=action: fn(p.thisObject), after=True)
             except Exception:
                 self.observation_error = True
-        # Window changes are independent of network sampling. Let the window
-        # finish attaching/detaching before moving the existing bubble.
+        self.viewer_layout = False
+        root = VIEWER + "$PhotoViewerWindowView"
+        try:
+            window = field(VIEWER, "windowView")
+            self.install(root, "onLayout", ("boolean", "int", "int", "int", "int"),
+                         "void", self.viewer_laid_out, after=True)
+            self.overlay.viewer_container = window
+            self.viewer_layout = True
+        except Exception:
+            root = VIEWER + "$FrameLayoutDrawer"
         for name in ("onAttachedToWindow", "onDetachedFromWindow"):
             try:
-                self.install(VIEWER + "$FrameLayoutDrawer", name, (), "void", self.window_changed, after=True)
+                self.install(root, name, (), "void",
+                             lambda p, attach=name == "onAttachedToWindow": self.window_changed(attach),
+                             after=True)
             except Exception:
                 pass  # the 1 s sample still checks the host
         run_on_ui_thread(self.bootstrap)
 
-    def window_changed(self, param):
+    def viewer_laid_out(self, param):
+        other = self.overlay.mirror
+        if other is not None and other.host.equals(param.thisObject):
+            other._layout_viewer()
+
+    def window_changed(self, attached):
         if self.activity is not None and (self.overlay.open or self.floating):
-            for delay in (16, 120, 320):
-                run_on_ui_thread(self.redraw, delay)
+            if attached:
+                self.redraw()
+            else:
+                # Wait for dispatchDetachedFromWindow to clear the attach info.
+                run_on_ui_thread(self.redraw, 1)
 
     def bootstrap(self):
         if not self.active:

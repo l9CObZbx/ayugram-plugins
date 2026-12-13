@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Traffic Monitor 0.2.8 — Android test preview / 安卓测试预览
+
+- Keep the main bubble mounted while a reusable viewer bubble shares its screen position, drag settings and traffic sample. Use the viewer root when available to avoid the photo fade.
+- 主页面悬浮球保持原位，全屏球复用同一份流量数据和屏幕位置。拖动后双向同步，兼容版本避开图片淡入淡出层。
+
 ## Traffic Monitor 0.2.7 — Android test preview / 安卓测试预览
 
 - Keep the heartbeat visible with native line segments and move the direction arrow beside the speed. Use a translucent tint with native frost on supported chats and dialog lists.
