@@ -297,6 +297,62 @@ class TrafficMonitorTests(unittest.TestCase):
             traffic.Monitor.window_changed(monitor, None)
         self.assertEqual(seen, [(monitor.redraw, ms) for ms in (16,120,320)])
 
+    def test_ball_reverses_mid_fade_without_jumping_or_hiding(self):
+        from unittest.mock import Mock
+        ui = traffic.FloatingMonitor(self.monitor)
+        ui.density = 1
+        ui.ball, ui.readout = Mock(), Mock()
+        ui.ball.getLayoutParams.return_value = Obj(width=152)
+        ui.ball_width, ui.ball_alpha = 152, 1.0
+
+        def animation(*args):
+            a = Mock()
+            a.equals.side_effect = lambda other: other is a
+            return a
+
+        factory = Obj(ofInt=animation, areAnimatorsEnabled=lambda: True)
+        with patch.object(traffic, "jclass", side_effect={
+                "android.animation.ValueAnimator": factory,
+                "android.view.animation.DecelerateInterpolator": object}.__getitem__):
+            ui._animate_ball("hidden")
+            old = ui.motion
+            listener = old.addUpdateListener.call_args.args[0]
+            old.getAnimatedFraction.return_value = 0.5
+            listener.onAnimationUpdate(old)
+            self.assertEqual((ui.ball_width, ui.ball_alpha), (98, 0.5))
+            ui._animate_ball("live")
+            old.cancel.assert_called_once()
+            old.getAnimatedFraction.return_value = 1.0
+            listener.onAnimationUpdate(old)
+            self.assertEqual((ui.ball_width, ui.ball_alpha), (98, 0.5))
+            current = ui.motion
+            current.getAnimatedFraction.return_value = 1.0
+            current.addUpdateListener.call_args.args[0].onAnimationUpdate(current)
+            self.assertEqual((ui.ball_width, ui.ball_alpha), (152, 1.0))
+            self.assertIsNone(ui.motion)
+            ui.ball.setVisibility.assert_called_with(0)
+
+    def test_disabled_animations_and_mirrored_ball(self):
+        from unittest.mock import Mock
+        ui = traffic.FloatingMonitor(self.monitor)
+        ui.density = 2
+        ui.ball, ui.glyph, ui.readout = Mock(), Mock(), Mock()
+        ui.ball.getLayoutParams.return_value = Obj(width=304)
+        ui.ball_width, ui.ball_alpha, ui.ball_side = 152, 1.0, None
+        with patch.object(traffic, "jclass", side_effect={
+                "android.animation.ValueAnimator": Obj(areAnimatorsEnabled=lambda: False),
+                "android.widget.FrameLayout$LayoutParams": lambda w,h,g: Obj(gravity=g)}.__getitem__):
+            ui._animate_ball("idle")
+            self.assertEqual(ui.ball.getLayoutParams().width, 88)
+            ui.readout.setAlpha.assert_called_with(0.0)
+            ui._align_ball()
+            self.assertEqual(ui.readout.setLayoutParams.call_args.args[0].rightMargin, 72)
+            ui.left = True
+            ui._align_ball()
+            self.assertEqual(ui.readout.setLayoutParams.call_args.args[0].leftMargin, 72)
+            ui._animate_ball("hidden")
+            ui.ball.setVisibility.assert_called_with(8)
+
     def test_drag_persists_side_and_clamped_height_without_opening(self):
         from unittest.mock import Mock
         self.monitor.plugin = Mock()
@@ -588,12 +644,25 @@ class TrafficMonitorTests(unittest.TestCase):
             overlay.sample(2, snapshot)
             monitor.redraw()
             original = decor.children[0]
-            self.assertEqual(original.text, "↓ 256 KiB/s")
+            self.assertEqual(overlay.glyph.text, "↓")
+            self.assertEqual(overlay.readout.text, "256 KiB/s")
+            self.assertEqual(original.layoutParams.width, 152)
+            overlay.sample(2.5, ((262144, 524288), [row], []))
+            overlay.update(activity, 2.5, snapshot)
+            self.assertEqual(overlay.glyph.text, "↑")
+            self.assertEqual(overlay.readout.text, "512 KiB/s")
+            self.assertEqual(original.layoutParams.width, 152)
             overlay.sample(3, ((0, 0), [row], []))
             overlay.update(activity, 3, snapshot)
-            self.assertIn("峰值", original.text)
-            overlay.update(activity, 8, snapshot)
+            self.assertIn("峰值", overlay.readout.text)
+            overlay.update(activity, 8.5, snapshot)
             self.assertEqual(original.visibility, 8)
+            monitor.quiet = False
+            overlay.update(activity, 8.5, snapshot)
+            self.assertEqual(original.layoutParams.width, 44)
+            self.assertEqual(original.alpha, 1.0)
+            self.assertEqual(overlay.readout.alpha, 0.0)
+            monitor.quiet = True
             overlay.sample(9, snapshot)
 
             viewer.visible = True

@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Traffic Monitor 0.2.6 — Android test preview / 安卓测试预览
+
+- The blue waveform expands inward to show the faster direction, then contracts after the six-second peak. Turn off Hide when idle to keep the waveform visible.
+- 蓝色波形悬浮球向内展开，显示速度较高的方向。峰值保留六秒后收起。关闭「空闲时隐藏」可常驻显示波形球。
+
 ## Stream Saver 0.1.0 — Android test preview / 安卓测试预览
 
 - New optional plugin for full-screen online video. Defers speculative refills, yields to manual and batch transfers, and reports session counters locally.

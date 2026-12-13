@@ -13,7 +13,7 @@ from ui.settings import Switch, Text
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
 __description__ = "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress."
-__version__ = "0.2.5"
+__version__ = "0.2.6"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -887,12 +887,22 @@ def speed_label(rates):
                      for arrow, rate in zip(("↓", "↑"), rates) if rate >= SPIKE_MIN)
 
 
+class BallUpdate(dynamic_proxy(jclass("android.animation.ValueAnimator$AnimatorUpdateListener"))):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def onAnimationUpdate(self, animation):
+        self.callback(animation)
+
+
 class FloatingMonitor:
     def __init__(self, monitor):
         self.monitor = monitor
         self.zh = language()
         self.host = None
         self.ball = self.panel = None
+        self.motion = self.wave = None
         self.open = self.show_spikes = False
         self.dialog = self.drag = None
         self.left, self.height_fraction = False, 0.5
@@ -932,6 +942,8 @@ class FloatingMonitor:
         self._dismiss()
         if self.ball is not None and self.ball.getParent() is not None:
             self.ball.getParent().removeView(self.ball)
+        self._stop_motion()
+        self.pill = self.readout = self.glyph = self.wave = None
         self.host = self.ball = self.context = None
         self.expanded = None
 
@@ -1033,7 +1045,7 @@ class FloatingMonitor:
         current = self.ball.getLayoutParams() if self.ball.getParent() is not None else None
         if current is not None and current.topMargin == y and current.gravity == gravity:
             return
-        params = jclass("android.widget.FrameLayout$LayoutParams")(-2, self._dp(44), gravity)
+        params = jclass("android.widget.FrameLayout$LayoutParams")(self._dp(self.ball_width), self._dp(44), gravity)
         params.topMargin = y
         params.leftMargin = params.rightMargin = self._dp(8)
         if current is None:
@@ -1045,6 +1057,10 @@ class FloatingMonitor:
         action = int(event.getActionMasked())
         x, y = event.getRawX(), event.getRawY()
         if action == 0:
+            if self.motion is not None:
+                if self.ball_mode == "hidden":
+                    return True
+                self.motion.end()
             self.drag = (x, y, view.getLeft(), view.getTop(), False)
             self.host.requestDisallowInterceptTouchEvent(True)
             view.setAlpha(1.0)
@@ -1068,6 +1084,8 @@ class FloatingMonitor:
                     self.left = px + view.getWidth()/2 < self.host.getWidth()/2
                     self.height_fraction = (py - lo) / max(1, hi - lo)
                     self._dock()
+                    if self.ball is not None:
+                        self._align_ball()
                     self.monitor.plugin.set_setting("dock_left", self.left)
                     self.monitor.plugin.set_setting("dock_y", round(1000 * self.height_fraction))
                 elif action == 1:
@@ -1080,35 +1098,171 @@ class FloatingMonitor:
             self._dismiss()
         self.monitor.redraw()
 
+    def _create_ball(self):
+        frame = jclass("android.widget.FrameLayout")
+        self.ball = frame(self.context)
+        self.pill = frame(self.context)
+        params = jclass("android.widget.FrameLayout$LayoutParams")(-1, -1, 17)
+        params.leftMargin = params.rightMargin = self._dp(4)
+        params.topMargin = params.bottomMargin = self._dp(4)
+        self.ball.addView(self.pill, params)
+        self.pill.setElevation(float(self._dp(3)))
+        self.pill.setClipToOutline(True)
+        self.pill.setImportantForAccessibility(4)  # Root announces both rates.
+        self.readout = self._text(13, -1, True)
+        self.readout.setSingleLine(True)
+        self.readout.setGravity(17)
+        self.readout.setIncludeFontPadding(False)
+        try:
+            self.readout.setAutoSizeTextTypeUniformWithConfiguration(10, 13, 1, 2)
+        except Exception:
+            pass
+        self.glyph = self._text(19, -1, True)
+        self.glyph.setGravity(17)
+        self.glyph.setIncludeFontPadding(False)
+        self.pill.addView(self.readout)
+        self.pill.addView(self.glyph)
+        self.ball.setOnClickListener(OnClickListener(lambda _: self._toggle_panel(True)))
+        self.ball.setOnTouchListener(TouchListener(self._move))
+        self.ball_mode = self.ball_side = None
+        self.ball_width, self.ball_alpha = 44, 0.0
+        self.ball.setAlpha(0.0)
+
+    def _align_ball(self):
+        if self.ball_side == self.left:
+            return
+        layout = jclass("android.widget.FrameLayout$LayoutParams")
+        edge = 16 | (3 if self.left else 5)
+        self.glyph.setLayoutParams(layout(self._dp(36), -1, edge))
+        label = layout(self._dp(108), -1, edge)
+        if self.left:
+            label.leftMargin = self._dp(36)
+        else:
+            label.rightMargin = self._dp(36)
+        self.readout.setLayoutParams(label)
+        self.ball_side = self.left
+
+    def _style_ball(self, mode):
+        fill, border, ink = {
+            "idle": (0x22374B, 0x6E9EBF, 0x95D6FF),
+            "live": (0x134770, 0x6DC2FF, 0xC2EBFF),
+            "peak": (0x25364A, 0x607F99, 0xB3D7F5),
+        }[mode]
+        shape = self._background(fill - 0x1000000, 18)
+        shape.setStroke(max(1, self._dp(1)), border - 0x1000000)
+        self.pill.setBackground(shape)
+        self.glyph.setTextColor(ink - 0x1000000)
+        self.glyph.setText("")
+        self.glyph.setBackground(None)
+        if mode == "idle":
+            try:
+                # Draw once per density, independent of font and emoji support.
+                if self.wave is None:
+                    side = self._dp(36)
+                    bitmap = jclass("android.graphics.Bitmap").createBitmap(
+                        side, side, jclass("android.graphics.Bitmap$Config").ARGB_8888)
+                    canvas = jclass("android.graphics.Canvas")(bitmap)
+                    canvas.scale(side / 36.0, side / 36.0)
+                    paint = jclass("android.graphics.Paint")(1)
+                    paint.setColor(ink - 0x1000000)
+                    paint.setStrokeWidth(1.9)
+                    paint.setStrokeCap(jclass("android.graphics.Paint$Cap").ROUND)
+                    points = [(10,19), (14,19), (16,12), (20,24), (22,17), (26,17)]
+                    for (x, y), (u, v) in zip(points, points[1:]):
+                        canvas.drawLine(float(x), float(y), float(u), float(v), paint)
+                    self.wave = bitmap
+                self.glyph.setBackground(jclass("android.graphics.drawable.BitmapDrawable")(
+                    self.context.getResources(), self.wave))
+            except Exception:
+                self.glyph.setText("↕")
+
+    def _ball_frame(self, width, alpha):
+        self.ball_width, self.ball_alpha = width, alpha
+        params = self.ball.getLayoutParams()
+        if params.width != self._dp(width):
+            params.width = self._dp(width)
+            self.ball.setLayoutParams(params)
+        self.readout.setAlpha(float(clamp((width - 98) / 54, 0, 1)))
+        self.ball.setAlpha(float(alpha))
+        if alpha == 0 and self.ball_mode == "hidden":
+            self.ball.setVisibility(8)
+
+    def _stop_motion(self):
+        animation, self.motion = self.motion, None
+        if animation is not None:
+            animation.removeAllUpdateListeners()
+            animation.cancel()
+
+    def _animate_ball(self, mode):
+        self._stop_motion()
+        start, opacity = self.ball_width, self.ball_alpha
+        width = 152 if mode in ("live", "peak") else 44
+        alpha = 0.0 if mode == "hidden" else 1.0
+        self.ball_mode = mode
+        if mode != "hidden":
+            self.ball.setVisibility(0)
+        if (start, opacity) == (width, alpha):
+            self._ball_frame(width, alpha)
+            return
+
+        def step(anim):
+            if self.motion is None or not anim.equals(self.motion):
+                return
+            try:
+                t = float(anim.getAnimatedFraction())
+                self._ball_frame(start + (width - start) * t, opacity + (alpha - opacity) * t)
+                if t >= 1:
+                    anim.removeAllUpdateListeners()
+                    self.motion = None
+            except Exception:
+                # A host can detach between frames. Rebind on the next sample.
+                self.motion = self.ball_mode = None
+                self.monitor.observation_error = True
+
+        try:
+            animator = jclass("android.animation.ValueAnimator")
+            if not animator.areAnimatorsEnabled():
+                self._ball_frame(width, alpha)
+                return
+            self.motion = animator.ofInt(0, 100)
+            self.motion.setDuration(jlong(280 if width > start else 220))
+            self.motion.setInterpolator(jclass("android.view.animation.DecelerateInterpolator")())
+            self.motion.addUpdateListener(BallUpdate(step))
+            self.motion.start()
+        except Exception:
+            self._stop_motion()
+            self._ball_frame(width, alpha)
+
     def _show_ball(self, now):
         if self.drag is not None:
             return
         recent = now - self.last_burst < HOLD
-        if not recent and self.monitor.quiet:
-            if self.ball is not None:
-                self.ball.setVisibility(8)
-            return
-        if self.ball is None:
-            self.ball = self._text(13, self.colors[3], True)
-            self.ball.setSingleLine(True)
-            self.ball.setPadding(self._dp(11), 0, self._dp(11), 0)
-            self.ball.setGravity(17)
-            self.ball.setMinWidth(self._dp(44))
-            self.ball.setBackground(self._background(self.colors[0], 22))
-            self.ball.setElevation(float(self._dp(5)))
-            self.ball.setOnClickListener(OnClickListener(lambda _: self._toggle_panel(True)))
-            self.ball.setOnTouchListener(TouchListener(self._move))
-        self._dock()
-        self.ball.setVisibility(0)
-        self.ball.setAlpha(1.0 if recent else 0.42)
-        if recent and max(self.rates) >= self.monitor.threshold:
-            label = speed_label(self.rates)
-        elif recent:
-            label = self.t("峰值 ", "Peak ") + speed_label(self.peak)
+        if recent:
+            mode = "live" if max(self.rates) >= self.monitor.threshold else "peak"
         else:
-            label = "↕"
-        self._set_text(self.ball, label)
-        self.ball.setContentDescription(self.t("打开流量面板 ", "Open traffic monitor ") + label)
+            mode = "hidden" if self.monitor.quiet else "idle"
+        if self.ball is None:
+            if mode == "hidden":
+                return
+            self._create_ball()
+        self._dock()
+        self._align_ball()
+        if mode != self.ball_mode:
+            if mode != "hidden":
+                self._style_ball(mode)
+            self._animate_ball(mode)
+        if mode == "hidden":
+            return
+        self.ball.setVisibility(0)
+        description = self.t("打开流量面板", "Open traffic monitor")
+        if recent:
+            rates = self.rates if mode == "live" else self.peak
+            up = rates[1] > rates[0]
+            prefix = self.t("峰值 ", "Peak ") if mode == "peak" else ""
+            self._set_text(self.glyph, "↑" if up else "↓")
+            self._set_text(self.readout, prefix + size_text(max(rates)) + "/s")
+            description += " " + prefix + speed_label(rates)
+        self.ball.setContentDescription(description)
 
     def _button(self, parent, label, callback):
         view = self._text(13, self.colors[3], True)
@@ -1242,6 +1396,8 @@ class FloatingMonitor:
 
     def _show_panel(self, now):
         if self.ball is not None:
+            self._stop_motion()
+            self.ball_mode = None
             self.ball.setVisibility(8)
         if self.dialog is None:
             for native in (True, False):
