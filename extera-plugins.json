@@ -21,26 +21,26 @@
       "name": "全屏播放省流 · Stream Saver",
       "description": "全屏优先缓存，按网络固定画质，限制预读并在退出时停止独占播放下载。 / Prefer cached video, pin quality by network and limit playback transfers.",
       "author": "ayugram-plugins contributors",
-      "version": "0.3.2",
+      "version": "0.3.3",
       "category": [
         "media"
       ],
       "file": "plugins/ayu_stream_saver.plugin",
-      "sha256": "7d655a0782db44292661080ff970162e52c606707ee07e0fdb9eb4ea1e3dc690",
-      "size": 57178
+      "sha256": "9d81ad6f823adc657b6043f650a21a81262c5c6df5c55f70b73b04216f9a5ee3",
+      "size": 60676
     },
     {
       "id": "ayu_traffic_monitor",
       "name": "流量监控 · Traffic Monitor",
       "description": "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress.",
-      "version": "0.2.13",
+      "version": "0.2.14",
       "author": "ayugram-plugins contributors",
       "category": [
         "tools"
       ],
       "file": "plugins/ayu_traffic_monitor.plugin",
-      "sha256": "c23fba120bf77981c91dc6c1b2a3c82e8a035273088e42d2ad9e5afab0e9f206",
-      "size": 96680
+      "sha256": "cb9520e85f3cda5b5dec8f8fd149504150f42f0c9650f87ebc1286d796661140",
+      "size": 100685
     },
     {
       "id": "ayu_batch_download",

@@ -725,7 +725,7 @@ class TrafficMonitorTests(unittest.TestCase):
         self.native.loader = Obj(getAttachFileName=lambda thumb: thumb.native_key)
         self.native.chat_details = lambda msg: "Group"
         thumb = Obj(native_key="pic.jpg", location=1)
-        media = Obj(photo=Obj(sizes=[thumb], key=None), ttl_seconds=0, extended_media=Obj(isEmpty=lambda: True),
+        media = Obj(photo=Obj(sizes=[thumb]), ttl_seconds=0, extended_media=Obj(isEmpty=lambda: True),
                     getClass=lambda: Obj(getName=lambda: traffic.T + "TLRPC$TL_messageMediaPhoto"))
         raw = Obj(media=media, noforwards=False, ttl=0, ttl_period=0, restriction_reason=Obj(isEmpty=lambda: True))
         msg = Obj(currentAccount=1, getDialogId=lambda: 12, getId=lambda: 123, messageOwner=raw,
@@ -738,8 +738,87 @@ class TrafficMonitorTests(unittest.TestCase):
         with patch.object(traffic, "jclass", side_effect=classes.__getitem__):
             self.assertIs(self.native.describe(msg, "pic.jpg", "image").cover_ref.get(), msg)
             self.assertIsNone(self.native.describe(msg, "other.jpg", "image").cover_ref)
+            media.getClass = lambda: Obj(getName=lambda: traffic.T + "TLRPC$TL_messageMediaPhoto_layer223")
+            self.assertEqual(traffic.preview_issue(msg), "")
+            thumb.location = Obj(key=b"secret")
+            self.assertEqual(traffic.preview_issue(msg), "restricted")
+            thumb.location = Obj(key=None)
             raw.noforwards = True
             self.assertIsNone(self.native.describe(msg, "pic.jpg", "image").cover_ref)
+
+    def test_large_photo_uses_same_photo_small_cache_only(self):
+        from unittest.mock import Mock
+        def size(name, width):
+            return Obj(location=Obj(key=None), native_key=name, w=width, h=width,
+                       getClass=lambda: Obj(getSimpleName=lambda: "TL_photoSize"))
+        large, small = size("large", 1920), size("small", 90)
+        photo = Obj(sizes=[large, small])
+        msg = Obj(currentAccount=1, getDialogId=lambda: 1, getId=lambda: 2,
+                  messageOwner=Obj(media=Obj(photo=photo)))
+        info = traffic.FileInfo("image", message=traffic.message_tag(msg),
+                                thumb_key=hash("large"), cover_ref=Obj(get=lambda: msg))
+        image, loader = Mock(), Mock()
+        loader.getAttachFileName = lambda t: t.native_key
+        file = loader.getPathToAttach.return_value
+        file.length.return_value = 4000
+        file.getAbsolutePath.return_value = "/cache/small.jpg"
+        with patch.object(traffic, "safe_preview", return_value=True), patch.object(
+                traffic, "jclass", return_value=Obj(getInstance=lambda account: loader)):
+            self.assertTrue(traffic.local_cover(info, image))
+            loader.getPathToAttach.assert_called_once_with(small, True)
+            photo.sizes = [small]
+            self.assertFalse(traffic.local_cover(info, image))
+            image.setImage.assert_called_once_with("/cache/small.jpg", "52_52", None)
+
+    def test_static_chat_thumb_rechecks_cell_and_document(self):
+        from unittest.mock import Mock
+        doc = Obj(native_key="video", thumbs=[])
+        media = Obj(document=doc)
+        msg = Obj(currentAccount=1, getDialogId=lambda: 1, getId=lambda: 2, messageOwner=Obj(media=media))
+        msg.equals = lambda other: other is msg
+        receiver, image = Mock(), Mock()
+        cell = Obj(isAttachedToWindow=lambda: True, getMessageObject=lambda: msg, getPhotoImage=lambda: receiver)
+        loader = Obj(getAttachFileName=lambda d: d.native_key)
+        info = traffic.FileInfo("video", message=traffic.message_tag(msg), document_key=hash("video"),
+                                cover_ref=Obj(get=lambda: msg), cell_ref=Obj(get=lambda: cell))
+        with patch.object(traffic, "safe_preview", return_value=True), patch.object(
+                traffic, "copy_cover", return_value=True) as copy, patch.object(
+                traffic, "jclass", return_value=Obj(getInstance=lambda account: loader)):
+            self.assertTrue(traffic.local_cover(info, image))
+            cell.getMessageObject = lambda: Obj(equals=lambda o: False)
+            self.assertFalse(traffic.local_cover(info, image))
+            cell.getMessageObject = lambda: msg
+            doc.native_key = "edited"
+            self.assertFalse(traffic.local_cover(info, image))
+            copy.assert_called_once_with(receiver.getThumbBitmap.return_value, image)
+
+    def test_binding_burst_skips_repeat_scan_but_not_download_row_or_clear(self):
+        from unittest.mock import Mock
+        self.monitor.tracing = True
+        self.native.loader = Obj(getAttachFileName=Mock(return_value="file"))
+        self.native.msg_class = Obj
+        msg = Obj(currentAccount=1, getDialogId=lambda: 1, getId=lambda: 2,
+                  messageOwner=Obj(media=Obj(document=Obj(mime_type="video/mp4"))))
+        with patch.object(traffic, "jclass", return_value=lambda v: Obj(get=lambda: v)), patch.object(
+                traffic, "monotonic", return_value=1):
+            for _ in range(30):
+                self.native.remember(msg)
+            self.assertEqual(self.native.loader.getAttachFileName.call_count, 1)
+            self.native.remember(msg, bound=True)
+            self.book.clear()
+            self.native.remember(msg)
+            self.assertEqual(self.native.loader.getAttachFileName.call_count, 3)
+
+    def test_light_bubble_avoids_resize_and_animations_across_quiet_cycles(self):
+        ui = self.motion_fixture(152)
+        self.monitor.light = True
+        ui._animate_ball("hidden")
+        ui.ball.setVisibility.assert_called_with(4)
+        ui._animate_ball("live")
+        ui.ball.setVisibility.assert_called_with(0)
+        ui.ball.setLayoutParams.assert_not_called()
+        ui.ball.animate.assert_not_called()
+        ui.surface.animate.assert_not_called()
 
     def test_cover_only_uses_cached_thumb_and_rechecks_access(self):
         from unittest.mock import Mock

@@ -138,6 +138,31 @@ class SaverTests(unittest.TestCase):
         self.load(other)
         self.assertFalse(self.p.sessions)
 
+    def test_large_chunk_cannot_raise_a_small_or_paused_budget(self):
+        s = self.ready()
+        self.op.currentDownloadChunkSize = m.MIB
+        self.op.downloadedBytes = m.MIB
+        self.stream.offset = 64 * 1024
+        s.target = m.window(60*m.MIB, 1200, True, 5)
+        self.p.refill(s, self.param)
+        self.param.setResult.assert_called_once_with(None)
+        s.target = 1
+        self.stream.offset = m.MIB - 1
+        self.p.refill(s, self.param)
+        self.assertEqual(self.param.setResult.call_count, 2)
+        self.stream.offset = m.MIB
+        self.p.refill(s, self.param)
+        self.assertFalse(s.holding)
+        self.assertEqual(self.param.setResult.call_count, 2)
+
+    def test_layer_filter_does_not_admit_secret_messages(self):
+        def layer(name):
+            return Obj(getClass=lambda: Obj(getName=lambda: m.TL + name))
+        self.assertTrue(m.ordinary_layer(layer("TL_message_layer117"), "TL_message"))
+        self.assertTrue(m.ordinary_layer(layer("TL_messageMediaDocument_layer197_2"), "TL_messageMediaDocument"))
+        for name in ["TL_message_secret", "TL_message_secret_layer72", "TL_message_layer", "TL_messageService"]:
+            self.assertFalse(m.ordinary_layer(layer(name), "TL_message"))
+
     def test_window_and_sparse_seek(self):
         self.assertEqual(m.window(100*m.MIB, 500, True), 2*m.MIB)
         self.assertEqual(m.window(100*m.MIB, 5, True), 4*m.MIB)
@@ -641,6 +666,70 @@ class PlaybackPathTests(unittest.TestCase):
         self.assertEqual(p.scope.goal, 20000)
         hook.after_hooked_method(param)
         self.assertEqual((p.scope.goal, p.errors), (0, 0))
+
+    def test_selection_without_optional_quality_and_streaming_getters(self):
+        for group in (self.original, self.high, self.low):
+            group.width, group.height = group.p() - 8, 1280
+            del group.p
+        del self.player.isStreaming
+        self.player.streamingFlag = True
+        self.assertIs(self.select("prepare", self.choices, None).args[1], self.low)
+        self.assertEqual(self.p.last_pick, "480p")
+        op = self.start(self.docs[2])
+        with patch.object(m, "field", return_value=Field("streamingFlag")):
+            self.p.sample(self.p.sessions[op])
+        self.assertEqual(self.p.peak_ms, 20000)
+        with patch.object(m, "eligible", return_value=False):
+            for source in m.items(self.low.uris):
+                del source.isCached
+            self.assertIs(self.select("prepare", self.choices, None).args[1], self.low)
+
+    def test_view_reads_distinguish_same_height_sources_and_reset(self):
+        p = self.p
+        self.select("prepare", self.choices, None)
+        self.assertEqual(p.network, "Mobile · 480p")
+        op = self.start(self.docs[2])
+        self.assertEqual(len(p.view_reads), 1)
+        m.ReaderLoad(p).before_hooked_method(Obj(thisObject=self.loader,
+            args=[op.stream,self.docs[2],None,self.msg,0,False,3,0]))
+        self.assertEqual(len(p.view_reads), 1)
+        self.start(self.docs[3])
+        self.assertEqual(len(p.view_reads), 2)
+        self.wifi = True
+        self.select("prepare", self.choices, None)
+        self.assertEqual((p.network, len(p.view_reads)), ("Wi-Fi · 720p", 0))
+
+    def test_delayed_exit_survives_same_reader_retry_then_close(self):
+        for inner in (False, True):
+            with self.subTest(inner=inner):
+                p, doc = self.p, self.docs[int(inner)]
+                op = self.start(doc, inner=inner)
+                s = p.sessions[op]
+                p.sample(s)
+                m.PlayerReleased(p, True).after_hooked_method(Obj(thisObject=self.viewer, args=[True]))
+                self.assertTrue(s.exiting)
+                when = s.exit_time
+                call = Obj(args=[op.stream,doc,None,self.msg,0,False,3,0], thisObject=self.loader,
+                           getResult=lambda: op, hasThrowable=lambda: False)
+                raw = Obj(args=[doc]+[None]*4+[self.msg]+[None]*3+[op.stream,0,False,0],
+                          thisObject=self.loader, getResult=lambda: op)
+                outer, observe = m.ReaderLoad(p), m.ObserveLoad(p)
+                outer.before_hooked_method(call)
+                if inner:
+                    observe.before_hooked_method(raw)
+                self.loader.tokens[s.name] = object()
+                if inner:
+                    observe.after_hooked_method(raw)
+                outer.after_hooked_method(call)
+                self.assertTrue(s.exiting)
+                self.assertEqual(s.exit_time, when)
+                refill = Obj(setResult=Mock())
+                p.refill(s, refill)
+                refill.setResult.assert_called_once_with(None)
+                op.stream.opened = False
+                m.Closed(p, False).after_hooked_method(Obj(thisObject=op.stream))
+                p.queue.postRunnable.call_args.args[0].run()
+                op.cancel.assert_called_once_with()
 
     def test_repeated_listed_reads_retain_one_session(self):
         self.msg.putInDownloadsStore = True

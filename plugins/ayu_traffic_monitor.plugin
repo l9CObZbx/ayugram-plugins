@@ -14,7 +14,7 @@ from ui.settings import Switch, Text
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
 __description__ = "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress."
-__version__ = "0.2.13"
+__version__ = "0.2.14"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -26,6 +26,7 @@ LOAD = M + "FileLoadOperation"
 IMAGE = M + "ImageLoader"
 NOTIFICATIONS = M + "NotificationCenter"
 FLOATING = "show_floating_monitor"
+LIGHT = "lightweight_bubble"
 TRACE = "trace_video_requests"
 RETENTION = 300
 SOURCES = {
@@ -139,6 +140,7 @@ class FileInfo:
     cell_ref: object = None
     thumb_key: int | None = None
     cover_issue: str = ""
+    document_key: int | None = None
 
 
 @dataclass
@@ -178,6 +180,7 @@ class TrafficBook:
         self.requests = OrderedDict()
         self.contexts = OrderedDict()
         self.cells = OrderedDict()
+        self.bindings = OrderedDict()
         self.spikes = []
         self.last_file = {"down": float("-inf"), "up": float("-inf")}
         self.sequence = 0
@@ -288,6 +291,7 @@ class TrafficBook:
             self.requests.clear()
             self.contexts.clear()
             self.cells.clear()
+            self.bindings.clear()
             self.spikes.clear()
             self.pending_spikes.clear()
             self.last_file = {"down": float("-inf"), "up": float("-inf")}
@@ -401,8 +405,9 @@ def documents(media):
 
 
 def thumbnails(media):
-    photo = getattr(media, "photo", None)
-    yield from values(getattr(photo, "sizes", None))
+    for photo in (getattr(media, "photo", None), getattr(media, "video_cover", None)):
+        if photo is not None and getattr(photo, "key", None) is None:
+            yield from values(getattr(photo, "sizes", None))
     for doc in documents(media):
         yield from values(getattr(doc, "thumbs", None))
 
@@ -440,14 +445,18 @@ def preview_issue(msg):
     try:
         raw = msg.messageOwner
         media = raw.media
-        media_type = str(media.getClass().getName())
+        media_type = re.sub(r"_layer[0-9]+(?:_[0-9]+)?$", "", str(media.getClass().getName()))
         if media_type == T + "TLRPC$TL_messageMediaDocument":
             if media.document is None or media.document.key is not None:
                 return "restricted"
             if not (msg.isVideo() or msg.isGif() or str(media.document.mime_type or "").startswith("image/")):
                 return "type"
         elif media_type == T + "TLRPC$TL_messageMediaPhoto":
-            if media.photo is None or media.photo.key is not None:
+            # Ordinary TLRPC.Photo has no key. FileLocation carries it.
+            if media.photo is None or getattr(media.photo, "key", None) is not None:
+                return "restricted"
+            if any(getattr(getattr(size, "location", None), "key", None) is not None
+                   for size in values(media.photo.sizes)):
                 return "restricted"
         else:
             return "type"
@@ -518,8 +527,6 @@ def memory_cover(location, image):
 def cover_sizes(msg):
     media = msg.messageOwner.media
     cover = getattr(media, "video_cover", None)
-    if cover is not None and getattr(cover, "key", None) is None:
-        yield from values(getattr(cover, "sizes", None))
     yield from thumbnails(media)
     if cover is None or getattr(cover, "key", None) is None:
         yield from values(getattr(msg, "photoThumbs", None))
@@ -534,22 +541,43 @@ def local_cover(info, image):
         return False
     image.getImageReceiver().setCurrentAccount(msg.currentAccount)
     loader = jclass(M + "FileLoader").getInstance(msg.currentAccount)
+    media = msg.messageOwner.media
+    if info.document_key is not None and not any(
+            d is not None and hash(str(loader.getAttachFileName(d))) == info.document_key
+            for d in documents(media)):
+        return False
     if info.cell_ref is not None and info.kind == "video":
         try:
             cell = info.cell_ref.get()
-            if cell is not None and cell.isAttachedToWindow() and cell.getMessage().equals(msg):
-                receiver = cell.getImageView().getImageReceiver()
-                drawable = receiver.getDrawable()
-                if (drawable is not None and str(drawable.getClass().getName()) == "android.graphics.drawable.BitmapDrawable"
-                        and copy_cover(drawable.getBitmap(), image)):
-                    return True
-                if copy_cover(receiver.getThumbBitmap(), image):
-                    return True
+            if cell is not None and cell.isAttachedToWindow():
+                if hasattr(cell, "getPhotoImage") and not hasattr(cell, "getImageView"):
+                    if cell.getMessageObject().equals(msg) and copy_cover(cell.getPhotoImage().getThumbBitmap(), image):
+                        return True
+                elif cell.getMessage().equals(msg):
+                    receiver = cell.getImageView().getImageReceiver()
+                    drawable = receiver.getDrawable()
+                    if (drawable is not None and str(drawable.getClass().getName()) == "android.graphics.drawable.BitmapDrawable"
+                            and copy_cover(drawable.getBitmap(), image)):
+                        return True
+                    if copy_cover(receiver.getThumbBitmap(), image):
+                        return True
         except Exception:
             pass
     embedded = getattr(msg, "strippedThumb", None)
     stripped = None
-    thumbs = sorted((t for t in cover_sizes(msg) if t is not None),
+    # A large photo transfer can use a small rendition of that same photo.
+    # Revalidate the exact transfer key first, even if the message was edited.
+    sizes = list(cover_sizes(msg))
+    if info.thumb_key is not None:
+        photo = getattr(media, "photo", None)
+        group = list(values(photo.sizes)) if photo is not None else sizes
+        exact = [t for t in group if t is not None and getattr(t, "location", None) is not None
+                 and hash(str(loader.getAttachFileName(t))) == info.thumb_key]
+        if not exact:
+            return False
+        sizes = group if photo is not None else exact + [t for t in sizes if t is not None
+                    and str(t.getClass().getSimpleName()) == "TL_photoStrippedSize"]
+    thumbs = sorted((t for t in sizes if t is not None),
                     key=lambda t: abs(max(int(t.w), int(t.h)) - 160))
     seen = set()
     for thumb in thumbs:
@@ -557,9 +585,8 @@ def local_cover(info, image):
             if str(thumb.getClass().getSimpleName()) == "TL_photoStrippedSize":
                 stripped = thumb
                 continue
-            if thumb.location is None or max(int(thumb.w), int(thumb.h)) > 640:
-                continue
-            if info.thumb_key is not None and hash(str(loader.getAttachFileName(thumb))) != info.thumb_key:
+            if (thumb.location is None or getattr(thumb.location, "key", None) is not None
+                    or max(int(thumb.w), int(thumb.h)) > 640):
                 continue
             location = thumb.location
             volume, local_id = getattr(location, "volume_id", 0), getattr(location, "local_id", 0)
@@ -663,14 +690,17 @@ class NativeTransfers:
         msg = param.args[0]
         if not self.monitor.tracing or msg is None:
             return
+        self.remember_cell(msg, param.thisObject)
+        self.remember(msg, bound=True)
+        self.next_lookup = 0
+
+    def remember_cell(self, msg, cell):
         tag = message_tag(msg)
         with self.book.lock:
-            self.book.cells[tag] = jclass("java.lang.ref.WeakReference")(param.thisObject)
+            self.book.cells[tag] = jclass("java.lang.ref.WeakReference")(cell)
             self.book.cells.move_to_end(tag)
             if len(self.book.cells) > 64:
                 self.book.cells.popitem(last=False)
-        self.remember(msg, bound=True)
-        self.next_lookup = 0
 
     def match_downloads(self, now):
         # Read the same in-memory lists as SearchDownloadsContainer. FileLoader's
@@ -726,11 +756,22 @@ class NativeTransfers:
             return
         try:
             media = msg.messageOwner.media
-            if media is None:
+            if media is None or (getattr(media, "document", None) is None
+                                 and getattr(media, "photo", None) is None
+                                 and getattr(media, "video_cover", None) is None):
                 return
-            account, tag = int(msg.currentAccount), message_tag(msg)
-            ref = jclass("java.lang.ref.WeakReference")(msg)
+            tag = message_tag(msg)
+            account = tag[0]
             now = monotonic()
+            # ChatMessageCell, ImageReceiver and FileLoader frequently bind
+            # the same object in a single frame. Do the Java walk once.
+            with self.book.lock:
+                recent = self.book.bindings.get(tag)
+                if (not bound and recent and now - recent[0] < 0.75
+                        and recent[1].get() == media):
+                    return
+            weak = jclass("java.lang.ref.WeakReference")
+            ref, media_ref = weak(msg), weak(media)
             for name, doc, _ in attachments(media, self.loader):
                 if doc is not None and not str(doc.mime_type or "").startswith(("video/", "image/")):
                     continue
@@ -751,6 +792,12 @@ class NativeTransfers:
                           and row.info.kind in ("video", "file", "image")
                           and (not row.trace or row.trace.tag in (None, tag))):
                         row.info = self.describe(msg, name, row.info.kind, row.info.message is None or row.info.inferred)
+            with self.book.lock:
+                if self.monitor.tracing:
+                    self.book.bindings[tag] = (now, media_ref)
+                    self.book.bindings.move_to_end(tag)
+                    if len(self.book.bindings) > 64:
+                        self.book.bindings.popitem(last=False)
         except Exception:
             pass
 
@@ -778,6 +825,11 @@ class NativeTransfers:
         cell = receiver.getParentView()
         if (isinstance(cell, jclass("org.telegram.ui.Cells.ChatMessageCell"))
                 and receiver.equals(cell.getPhotoImage()) and parent.equals(cell.getMessageObject())):
+            try:
+                if parent.isVideo():
+                    self.remember_cell(parent, cell)
+            except Exception:
+                pass
             self.remember(parent)
             if param.args[0] is not None and str(param.args[1]) == str(jclass(IMAGE).AUTOPLAY_FILTER):
                 self.record(int(parent.currentAccount), param.args[0].document, parent, "preview")
@@ -896,7 +948,7 @@ class NativeTransfers:
                     kind = "image"
                 rendition = ("alternate" if i else "original") if kind == "video" else ""
                 info = FileInfo(kind, rendition=rendition, height=height, message=tag,
-                                duration=duration, inferred=inferred)
+                                duration=duration, inferred=inferred, document_key=hash(name))
                 return self.enrich(parent, info)
             return FileInfo(kind, message=None if inferred else tag)
         except Exception:
@@ -1475,7 +1527,8 @@ class FloatingMonitor:
         self.motion = None
         wide = self.ball_mode in ("live", "peak")
         hidden = self.ball_mode == "hidden"
-        self._resize_ball(152 if wide else 44)
+        light = getattr(self.monitor, "light", False)
+        self._resize_ball(152 if wide or (hidden and light) else 44)
         self.surface.setTranslationX(0.0)
         self.readout.setTranslationX(0.0)
         self.readout.setAlpha(1.0 if wide else 0.0)
@@ -1484,7 +1537,7 @@ class FloatingMonitor:
         self.ball.setClickable(not hidden)
         if hidden:
             self._release_glass()
-            self.ball.setVisibility(8)
+            self.ball.setVisibility(4 if light else 8)
 
     def _stop_motion(self):
         if self.motion is None:
@@ -1508,6 +1561,9 @@ class FloatingMonitor:
         self.ball_mode = mode
         if not hidden:
             self.ball.setVisibility(0)
+        if getattr(self.monitor, "light", False):
+            self._settle_ball()
+            return
         joining = self.owner is not None and not self.ball_alpha and self.owner.ball_alpha > 0
         if joining or (not reversing and self.ball_width == (152 if wide else 44)
                        and self.ball_alpha == (0.0 if hidden else 1.0)):
@@ -1552,6 +1608,8 @@ class FloatingMonitor:
             self._create_ball()
         self._dock()
         self._align_ball()
+        if getattr(self.monitor, "light", False) and self.glass is not None:
+            self._release_glass()
         if mode != self.ball_mode:
             if mode != "hidden":
                 self._style_ball(mode)
@@ -1559,7 +1617,8 @@ class FloatingMonitor:
         if mode == "hidden":
             return
         self.ball.setVisibility(0)
-        if self.owner is None and self.host.equals(self.panel_host):
+        if (self.owner is None and not getattr(self.monitor, "light", False)
+                and self.host.equals(self.panel_host)):
             self._sync_glass()
         description = self.t("打开流量面板", "Open traffic monitor")
         if recent:
@@ -1791,12 +1850,15 @@ class FloatingMonitor:
             kind = self.t("原生视频", "Original video") if info.rendition == "original" else self.t("转码视频", "Transcoded video")
         if info.height:
             kind += f" {info.height}p"
-        title = f"{direction}  {info.chat or kind}"
+        # Stable local transfer numbers distinguish same-height encodings.
+        numbered = row.direction == "down" and info.kind in ("image", "video")
+        prefix = f"{direction} #{row.number}" if numbered else direction
+        title = f"{prefix}  {info.chat or kind}"
         if info.chat:
             title += "  ·  " + kind
         if info.duration:
             title += f"  ·  {info.duration // 60}:{info.duration % 60:02d}"
-        if not info.chat and not info.duration:
+        if not numbered and not info.chat and not info.duration:
             title += f"  #{row.number}"
         if info.inferred and info.chat:
             title = "≈ " + title
@@ -1991,6 +2053,7 @@ class Monitor:
         self.active = True
         self.observation_error = False
         self.floating = bool(plugin.get_setting(FLOATING, True))
+        self.light = bool(plugin.get_setting(LIGHT, False))
         self.tracing = bool(plugin.get_setting(TRACE, True))
         self.quiet = bool(plugin.get_setting(QUIET, True))
         self.threshold = SPIKE_MIN if plugin.get_setting(SENSITIVE, False) else ALERT_RATE
@@ -2182,6 +2245,10 @@ class TrafficMonitorPlugin(BasePlugin):
         return [
             Switch(key=FLOATING, text="显示悬浮球" if zh else "Show floating monitor", default=True,
                    on_change=self._floating_changed),
+            Switch(key=LIGHT, text="轻量悬浮球" if zh else "Lightweight bubble", default=False,
+                   subtext="关闭磨砂和伸缩动画，保留网速与抽屉。" if zh else
+                   "Skip blur and transitions. Keep speed and transfer details.",
+                   on_change=self._light_changed),
             Switch(key=QUIET, text="空闲时隐藏" if zh else "Hide when idle", default=True,
                    subtext="任一方向达到 128 KiB/s 时显示，回落后保留峰值 6 秒。可拖动贴边。" if zh else
                    "Show at 128 KiB/s in either direction. Hold peak for 6 seconds. Drag to dock.",
@@ -2208,6 +2275,11 @@ class TrafficMonitorPlugin(BasePlugin):
             monitor.tracing = bool(value)
             if not monitor.tracing:
                 run_on_ui_thread(monitor.overlay._clear)
+
+    def _light_changed(self, value):
+        if self.monitor:
+            self.monitor.light = bool(value)
+            run_on_ui_thread(self.monitor.redraw)
 
     def _quiet_changed(self, value):
         if self.monitor:

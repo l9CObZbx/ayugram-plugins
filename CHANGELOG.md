@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## Stream Saver 0.3.3 / Traffic Monitor 0.2.14 — Android test preview / 安卓测试预览
+
+- Support older message layers and missing quality helpers. Count distinct MP4 requests per playback. Respect sub-chunk budgets and retain exit state across deferred reader retries.
+- 兼容旧版消息和部分缺失的画质接口，统计本次请求的不同 MP4 文件数。按剩余预算暂缓补充，保留延迟释放期间的退出标记。
+- Correct photo checks, match video covers, reuse local thumbnails, number transfers, and reduce duplicate scans. Add an optional lightweight bubble.
+- 修正普通照片检查，匹配视频封面并复用本地小图。增加传输编号，减少重复扫描，新增可选轻量悬浮球。
+
 ## Stream Saver 0.3.2 — Android test preview / 安卓测试预览
 
 - Use the native quality menu independently of forwarding permission for authorized playback. Read back the starting selection and retry once if still on Auto. Distinguish stream-created download entries from explicit downloads.

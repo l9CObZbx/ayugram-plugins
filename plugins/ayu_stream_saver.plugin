@@ -12,7 +12,7 @@ __id__ = "ayu_stream_saver"
 __name__ = "全屏播放省流 · Stream Saver"
 __description__ = "全屏优先缓存，按网络固定画质，限制预读并在退出时停止独占播放下载。 / Prefer cached video, pin quality by network and limit playback transfers."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.3.2"
+__version__ = "0.3.3"
 __category__ = ["media"]
 
 M = "org.telegram.messenger."
@@ -119,16 +119,43 @@ def ephemeral(msg):
         return jclass(M + "MessageObject").isEphemeral(msg.messageOwner)
 
 
+def ordinary_layer(value, base):
+    # Telegram also deserializes older messages from the local database.
+    # TL_message_secret is itself a TL_message subclass, so don't use instanceof.
+    name = str(value.getClass().getName())
+    kind, suffix, version = name.partition("_layer")
+    return kind == TL + base and (not suffix or all(n.isdecimal() for n in version.split("_")))
+
+
+def tier(group):
+    try:
+        return int(group.p())
+    except AttributeError:
+        height = min(int(group.width), int(group.height))
+        for label in (2160, 1440, 1080, 720, 480, 360, 240, 144):
+            if abs(height - label) < 55:
+                return label
+        return height
+
+
+def streaming(player):
+    try:
+        value = player.isStreaming
+        return value() if callable(value) else bool(value)
+    except AttributeError:
+        return field(PLAYER, "isStreaming").getBoolean(player)
+
+
 def playback_block(msg):
     # Only control playback the viewer has already authorized. Never authorize
     # a media source, forward, save, or decide whether content can be shown.
     if msg is None or not msg.isVideo() or msg.isRoundVideo() or msg.isGif():
         return "type"
     raw = msg.messageOwner
-    if raw is None or str(raw.getClass().getName()) != TL + "TL_message":
+    if raw is None or not ordinary_layer(raw, "TL_message"):
         return "message"
     media = raw.media
-    if media is None or str(media.getClass().getName()) != TL + "TL_messageMediaDocument":
+    if media is None or not ordinary_layer(media, "TL_messageMediaDocument"):
         return "media"
     if (raw.id <= 0 or raw.send_state or getattr(raw, "deleted", False)
             or getattr(raw, "ayuDeleted", False) or getattr(msg, "deleted", False)):
@@ -211,7 +238,7 @@ def choose(choices, msg, target):
         kind = source_kind(src, msg)
         if not kind:
             continue
-        height = int(q.p())
+        height = tier(q)
         if height <= 0:
             continue
         if kind == "local":
@@ -232,10 +259,12 @@ def menu_pick(choices, target):
     # filesystem access, manifest changes or new sources.
     candidates = []
     for i, group in enumerate(choices):
-        height = int(group.p())
+        height = tier(group)
         if height <= 0 or not group.uris.size():
             continue
-        if any(u.isCached() for u in items(group.uris)):
+        # An optional cache hint must not disable network selection on a
+        # build without VideoUri.isCached. Do not inspect URIs in menu mode.
+        if any(getattr(u, "isCached", lambda: False)() for u in items(group.uris)):
             rank = (0, -height)
         elif target == -1:
             rank = (1, not group.original, -height)
@@ -300,7 +329,7 @@ class Startup(MethodHook):
                 _, _, quality, kind = pick
                 param.setResult(quality)
                 p.start_picks += 1
-                p.last_pick = str(quality.p()) + "p" + (" · local" if kind == "local" else "")
+                p.last_pick = str(tier(quality)) + "p" + (" · local" if kind == "local" else "")
         except Exception as exc:
             p.error("Startup", exc)
 
@@ -314,7 +343,8 @@ class QualityPolicy(MethodHook):
         p = self.p
         if self.action == "prepare" and p.active:
             p.prepares += 1
-            p.actual = p.last_pick = p.gate = "—"
+            p.actual = p.last_pick = p.gate = p.read_gate = p.network = "—"
+            p.view_keys = p.startup = None
             if p.policy:
                 p.scope.goal = 0
         if not p.active or not (p.quality_ready or self.action in p.quality_hooks):
@@ -326,12 +356,9 @@ class QualityPolicy(MethodHook):
             msg = viewer_for(p, player)
             if msg is None:
                 return
-            if self.action == "prepare" and p.limit:
-                try:
-                    p.remember_start(msg)
-                except Exception as exc:
-                    p.error("Start budget", exc)
-                if p.policy:
+            if self.action == "prepare":
+                p.begin_view(msg)
+                if p.policy and p.limit:
                     p.scope.goal = p.seconds * 1000
             if not p.pin:
                 return
@@ -358,7 +385,7 @@ class QualityPolicy(MethodHook):
                 _, index, quality, kind = pick
                 args[1 if self.action == "prepare" else 0] = quality if self.action == "prepare" else jint(index)
                 p.picks += 1
-                p.last_pick = str(quality.p()) + "p" + (" · local" if kind == "local" else "")
+                p.last_pick = str(tier(quality)) + "p" + (" · local" if kind == "local" else "")
         except Exception as exc:
             p.error(self.action, exc)
 
@@ -383,7 +410,7 @@ class QualityPolicy(MethodHook):
                         player.setSelectedQuality(jint(i))
                         index = int(player.getSelectedQuality())
                         break
-            p.actual = "Auto" if index < 0 else str(int(player.getQuality(index).p())) + "p"
+            p.actual = "Auto" if index < 0 else str(tier(player.getQuality(index))) + "p"
         except Exception as exc:
             p.error("Selected", exc)
 
@@ -434,6 +461,17 @@ class Session:
     timing_failed: bool = False
     exit_time: float = 0
     native_buffer: bool = False
+
+    def rebind(self, reader, opened):
+        # FileStreamLoadOperation.read can re-enter loadStreamFile while
+        # releasePlayerDeferred is still draining the very same reader.
+        draining = self.exiting and self.stream == reader and opened
+        self.stream, self.closed = reader, 0
+        self.generation += 1
+        self.queued = False
+        if not draining:
+            self.exiting = False
+            self.exit_time = 0
 
 
 class ObserveLoad(MethodHook):
@@ -493,10 +531,7 @@ class ObserveLoad(MethodHook):
                     p.skipped += 1
                     p.sessions.pop(op, None)
                 elif not warm:
-                    s.stream, s.closed = stream, 0
-                    s.generation += 1
-                    s.queued = s.exiting = False
-                    s.exit_time = 0
+                    s.rebind(stream, s.exiting and p.opened.getBoolean(stream))
                     self.pending = s
                 return
             account = p.account.getInt(param.thisObject)
@@ -566,7 +601,7 @@ class ReaderLoad(MethodHook):
 
     def before_hooked_method(self, param):
         p = self.p
-        if not p.active or not (p.limit or p.stop):
+        if not p.active or not (p.limit or p.stop or p.pin):
             return
         try:
             a = param.args
@@ -584,6 +619,12 @@ class ReaderLoad(MethodHook):
             if not name or reason:
                 p.read_gate = reason or "name"
                 p.sessions.pop(op, None)
+                return
+            if p.view_keys and p.account.getInt(param.thisObject) == p.view_account:
+                video = key(doc)
+                if video in p.view_keys:
+                    p.view_reads.add(video)
+            if not (p.limit or p.stop):
                 return
             if old is None:
                 if token is not None or (op is not None and not op.isPreloadVideoOperation()):
@@ -622,10 +663,8 @@ class ReaderLoad(MethodHook):
             if old is not None:
                 if old.stream == stream and old.ui_token == token:
                     return
-                old.stream, old.ui_token = stream, token
-                old.closed = old.exit_time = 0
-                old.exiting = old.queued = False
-                old.generation += 1
+                old.rebind(stream, old.exiting and p.opened.getBoolean(stream))
+                old.ui_token = token
                 return
             s = Session(op, paths, name, account, video, stream, monotonic(),
                         ui_paths=tokens, ui_token=token)
@@ -649,12 +688,12 @@ class PlayerScope(MethodHook):
         if not self.preparing and getattr(p.scope, "goal", 0):
             return
         p.scope.goal = 0
-        if not p.active or not p.limit:
+        if not p.active or not (p.limit or self.preparing and (p.stop or p.pin)):
             return
         try:
             player = param.thisObject
             v = current_viewer()
-            if v is None or (not self.preparing and not player.isStreaming()):
+            if v is None or (not self.preparing and not streaming(player)):
                 return
             if self.preparing and len(param.args) > 2:
                 uri = param.args[0]
@@ -662,9 +701,12 @@ class PlayerScope(MethodHook):
                     return
             current, msg, _ = viewer_state(v)
             if (player.equals(current) and not p.inline.getBoolean(v) and p.allowed(msg)):
-                p.scope.goal = p.seconds * 1000
+                if p.limit:
+                    p.scope.goal = p.seconds * 1000
                 if self.preparing:
-                    p.remember_start(msg)
+                    p.actual = p.last_pick = "URI"
+                    p.gate = p.read_gate = p.network = "—"
+                    p.begin_view(msg)
         except Exception as exc:
             p.error("URI player" if self.preparing else "Player builder", exc)
 
@@ -854,7 +896,8 @@ class StreamSaver(BasePlugin):
     prepares = picks = direct = warm_skips = stream_calls = recovered = 0
     last_pick = "—"
 
-    startup = None
+    startup = view_keys = view_account = None
+    network = "—"
     bursts = 0
     quality_hooks = frozenset()
     lookups = start_picks = raw_reads = denied = closes = 0
@@ -885,6 +928,15 @@ class StreamSaver(BasePlugin):
     def error(self, stage, exc):
         self.errors += 1
         self.last_error = stage + " " + type(exc).__name__
+        # Allow only known SDK member names. Exception text can include private values.
+        member = getattr(exc, "name", None)
+        if isinstance(exc, AttributeError) and member in (
+                "isStreaming", "isHiddenSensitive", "isRestrictedMessage", "isEphemeral",
+                "isLivePhoto", "isMediaSpoilersRevealed", "hasMediaSpoilers", "isVideo",
+                "getVideoPlayer", "getCurrentMessageObject", "getSelectedQuality",
+                "getDownloadUri", "getQuality", "getQualitiesCount", "isCached", "p",
+                "canForwardMessage", "isPeerNoForwards", "isSecretMedia", "isInline"):
+            self.last_error += " · " + member
 
     def pending_download(self, token):
         return (token is not None and self.manual_token is not None
@@ -893,9 +945,13 @@ class StreamSaver(BasePlugin):
     def network_target(self):
         try:
             wifi = jclass(M + "ApplicationLoader").isConnectedToWiFi()
+            network = "Wi-Fi" if wifi else "Mobile"
         except Exception:
-            wifi = False
-        return TARGETS[self.wifi if wifi else self.mobile]
+            wifi, network = False, "? → Mobile"
+        target = TARGETS[self.wifi if wifi else self.mobile]
+        self.network = network + " · " + (
+            {0: "min", 10000: "max", -1: "original"}.get(target, str(target) + "p"))
+        return target
 
     def network_index(self, name, index):
         if type(index) is int and 0 <= index < len(TARGETS):
@@ -917,6 +973,7 @@ class StreamSaver(BasePlugin):
         self.quality_hooks = set()
         self.gate = self.read_gate = self.actual = "—"
         self.startup, self.bursts = None, 0
+        self.view_keys, self.view_reads, self.network = None, set(), "—"
         self.lookups = self.start_picks = self.raw_reads = self.denied = self.closes = 0
         self.holds = self.errors = self.matches = self.stops = self.players = 0
         self.reads = self.existing = self.skipped = self.misses = self.timing = self.refills = self.blocked = 0
@@ -1042,7 +1099,8 @@ class StreamSaver(BasePlugin):
     def on_plugin_unload(self):
         # Queued wakes still perform the final native refill after unhooking.
         self.active = False
-        self.startup = None
+        self.startup = self.view_keys = None
+        self.view_reads = set()
         getattr(self, "pending_streams", {}).clear()
         self.sessions.clear()
         while self.handles:
@@ -1082,7 +1140,7 @@ class StreamSaver(BasePlugin):
         try:
             seconds = float(msg.getDuration()) or player.getDuration() / 1000
             playing = player.isPlaying()
-            if player.isStreaming():
+            if streaming(player):
                 position = player.getCurrentPosition()
                 end = player.getBufferedPosition()
                 if 0 <= position <= end:
@@ -1140,6 +1198,14 @@ class StreamSaver(BasePlugin):
             self.sessions.pop(s.op, None)
             self.errors += 1
             self.last_error = "Viewer " + type(exc).__name__
+
+    def begin_view(self, msg):
+        self.view_keys, self.view_reads = None, set()
+        try:
+            self.remember_start(msg)
+            _, self.view_account, self.view_keys = self.startup
+        except Exception as exc:
+            self.error("Start budget", exc)
 
     def remember_start(self, msg):
         # Keep only short-lived document keys, never a viewer or MessageObject.
@@ -1233,7 +1299,9 @@ class StreamSaver(BasePlugin):
             length = self.remaining.getLong(stream)
             if length >= 0:
                 remaining = min(remaining, length)
-        threshold = min(remaining, max(chunk, s.target // 2 if s.holding else s.target))
+        # A chunk can span tens of seconds. Once the byte budget is met,
+        # don't refill just because the reader consumed one byte of that chunk.
+        threshold = min(remaining, max(1, s.target // 2 if s.holding else s.target))
         if self.sessions.get(op) is not s or s.stream != stream:
             return
         if ahead < threshold:
@@ -1286,9 +1354,12 @@ class StreamSaver(BasePlugin):
                  f"Startup caps {self.bursts} · Read callbacks {self.raw_reads} · Closes {self.closes} · Video reads {self.reads}\n"
                  f"Existing {self.existing} · Passed {self.skipped} · Unmatched {self.misses} · Skipped {self.blocked}\n"
                  f"Player policies {self.players} · Peak {peak} · Timing unavailable {self.timing}")
-        body = self.summary(zh) + "\n" + extra + "\n" + " ".join(sorted(self.quality_hooks))
-        body += (f"\n起播后 {self.actual} · 选档 {self.gate} · 读取让出 {self.read_gate}" if zh else
-                 f"\nAfter prepare {self.actual} · Selection {self.gate} · Read skip {self.read_gate}")
+        files = len(self.view_reads) if self.view_keys and self.stream_ready else "—"
+        body = (f"v{__version__} · {self.network} · 起播后 {self.actual}\n"
+                f"本次请求的 MP4 文件数 {files} · 选档 {self.gate} · 读取让出 {self.read_gate}" if zh else
+                f"v{__version__} · {self.network} · After prepare {self.actual}\n"
+                f"MP4 files requested {files} · Selection {self.gate} · Read skip {self.read_gate}")
+        body += "\n\n" + self.summary(zh) + "\n" + extra + "\n" + " ".join(sorted(self.quality_hooks))
         if self.last_error:
             body += "\n" + self.last_error
         try:
