@@ -699,6 +699,16 @@ class TrafficMonitorTests(unittest.TestCase):
             info = enrich()
             self.assertEqual(info.chat, "Channel")
             self.assertIs(info.cover_ref.get(), msg)
+            msg.hasMediaSpoilers = lambda: True
+            msg.isMediaSpoilersRevealed = False
+            self.assertEqual(traffic.preview_issue(msg, visible=True), "spoiler")
+            msg.isMediaSpoilersRevealed = True
+            self.assertEqual(traffic.preview_issue(msg, visible=True), "")
+            self.assertEqual(traffic.preview_issue(msg), "spoiler")
+            raw.noforwards = True
+            self.assertEqual(traffic.preview_issue(msg, visible=True), "protection")
+            raw.noforwards = False
+            msg.hasMediaSpoilers = lambda: False
             chat.noforwards = True
             self.assertEqual(enrich().cover_issue, "restricted")
             self.assertIsNone(enrich().cover_ref)
@@ -769,6 +779,70 @@ class TrafficMonitorTests(unittest.TestCase):
             photo.sizes = [small]
             self.assertFalse(traffic.local_cover(info, image))
             image.setImage.assert_called_once_with("/cache/small.jpg", "52_52", None)
+
+    def test_large_static_thumbnail_is_scaled_without_recycling_original(self):
+        from unittest.mock import Mock
+        bitmap, image, android = Mock(), Mock(), Mock()
+        bitmap.isRecycled.return_value = False
+        bitmap.getWidth.return_value, bitmap.getHeight.return_value = 1280, 720
+        with patch.object(traffic, "jclass", return_value=android):
+            self.assertTrue(traffic.copy_cover(bitmap, image))
+        android.createScaledBitmap.assert_called_once_with(bitmap, 160, 90, True)
+        image.setImageBitmap.assert_called_once_with(android.createScaledBitmap.return_value)
+        bitmap.recycle.assert_not_called()
+
+    def test_viewer_thumb_checks_exact_document_parent_account_and_visibility(self):
+        doc = Obj(native_key="v.mp4", thumbs=[])
+        msg = Obj(currentAccount=1, getDialogId=lambda: 1, getId=lambda: 2,
+                  messageOwner=Obj(media=Obj(document=doc)))
+        msg.equals = lambda other: other is msg
+        receiver = Obj(getParentObject=lambda: msg, getCurrentAccount=lambda: 1)
+        viewer = Obj(isVisible=lambda: True, getCurrentMessageObject=lambda: msg, centerImage=receiver)
+        info = traffic.FileInfo("video", message=traffic.message_tag(msg), document_key=hash("v.mp4"))
+        classes = {traffic.M+"FileLoader": Obj(getAttachFileName=lambda d: d.native_key),
+                   traffic.VIEWER: Obj(getInstance=lambda: viewer, hasInstance=lambda: True)}
+        with patch.object(traffic, "jclass", side_effect=classes.__getitem__), patch.object(
+                traffic, "preview_issue", return_value="") as check:
+            self.assertIs(traffic.visible_receiver(info)[0], receiver)
+            check.return_value = "protection"
+            self.assertEqual(traffic.visible_receiver(info), (None, "protection"))
+            check.return_value = ""
+            doc.native_key = "changed"
+            self.assertIsNone(traffic.visible_receiver(info)[0])
+            doc.native_key = "v.mp4"
+            receiver.getCurrentAccount = lambda: 2
+            self.assertIsNone(traffic.visible_receiver(info)[0])
+            receiver.getCurrentAccount = lambda: 1
+            receiver.getParentObject = lambda: None
+            self.assertIsNone(traffic.visible_receiver(info)[0])
+            receiver.getParentObject = lambda: msg
+            viewer.isVisible = lambda: False
+            self.assertIsNone(traffic.visible_receiver(info)[0])
+
+    def test_viewer_only_thumbnail_cleared_on_close_and_protection(self):
+        from unittest.mock import Mock
+        self.monitor.tracing = True
+        panel = traffic.FloatingMonitor(self.monitor)
+        panel.context, panel.density, panel.frame_params = object(), 1, Mock()
+        panel.colors = list(range(5))
+        panel._text, panel._background = Mock(), Mock()
+        slot = traffic.TransferViews(None, None, None, Mock(), None, None)
+        info = traffic.FileInfo("video", message=(1, 2, 3), document_key=12, cover_issue="spoiler")
+        row = traffic.Transfer(1, "down", info, 1, "")
+        panel.message = info.message
+        receiver = Mock()
+        with patch.object(traffic, "visible_receiver", return_value=(receiver, "")) as live, patch.object(
+                traffic, "jclass", return_value=Mock()), patch.object(traffic, "copy_cover", return_value=True) as copy:
+            panel._bind_cover(slot, row)
+            self.assertEqual(slot.reason, "")
+            live.return_value = None, "protection"
+            panel._bind_cover(slot, row)
+            self.assertEqual(slot.reason, "protection")
+            panel.message = None
+            panel._bind_cover(slot, row)
+            self.assertEqual(slot.reason, "spoiler")
+            self.assertEqual(copy.call_count, 1)
+            self.assertEqual(slot.icon.removeAllViews.call_count, 3)
 
     def test_static_chat_thumb_rechecks_cell_and_document(self):
         from unittest.mock import Mock

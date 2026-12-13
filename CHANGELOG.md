@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## Stream Saver 0.3.4 / Traffic Monitor 0.2.15 — Android test preview / 安卓测试预览
+
+- Retain verified streams across presentation changes. Gate new requests on pause and playback progress, including empty reader queues. Report available quality tiers.
+- 保留已核实的播放任务，按暂停状态和播放进度控制补充请求，显示可选画质。共享和手动下载仍交给客户端。
+- Reuse verified static viewer thumbnails while visible. Report missing previews directly in transfer rows.
+- 复用全屏播放器正在显示且已核实的静态缩略图，文件行直接显示缺图原因。
+
 ## Stream Saver 0.3.3 / Traffic Monitor 0.2.14 — Android test preview / 安卓测试预览
 
 - Support older message layers and missing quality helpers. Count distinct MP4 requests per playback. Respect sub-chunk budgets and retain exit state across deferred reader retries.

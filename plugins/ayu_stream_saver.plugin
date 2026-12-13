@@ -12,7 +12,7 @@ __id__ = "ayu_stream_saver"
 __name__ = "全屏播放省流 · Stream Saver"
 __description__ = "全屏优先缓存，按网络固定画质，限制预读并在退出时停止独占播放下载。 / Prefer cached video, pin quality by network and limit playback transfers."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.3.3"
+__version__ = "0.3.4"
 __category__ = ["media"]
 
 M = "org.telegram.messenger."
@@ -165,15 +165,15 @@ def playback_block(msg):
             or msg.isSecretMedia() or msg.needDrawBluredPreview()
             or ephemeral(msg) or live_photo(msg)):
         return "private"
-    if (msg.isRestrictedMessage or msg.isHiddenSensitive()
-            or (msg.hasMediaSpoilers() and not msg.isMediaSpoilersRevealed)
-            or any(str(r.reason) != "sensitive" for r in items(raw.restriction_reason))):
-        return "hidden"
     if int(msg.currentAccount) != int(jclass(M + "UserConfig").selectedAccount):
         return "account"
     did = int(msg.getDialogId())
     if not did or jclass(M + "DialogObject").isEncryptedDialog(jlong(did)):
         return "dialog"
+    if (msg.isRestrictedMessage or msg.isHiddenSensitive()
+            or (msg.hasMediaSpoilers() and not msg.isMediaSpoilersRevealed)
+            or any(str(r.reason) != "sensitive" for r in items(raw.restriction_reason))):
+        return "hidden"
     return ""
 
 
@@ -345,6 +345,7 @@ class QualityPolicy(MethodHook):
             p.prepares += 1
             p.actual = p.last_pick = p.gate = p.read_gate = p.network = "—"
             p.view_keys = p.startup = None
+            p.tracking = p.tiers = "—"
             if p.policy:
                 p.scope.goal = 0
         if not p.active or not (p.quality_ready or self.action in p.quality_hooks):
@@ -461,6 +462,33 @@ class Session:
     timing_failed: bool = False
     exit_time: float = 0
     native_buffer: bool = False
+    player: object = None
+    paused: bool = False
+    full: bool = False
+    position: int = -1
+    anchor_ms: int = -1
+    anchor_bytes: int = -1
+    budget: int = 0
+    progressed: float = 0
+    low_buffer: bool = False
+    probe_after: float = 0
+
+    def update_budget(self, position, buffered, duration, seconds):
+        # The reader can empty the file queue into Media3 even while paused.
+        # Count bytes received since the last seek against the playback clock.
+        now = monotonic()
+        if self.position < 0 or position < self.position - 500 or position > self.position + 2500:
+            self.anchor_ms, self.anchor_bytes, self.probe_after = position, -1, 0
+        if self.position != position:
+            self.progressed = now
+        self.position = position
+        self.low_buffer = buffered < 1500
+        self.full = buffered >= seconds * 1000
+        if duration > 0:
+            played = max(0, position - self.anchor_ms) / 1000
+            self.budget = max(1, int(self.video[2] * (seconds + played) / duration))
+        else:
+            self.budget = 0
 
     def rebind(self, reader, opened):
         # FileStreamLoadOperation.read can re-enter loadStreamFile while
@@ -705,7 +733,7 @@ class PlayerScope(MethodHook):
                     p.scope.goal = p.seconds * 1000
                 if self.preparing:
                     p.actual = p.last_pick = "URI"
-                    p.gate = p.read_gate = p.network = "—"
+                    p.gate = p.read_gate = p.network = p.tiers = p.tracking = "—"
                     p.begin_view(msg)
         except Exception as exc:
             p.error("URI player" if self.preparing else "Player builder", exc)
@@ -902,7 +930,8 @@ class StreamSaver(BasePlugin):
     quality_hooks = frozenset()
     lookups = start_picks = raw_reads = denied = closes = 0
 
-    gate = read_gate = actual = "—"
+    gate = read_gate = actual = tracking = tiers = "—"
+    paused_holds = clock_holds = retained = 0
 
     def allowed(self, msg):
         reason = playback_block(msg)
@@ -914,6 +943,10 @@ class StreamSaver(BasePlugin):
 
     def pick(self, choices, msg):
         target = self.network_target()
+        try:
+            self.tiers = "/".join(str(n) for n in sorted({tier(q) for q in choices if q.uris.size()})) or "—"
+        except Exception:
+            self.tiers = "—"
         try:
             if eligible(msg):
                 pick = choose(choices, msg, target)
@@ -971,7 +1004,8 @@ class StreamSaver(BasePlugin):
             return
         self.sessions, self.handles = {}, []
         self.quality_hooks = set()
-        self.gate = self.read_gate = self.actual = "—"
+        self.gate = self.read_gate = self.actual = self.tracking = self.tiers = "—"
+        self.paused_holds = self.clock_holds = self.retained = 0
         self.startup, self.bursts = None, 0
         self.view_keys, self.view_reads, self.network = None, set(), "—"
         self.lookups = self.start_picks = self.raw_reads = self.denied = self.closes = 0
@@ -1121,11 +1155,24 @@ class StreamSaver(BasePlugin):
         player, msg, visible = viewer_state(v)
         if not visible and not closing:
             return 0
-        if player is None or not self.allowed(msg) or msg.currentAccount != s.account:
+        if player is None or msg is None or msg.currentAccount != s.account:
             return 0
-        if not contains_video(msg, s.video):
+        reason = playback_block(msg)
+        # Revalidation may see a new visibility flag after native playback
+        # started. Only retain throttling of the previously verified stream.
+        # Never use this path to start playback, change sources or show media.
+        if reason:
+            if not (reason == "hidden" and s.valid_until and s.viewer == v
+                    and s.player == player and contains_video(msg, s.video)):
+                self.tracking = reason
+                return 0
+            self.retained += 1
+            self.tracking = "retained"
+        elif not contains_video(msg, s.video):
             return 0
-        s.viewer = v
+        else:
+            self.tracking = "matched"
+        s.viewer, s.player = v, player
         s.selected = False
         if s.closed:
             try:
@@ -1136,22 +1183,42 @@ class StreamSaver(BasePlugin):
         # A missing timing API must never discard a verified exit-cleanup session.
         if closing or not self.limit:
             return -1
-        seconds, buffered, playing = 0, 0, True
+        seconds, buffered, position = 0, 0, -1
+        try:
+            s.paused = not player.isPlaying()
+        except Exception as exc:
+            s.paused = False
+            self.timing_error(s, exc)
         try:
             seconds = float(msg.getDuration()) or player.getDuration() / 1000
-            playing = player.isPlaying()
-            if streaming(player):
-                position = player.getCurrentPosition()
-                end = player.getBufferedPosition()
-                if 0 <= position <= end:
+        except Exception as exc:
+            self.timing_error(s, exc)
+        try:
+            position = int(player.getCurrentPosition())
+            if position >= 0 and streaming(player):
+                end = int(player.getBufferedPosition())
+                if position <= end:
                     buffered = end - position
                     self.peak_ms = max(self.peak_ms, buffered)
         except Exception as exc:
-            if not s.timing_failed:
-                self.timing += 1
-                s.timing_failed = True
-                self.last_error = "Timing " + type(exc).__name__
-        return window(s.video[2], seconds, playing, self.seconds, buffered) if seconds > 0 else 1
+            self.timing_error(s, exc)
+        if position >= 0:
+            s.update_budget(position, buffered, seconds, self.seconds)
+            if not s.low_buffer and not s.full and not s.paused:
+                try:
+                    # Media3's rebuffer threshold may be higher than 1.5 s.
+                    s.low_buffer = bool(player.isBuffering())
+                except Exception:
+                    pass
+        else:
+            s.full, s.budget = False, 0
+        return window(s.video[2], seconds, not s.paused, self.seconds, buffered) if seconds > 0 else 1
+
+    def timing_error(self, s, exc):
+        if not s.timing_failed:
+            self.timing += 1
+            s.timing_failed = True
+            self.last_error = "Timing " + type(exc).__name__
 
     def release(self, s):
         if (self.stop and not s.queued and s.stream is not None
@@ -1278,6 +1345,11 @@ class StreamSaver(BasePlugin):
             return
         if not self.limit or not s.target or now > s.valid_until:
             return
+        # Stop issuing new work even if the decoder consumed all available
+        # bytes. The native wake will retry on resume, seek or unload.
+        if s.paused or s.full:
+            self.hold(s, param, "paused" if s.paused else "clock")
+            return
         # Out-of-order chunks can consume the entire reduced slot count.
         # Let the loader fetch any missing predecessor with its original capacity.
         if self.delayed is not None:
@@ -1291,7 +1363,22 @@ class StreamSaver(BasePlugin):
         ranges = f["notLoadedBytesRanges"].get(op)
         holes = [] if ranges is None else [(self.start.getLong(r), self.end.getLong(r))
                                             for r in items(ranges)]
-        ahead = contiguous(offset, size, f["downloadedBytes"].getLong(op), holes)
+        downloaded = f["downloadedBytes"].getLong(op)
+        ahead = contiguous(offset, size, downloaded, holes)
+        allowance = s.target
+        if s.budget:
+            if s.anchor_bytes < 0 or downloaded < s.anchor_bytes:
+                s.anchor_bytes = downloaded
+            left = s.budget - (downloaded - s.anchor_bytes)
+            if left <= 0:
+                # Variable bitrate and MP4 metadata can cost more than the
+                # mean. Allow progress if playback actually ran out of data.
+                if ahead or not s.low_buffer or now - s.progressed < 0.8 or now < s.probe_after:
+                    self.hold(s, param, "clock")
+                    return
+                s.probe_after = now + 0.5
+                left = chunk
+            allowance = min(allowance, left)
         # Near EOF or a bounded HLS range the entire remainder can be smaller
         # than a single accelerated chunk. Do not backfill old holes in that case.
         remaining = size - offset
@@ -1308,13 +1395,13 @@ class StreamSaver(BasePlugin):
             s.holding = False
             if self.capacity is not None:
                 native = self.capacity.getInt(op)
-                reduced = slots(min(s.target, remaining), ahead, chunk, native)
+                reduced = slots(min(allowance, remaining), ahead, chunk, native)
                 if 0 < reduced < native:
                     return self.capacity, native, reduced
             return
         self.hold(s, param)
 
-    def hold(self, s, param):
+    def hold(self, s, param, reason="ahead"):
         op = s.op
         # The native pacer checks paused/cancelling state itself. Queue its
         # next attempt before suppressing this one, including during unload.
@@ -1326,6 +1413,10 @@ class StreamSaver(BasePlugin):
             tick = self.pacer.get(op)
         self.queue.cancelRunnable(tick)
         if self.queue.postRunnable(tick, jlong(250)):
+            if reason == "paused":
+                self.paused_holds += 1
+            elif reason == "clock":
+                self.clock_holds += 1
             if not s.holding and not s.closed:
                 self.holds += 1
             s.holding = True
@@ -1359,6 +1450,10 @@ class StreamSaver(BasePlugin):
                 f"本次请求的 MP4 文件数 {files} · 选档 {self.gate} · 读取让出 {self.read_gate}" if zh else
                 f"v{__version__} · {self.network} · After prepare {self.actual}\n"
                 f"MP4 files requested {files} · Selection {self.gate} · Read skip {self.read_gate}")
+        body += (f"\n可选画质 {self.tiers} · 跟踪 {self.tracking} · 保留 {self.retained}"
+                 f"\n暂停拦截 {self.paused_holds} · 进度拦截 {self.clock_holds}" if zh else
+                 f"\nTiers {self.tiers} · Tracking {self.tracking} · Retained {self.retained}"
+                 f"\nPaused holds {self.paused_holds} · Clock holds {self.clock_holds}")
         body += "\n\n" + self.summary(zh) + "\n" + extra + "\n" + " ".join(sorted(self.quality_hooks))
         if self.last_error:
             body += "\n" + self.last_error

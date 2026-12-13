@@ -14,7 +14,7 @@ from ui.settings import Switch, Text
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
 __description__ = "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress."
-__version__ = "0.2.14"
+__version__ = "0.2.15"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -426,6 +426,13 @@ def attachments(media, loader):
 
 
 COVER_ISSUES = {
+    "hidden": ("原消息隐藏", "Hidden media"),
+    "spoiler": ("剧透遮罩", "Spoiler"),
+    "protection": ("消息禁止转发", "Forwarding restricted"),
+    "policy": ("消息有限制", "Message restricted"),
+    "local": ("本地封面暂不可用", "Local thumbnail unavailable"),
+    "binding": ("无法显示本地小图", "Thumbnail display failed"),
+    "unmatched": ("未匹配到原消息", "No matching message"),
     "restricted": ("消息受限或已隐藏", "Restricted or hidden media"),
     "type": ("不支持此媒体类型", "Unsupported media"),
     "account": ("账号或会话未核实", "Account or chat unavailable"),
@@ -441,7 +448,7 @@ def ephemeral(msg):
         return jclass(M + "MessageObject").isEphemeral(msg.messageOwner)
 
 
-def preview_issue(msg):
+def preview_issue(msg, visible=False):
     try:
         raw = msg.messageOwner
         media = raw.media
@@ -460,14 +467,21 @@ def preview_issue(msg):
                 return "restricted"
         else:
             return "type"
-        if (msg.isSecretMedia() or msg.needDrawBluredPreview()
-                or ephemeral(msg) or msg.isHiddenSensitive() or msg.hasMediaSpoilers()
-                or raw.noforwards or getattr(raw, "ayuNoforwards", False)
+        if (msg.isSecretMedia() or msg.needDrawBluredPreview() or ephemeral(msg)
                 or getattr(raw, "deleted", False) or getattr(raw, "ayuDeleted", False)
                 or getattr(msg, "deleted", False) or raw.ttl or raw.ttl_period or media.ttl_seconds
-                or not raw.restriction_reason.isEmpty() or not media.extended_media.isEmpty()
-                or not msg.canForwardMessage()):
+                or not media.extended_media.isEmpty()):
             return "restricted"
+        if raw.noforwards or getattr(raw, "ayuNoforwards", False) or not msg.canForwardMessage():
+            return "protection"
+        if msg.isHiddenSensitive() or getattr(msg, "isRestrictedMessage", False):
+            return "hidden"
+        if msg.hasMediaSpoilers() and not (visible and msg.isMediaSpoilersRevealed):
+            return "spoiler"
+        if not raw.restriction_reason.isEmpty():
+            if (not visible or raw.restriction_reason.size() > 32
+                    or any(str(r.reason) != "sensitive" for r in values(raw.restriction_reason))):
+                return "policy"
         account, did = int(msg.currentAccount), int(msg.getDialogId())
         if not did or account != int(jclass(M + "UserConfig").selectedAccount):
             return "account"
@@ -502,9 +516,17 @@ def missing_cover(info):
 
 def copy_cover(bitmap, image):
     # Never let the native cell or memory cache recycle our displayed copy.
-    if bitmap is None or bitmap.isRecycled() or not 0 < max(bitmap.getWidth(), bitmap.getHeight()) <= 640:
+    if bitmap is None or bitmap.isRecycled():
         return False
-    copy = bitmap.copy(jclass("android.graphics.Bitmap$Config").ARGB_8888, False)
+    w, h = int(bitmap.getWidth()), int(bitmap.getHeight())
+    if min(w, h) <= 0 or max(w, h) > 4096:
+        return False
+    if max(w, h) > 640:
+        scale = 160 / max(w, h)
+        copy = jclass("android.graphics.Bitmap").createScaledBitmap(
+            bitmap, max(1, round(w * scale)), max(1, round(h * scale)), True)
+    else:
+        copy = bitmap.copy(jclass("android.graphics.Bitmap$Config").ARGB_8888, False)
     if copy is None:
         return False
     image.setImageBitmap(copy)
@@ -515,7 +537,7 @@ def memory_cover(location, image):
     # SharedDocumentCell requests these filters. Look up existing entries only.
     try:
         cache = jclass(IMAGE).getInstance()
-        for name in ("40_40", "40_40_b"):
+        for name in ("40_40", "40_40_b", "b", None):
             drawable = cache.getImageFromMemory(location, None, name)
             if drawable is not None and copy_cover(drawable.getBitmap(), image):
                 return True
@@ -530,6 +552,32 @@ def cover_sizes(msg):
     yield from thumbnails(media)
     if cover is None or getattr(cover, "key", None) is None:
         yield from values(getattr(msg, "photoThumbs", None))
+
+
+def visible_receiver(info):
+    # Only a static thumbnail already presented by this visible viewer. A
+    # reused receiver or an edited message must not lend its cover to a row.
+    if info.message is None or (info.document_key is None and info.thumb_key is None):
+        return None, "unmatched"
+    cls = jclass(VIEWER)
+    viewer = cls.getInstance() if cls.hasInstance() else None
+    if viewer is None or not viewer.isVisible():
+        return None, "unmatched"
+    msg = viewer_message(viewer)
+    if msg is None or message_tag(msg) != info.message:
+        return None, "unmatched"
+    issue = preview_issue(msg, visible=True)
+    if issue:
+        return None, issue
+    receiver = viewer.centerImage
+    parent = receiver.getParentObject()
+    if parent is None or not parent.equals(msg) or receiver.getCurrentAccount() != msg.currentAccount:
+        return None, "unmatched"
+    loader = jclass(M + "FileLoader")
+    for name, doc, _ in attachments(msg.messageOwner.media, loader):
+        if hash(name) == (info.thumb_key if doc is None else info.document_key):
+            return receiver, ""
+    return None, "unmatched"
 
 
 def local_cover(info, image):
@@ -1896,11 +1944,6 @@ class FloatingMonitor:
                     body += "\n" + row.stamp
                 if not getattr(self.monitor, "tracing", True):
                     body += "\n" + self.t("媒体来源追踪已关闭", "Media tracing off")
-                elif info.message is None:
-                    body += "\n" + self.t("封面不可用 · 未匹配到原消息", "No cover · no matching message")
-                elif info.cover_ref is None:
-                    reason = COVER_ISSUES.get(info.cover_issue, ("未核实消息", "Message unverified"))
-                    body += "\n" + self.t("无封面 · ", "No cover · ") + self.t(*reason)
                 if info.from_queue:
                     body += "\n" + self.t("按原生下载列表匹配", "Matched in Telegram downloads")
                 elif info.inferred:
@@ -1927,7 +1970,18 @@ class FloatingMonitor:
             self._toggle_details(item.number)
 
     def _bind_cover(self, slot, item):
-        key = (item.number, item.info.message, item.info.kind, item.info.inferred, id(item.info.cover_ref), id(item.info.cell_ref)) if item else None
+        info = item.info if item else None
+        current = bool(item and item.direction == "down" and info.kind in ("video", "image")
+                       and self.message is not None and info.message == self.message
+                       and getattr(self.monitor, "tracing", False))
+        receiver, issue = None, ""
+        if current:
+            try:
+                receiver, issue = visible_receiver(info)
+            except Exception:
+                issue = "api"
+        key = (item.number, info.message, info.kind, info.inferred, id(info.cover_ref),
+               id(info.cell_ref), current, issue, info.cover_issue) if item else None
         now = monotonic()
         if slot.key == key:
             if not slot.retry_at or now < slot.retry_at:
@@ -1936,20 +1990,34 @@ class FloatingMonitor:
             slot.attempts = 0
         slot.retry_at = 0
         slot.key = key
+        slot.reason = ""
         slot.icon.removeAllViews()
         slot.icon.setVisibility(0 if item else 8)
         if not item:
             return
-        if item.info.cover_ref is not None:
+        slot.reason = info.cover_issue or ("unmatched" if info.message is None else "local")
+        if current and issue == "api" and info.cover_ref is None:
+            slot.reason = "api"
+        blocked = current and issue in ("restricted", "hidden", "spoiler", "protection", "policy", "account")
+        if blocked:
+            slot.reason = issue
+        elif receiver is not None or info.cover_ref is not None:
             try:
                 image = jclass("org.telegram.ui.Components.BackupImageView")(self.context)
                 image.setRoundRadius(self._dp(9))
-                if local_cover(item.info, image):
-                    slot.attempts = 0
+                shown = False
+                if receiver is not None:
+                    try:
+                        shown = copy_cover(receiver.getThumbBitmap(), image)
+                    except Exception:
+                        pass
+                if shown or (info.cover_ref is not None and local_cover(info, image)):
                     slot.icon.addView(image, self.frame_params(-1, -1))
+                    slot.attempts, slot.reason = 0, ""
                     return
+                slot.reason = "local"
             except Exception:
-                pass
+                slot.reason = "binding"
             slot.attempts += 1
             if slot.attempts < 4:
                 slot.retry_at = now + 2 ** slot.attempts
@@ -2014,8 +2082,10 @@ class FloatingMonitor:
             slot.row.setClickable(bool(item and item.direction == "down" and item.info.kind in ("video", "image")))
             slot.row.setVisibility(0)
             self._bind_cover(slot, item)
-            if item and item.number == self.expanded and slot.attempts and item.info.cover_ref is not None:
-                text += "\n" + self.t("本地封面暂不可用", "Local thumbnail unavailable")
+            if (item and slot.reason and item.direction == "down" and item.info.kind in ("video", "image")
+                    and getattr(self.monitor, "tracing", True)):
+                why = COVER_ISSUES.get(slot.reason, ("未核实消息", "Message unverified"))
+                text += "\n" + self.t("无封面 · ", "No cover · ") + self.t(*why)
             self._set_text(slot.title, heading)
             self._set_text(slot.detail, text)
             slot.detail.setVisibility(0 if text else 8)
@@ -2039,6 +2109,7 @@ class TransferViews:
     bar: object
     section: object
     attempts: int = 0
+    reason: str = ""
     retry_at: float = 0
     key: tuple | None = None
 

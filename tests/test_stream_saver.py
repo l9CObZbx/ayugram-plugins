@@ -499,6 +499,125 @@ class PlaybackPathTests(unittest.TestCase):
         self.assertEqual(self.p.errors, 0)
         return param
 
+    def test_visibility_change_during_pause_does_not_forget_verified_stream(self):
+        p = self.p
+        self.msg.getDuration = lambda: 958
+        self.docs[0].size = 888*m.MIB
+        self.player.getBufferedPosition = self.player.getCurrentPosition
+        self.select("prepare", self.choices, None)
+        op = self.start(self.docs[0], inner=True)
+        op.stream.offset = op.downloadedBytes
+        request = Obj(thisObject=op, setResult=Mock())
+        s = p.sessions[op]
+        with patch.object(m, "monotonic", return_value=100) as clock:
+            p.sample(s)
+            self.player.isPlaying = lambda: False
+            with patch.object(m, "playback_block", return_value="hidden"):
+                for step in range(1, 61):
+                    clock.return_value = 100 + step / 4
+                    p.sample(s)
+                    p.refill(s, request)
+                self.assertIs(p.sessions.get(op), s)
+                self.assertEqual(request.setResult.call_count, 60)
+                self.assertEqual((p.retained, p.paused_holds, p.matches), (60, 60, 1))
+                self.assertNotEqual(p.gate, "hidden")
+                m.PlayerReleased(p, True).after_hooked_method(Obj(thisObject=self.viewer, args=[True]))
+                op.stream.opened = False
+                m.Closed(p, False).after_hooked_method(Obj(thisObject=op.stream))
+                task = p.queue.postRunnable.call_args.args[0]
+                task.run()
+                op.cancel.assert_called_once_with()
+                self.assertEqual(p.stops, 1)
+
+    def test_no_new_ownership_while_hidden_or_after_player_replacement(self):
+        op = self.start(self.docs[2])
+        s = self.p.sessions[op]
+        with patch.object(m, "playback_block", return_value="hidden"):
+            self.p.sample(s)
+            self.assertEqual(s.valid_until, 0)
+        self.p.sample(s)
+        self.viewer.getVideoPlayer = lambda: object()
+        with patch.object(m, "playback_block", return_value="hidden"):
+            self.assertEqual(self.p.viewer_window(s), 0)
+        self.assertEqual(self.p.retained, 0)
+        op.cancel.assert_not_called()
+
+    def test_empty_reader_pause_resume_and_full_buffer(self):
+        op = self.start(self.docs[2])
+        s = self.p.sessions[op]
+        op.stream.offset = op.downloadedBytes
+        request = Obj(thisObject=op, setResult=Mock())
+        for playing, buffered, holds in [(False,0,1), (True,0,1), (True,10000,2), (True,1000,2)]:
+            self.player.isPlaying = lambda: playing
+            self.player.getBufferedPosition = lambda: 5000 + buffered
+            self.p.sample(s)
+            self.p.refill(s, request)
+            self.assertEqual(request.setResult.call_count, holds)
+        self.assertEqual((self.p.paused_holds, self.p.clock_holds), (1, 1))
+
+    def test_playback_clock_limits_a_reader_that_drains_every_chunk(self):
+        p = self.p
+        self.docs[0].size = 888*m.MIB
+        self.msg.getDuration = lambda: 958
+        op = self.start(self.docs[0])
+        op.currentDownloadChunkSize = m.MIB // 4
+        s = p.sessions[op]
+        position = 0
+        self.player.getCurrentPosition = self.player.getBufferedPosition = lambda: position
+        request = Obj(thisObject=op, setResult=Mock())
+        with patch.object(m, "monotonic", return_value=100) as clock:
+            p.sample(s)
+            initial = op.downloadedBytes
+            for i in range(543):
+                op.stream.offset = op.downloadedBytes
+                request.setResult.reset_mock()
+                p.refill(s, request)
+                if not request.setResult.called:
+                    op.downloadedBytes += op.currentDownloadChunkSize
+            budget = 888*m.MIB*10/958
+            self.assertGreaterEqual(op.downloadedBytes - initial, budget)
+            self.assertLess(op.downloadedBytes - initial, budget + op.currentDownloadChunkSize)
+            self.assertGreater(p.clock_holds, 0)
+            clock.return_value = 101
+            p.sample(s)
+            request.setResult.reset_mock()
+            p.refill(s, request)
+            request.setResult.assert_not_called()
+            p.refill(s, request)
+            request.setResult.assert_called_once_with(None)
+            position = 120000
+            p.sample(s)
+            request.setResult.reset_mock()
+            p.refill(s, request)
+            request.setResult.assert_not_called()
+            self.assertEqual(s.anchor_ms, position)
+
+    def test_variable_bitrate_rebuffer_allows_a_probe_with_two_seconds_left(self):
+        p = self.p
+        op = self.start(self.docs[2])
+        s = p.sessions[op]
+        op.stream.offset = op.downloadedBytes
+        self.player.getBufferedPosition = lambda: 7000
+        self.player.isBuffering = lambda: True
+        request = Obj(thisObject=op, setResult=Mock())
+        with patch.object(m, "monotonic", return_value=100) as clock:
+            p.sample(s)
+            s.anchor_bytes = 0
+            p.refill(s, request)
+            request.setResult.assert_called_once_with(None)
+            clock.return_value = 101
+            p.sample(s)
+            p.refill(s, request)
+            self.assertEqual(request.setResult.call_count, 1)
+            self.assertGreater(s.probe_after, 101)
+
+    def test_tiers_distinguish_single_original_from_network_target(self):
+        self.original.p = lambda: 1080
+        self.assertIs(self.select("prepare", array(self.original), None).args[1], self.original)
+        self.assertEqual((self.p.tiers, self.p.last_pick), ("1080", "1080p"))
+        self.assertIs(self.select("prepare", self.choices, None).args[1], self.low)
+        self.assertEqual(self.p.tiers, "480/720/1080")
+
     def test_start_auto_manual_and_same_height_codecs(self):
         self.assertIs(self.select("prepare", self.choices, self.original).args[1], self.low)
         self.select("manifest", self.choices).setResult.assert_called_once_with(None)
