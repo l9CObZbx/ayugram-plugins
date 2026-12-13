@@ -14,7 +14,7 @@ from ui.settings import Switch, Text
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
 __description__ = "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress."
-__version__ = "0.2.10"
+__version__ = "0.2.11"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -456,6 +456,51 @@ def safe_preview(msg):
         return False
 
 
+def viewer_message(viewer):
+    try:
+        return viewer.getCurrentMessageObject()
+    except AttributeError:
+        return field(VIEWER, "currentMessageObject").get(viewer)
+
+
+def missing_cover(info):
+    return info.cover_ref is None or info.cover_ref.get() is None
+
+
+def copy_cover(bitmap, image):
+    # Never let the native cell or memory cache recycle our displayed copy.
+    if bitmap is None or bitmap.isRecycled() or not 0 < max(bitmap.getWidth(), bitmap.getHeight()) <= 640:
+        return False
+    copy = bitmap.copy(jclass("android.graphics.Bitmap$Config").ARGB_8888, False)
+    if copy is None:
+        return False
+    image.setImageBitmap(copy)
+    return True
+
+
+def memory_cover(location, image):
+    # SharedDocumentCell requests these filters. Look up existing entries only.
+    try:
+        cache = jclass(IMAGE).getInstance()
+        for name in ("40_40", "40_40_b"):
+            drawable = cache.getImageFromMemory(location, None, name)
+            if drawable is not None and copy_cover(drawable.getBitmap(), image):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def cover_sizes(msg):
+    media = msg.messageOwner.media
+    cover = getattr(media, "video_cover", None)
+    if cover is not None and getattr(cover, "key", None) is None:
+        yield from values(getattr(cover, "sizes", None))
+    yield from thumbnails(media)
+    if cover is None or getattr(cover, "key", None) is None:
+        yield from values(getattr(msg, "photoThumbs", None))
+
+
 def local_cover(info, image):
     # Never hand a document or remote ImageLocation to the image loader.
     if info.cover_ref is None:
@@ -471,19 +516,18 @@ def local_cover(info, image):
             if cell is not None and cell.isAttachedToWindow() and cell.getMessage().equals(msg):
                 receiver = cell.getImageView().getImageReceiver()
                 drawable = receiver.getDrawable()
-                if str(drawable.getClass().getName()) == "android.graphics.drawable.BitmapDrawable":
-                    bitmap = drawable.getBitmap()
-                    if (not bitmap.isRecycled() and 0 < max(bitmap.getWidth(), bitmap.getHeight()) <= 640):
-                        # The cell and its cache can recycle their bitmap independently.
-                        copy = bitmap.copy(jclass("android.graphics.Bitmap$Config").ARGB_8888, False)
-                        if copy is not None:
-                            image.setImageBitmap(copy)
-                            return True
+                if (drawable is not None and str(drawable.getClass().getName()) == "android.graphics.drawable.BitmapDrawable"
+                        and copy_cover(drawable.getBitmap(), image)):
+                    return True
+                if copy_cover(receiver.getThumbBitmap(), image):
+                    return True
         except Exception:
             pass
     embedded = getattr(msg, "strippedThumb", None)
     stripped = None
-    thumbs = sorted(thumbnails(msg.messageOwner.media), key=lambda t: abs(max(int(t.w), int(t.h)) - 160))
+    thumbs = sorted((t for t in cover_sizes(msg) if t is not None),
+                    key=lambda t: abs(max(int(t.w), int(t.h)) - 160))
+    seen = set()
     for thumb in thumbs:
         try:
             if str(thumb.getClass().getSimpleName()) == "TL_photoStrippedSize":
@@ -493,6 +537,14 @@ def local_cover(info, image):
                 continue
             if info.thumb_key is not None and hash(str(loader.getAttachFileName(thumb))) != info.thumb_key:
                 continue
+            location = thumb.location
+            volume, local_id = getattr(location, "volume_id", 0), getattr(location, "local_id", 0)
+            if volume and local_id:
+                if (volume, local_id) in seen:
+                    continue
+                seen.add((volume, local_id))
+                if memory_cover(location, image):
+                    return True
             file = loader.getPathToAttach(thumb, True)
             if file is not None and file.isFile() and 0 < file.length() <= 1024 * 1024:
                 path = str(file.getAbsolutePath())
@@ -501,7 +553,12 @@ def local_cover(info, image):
                     return True
         except Exception:
             continue
-    bitmap = embedded.getBitmap() if embedded is not None else None
+    try:
+        bitmap = embedded.getBitmap() if embedded is not None else None
+        if bitmap is not None and bitmap.isRecycled():
+            bitmap = None
+    except Exception:
+        bitmap = None
     if bitmap is None and stripped is not None:
         bitmap = jclass(IMAGE).getStrippedPhotoBitmap(stripped.bytes, None)
     if bitmap is not None and not bitmap.isRecycled():
@@ -569,7 +626,7 @@ class NativeTransfers:
                   "int", lambda p: self.remember(p.args[0])))
         self._try("viewer", lambda: self.monitor.install(VIEWER, "setImageIndex",
                   ("int", "boolean", "boolean", "boolean"), "void",
-                  lambda p: self.remember(p.thisObject.getCurrentMessageObject()), after=True))
+                  lambda p: self.remember(viewer_message(p.thisObject)), after=True))
         self._try("queue", lambda: self.monitor.install(loader, "loadFile",
                   (doc, obj, "int", "int"), "void", lambda p: self.file(p, "file")))
         self._try("warmup", lambda: self.monitor.install(loader, "startVideoStream",
@@ -599,7 +656,7 @@ class NativeTransfers:
         with self.book.lock:
             pending = {k: r.number for k, r in self.book.files.items()
                        if k[0] == "down" and r.info.kind in ("video", "file", "image")
-                       and r.info.cover_ref is None}
+                       and missing_cover(r.info)}
         if not pending:
             return
         self.next_lookup = now + 5
@@ -630,7 +687,7 @@ class NativeTransfers:
                     row = self.book.files.get(key)
                     hint = self.book.contexts.get(key)
                     if (self.monitor.tracing and row and row.number == pending[key]
-                            and row.info.cover_ref is None and row.info.message in (None, tag)
+                            and missing_cover(row.info) and row.info.message in (None, tag)
                             and (not row.trace or row.trace.tag in (None, tag))
                             and (not hint or now - hint[0] > 45 or hint[1] == tag)):
                         row.info = replace(info, from_queue=True)
@@ -666,7 +723,7 @@ class NativeTransfers:
                     if row and row.info.inferred and conflict:
                         row.info = FileInfo(row.info.kind, height=row.info.height)
                     elif (row and not conflict and row.info.message in (None, tag)
-                          and (bound or (row.info.cover_ref is None and 0 <= now - row.seen <= 12))
+                          and (bound or (missing_cover(row.info) and 0 <= now - row.seen <= 12))
                           and row.info.kind in ("video", "file", "image")
                           and (not row.trace or row.trace.tag in (None, tag))):
                         row.info = self.describe(msg, name, row.info.kind, row.info.message is None or row.info.inferred)
@@ -996,7 +1053,7 @@ class FloatingMonitor:
             if host is None or not host.isAttachedToWindow():
                 return None
             try:
-                msg = viewer.getCurrentMessageObject()
+                msg = viewer_message(viewer)
                 if msg is not None:
                     self.message = message_tag(msg)
             except AttributeError:
@@ -1735,7 +1792,7 @@ class FloatingMonitor:
             self._toggle_details(item.number)
 
     def _bind_cover(self, slot, item):
-        key = (item.number, item.info.message, item.info.kind, item.info.inferred, item.info.cover_ref is not None, item.info.cell_ref is not None) if item else None
+        key = (item.number, item.info.message, item.info.kind, item.info.inferred, id(item.info.cover_ref), id(item.info.cell_ref)) if item else None
         now = monotonic()
         if slot.key == key:
             if not slot.retry_at or now < slot.retry_at:

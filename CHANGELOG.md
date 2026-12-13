@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Traffic Monitor 0.2.11 — Android test preview / 安卓测试预览
+
+- Recover the current message from the viewer field when its getter is unavailable. Refresh expired message references and reuse local video covers and native download thumbnails without requesting media.
+- 兼容播放器消息读取接口缺失的版本，重新匹配失效的消息引用。补查本地视频封面与原生下载列表缩略图缓存，不发起额外下载。
+
 ## Stream Saver 0.2.1 — Android test preview / 安卓测试预览
 
 - Recognize native preloads promoted to playback without a download token. Respect short range boundaries, watch deferred viewer releases and retain exit tracking on timing or refill errors. Show aggregate diagnostics and sampled peak player buffer.

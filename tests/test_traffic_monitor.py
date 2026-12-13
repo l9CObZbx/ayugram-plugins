@@ -538,6 +538,49 @@ class TrafficMonitorTests(unittest.TestCase):
             self.assertTrue(row.info.from_queue)
             self.assertIs(row.info.cover_ref.get(), msg)
             self.assertEqual(len(self.book.files), 1)
+            row.info = traffic.replace(row.info, cover_ref=Obj(get=lambda: None))
+            self.native.match_downloads(15)
+            self.assertIs(row.info.cover_ref.get(), msg)
+
+    def test_viewer_message_field_when_getter_missing(self):
+        msg, viewer = object(), Obj()
+        with patch.object(traffic, "field", return_value=Obj(get=lambda v: msg)) as field:
+            self.assertIs(traffic.viewer_message(viewer), msg)
+            field.assert_called_once_with(traffic.VIEWER, "currentMessageObject")
+            viewer.getCurrentMessageObject = lambda: None
+            self.assertIsNone(traffic.viewer_message(viewer))
+
+    def test_native_cover_memory_filters_and_access_guard(self):
+        from unittest.mock import Mock, call
+        location = Obj(volume_id=31, local_id=9)
+        thumb = Obj(w=90, h=160, location=location, getClass=lambda: Obj(getSimpleName=lambda: "TL_photoSize"))
+        media = Obj(document=Obj(thumbs=[]), video_cover=Obj(key=None, sizes=[thumb]))
+        msg = Obj(currentAccount=1, getDialogId=lambda: -1, getId=lambda: 5, messageOwner=Obj(media=media))
+        info = traffic.FileInfo("video", message=traffic.message_tag(msg), cover_ref=Obj(get=lambda: msg))
+        image, loader, cache, drawable = Mock(), Mock(), Mock(), Mock()
+        cache.getImageFromMemory.side_effect = [None, drawable]
+        bitmap = drawable.getBitmap.return_value
+        bitmap.isRecycled.return_value = False
+        bitmap.getWidth.return_value, bitmap.getHeight.return_value = 90, 160
+        classes = {traffic.IMAGE: Obj(getInstance=lambda: cache),
+                   traffic.M+"FileLoader": Obj(getInstance=lambda a: loader),
+                   "android.graphics.Bitmap$Config": Obj(ARGB_8888=1)}
+        with patch.object(traffic, "safe_preview", return_value=False) as safe, patch.object(
+                traffic, "jclass", side_effect=classes.__getitem__):
+            self.assertFalse(traffic.local_cover(info, image))
+            cache.getImageFromMemory.assert_not_called()
+            safe.return_value = True
+            self.assertTrue(traffic.local_cover(info, image))
+            self.assertEqual(cache.getImageFromMemory.call_args_list,
+                             [call(location, None, "40_40"), call(location, None, "40_40_b")])
+            image.setImageBitmap.assert_called_once_with(bitmap.copy.return_value)
+            loader.getPathToAttach.assert_not_called()
+            image.setImage.assert_not_called()
+            media.video_cover.key = b"private"
+            self.assertEqual(list(traffic.cover_sizes(msg)), [])
+            media.video_cover = None
+            msg.photoThumbs = [thumb]
+            self.assertEqual(list(traffic.cover_sizes(msg)), [thumb])
 
     def test_bound_download_cell_recovers_video_and_thumbnail_after_completion(self):
         from unittest.mock import Mock
