@@ -21,13 +21,13 @@
       "name": "全屏播放省流 · Stream Saver",
       "description": "调整全屏视频预缓冲，退出时停止独占的播放下载。 / Tune full-screen buffering and stop playback-only transfers on exit.",
       "author": "ayugram-plugins contributors",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "category": [
         "media"
       ],
       "file": "plugins/ayu_stream_saver.plugin",
-      "sha256": "2651e1c28218c85651d988169c9f5fc91362e6402e326284e9940bf236f93355",
-      "size": 25462
+      "sha256": "bc9e22e39b34f9c213d1f9f535d8b7064296d390f2e796d910ae04fe35665a1f",
+      "size": 30273
     },
     {
       "id": "ayu_traffic_monitor",

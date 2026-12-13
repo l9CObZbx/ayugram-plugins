@@ -12,7 +12,7 @@ __id__ = "ayu_stream_saver"
 __name__ = "全屏播放省流 · Stream Saver"
 __description__ = "调整全屏视频预缓冲，退出时停止独占的播放下载。 / Tune full-screen buffering and stop playback-only transfers on exit."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 __category__ = ["media"]
 
 M = "org.telegram.messenger."
@@ -43,6 +43,23 @@ def method(owner, name, args, result):
               and str(m.getReturnType().getName()) == result)
     match.setAccessible(True)
     return match
+
+
+def current_viewer():
+    cls = jclass(VIEWER)
+    try:
+        return cls.getInstance() if cls.hasInstance() else None
+    except AttributeError:
+        return field(VIEWER, "Instance").get(None)
+
+
+def viewer_state(v):
+    # Some Full builds expose the viewer fields, but not all three getters.
+    try:
+        return v.getVideoPlayer(), v.getCurrentMessageObject(), v.isVisible()
+    except AttributeError:
+        return (field(VIEWER, "videoPlayer").get(v), field(VIEWER, "currentMessageObject").get(v),
+                field(VIEWER, "isVisible").getBoolean(v))
 
 
 def key(doc):
@@ -141,6 +158,9 @@ class Session:
     generation: int = 0
     queued: bool = False
     selected: bool = False
+    timing_failed: bool = False
+    exit_time: float = 0
+    native_buffer: bool = False
 
 
 class ObserveLoad(MethodHook):
@@ -164,28 +184,42 @@ class ObserveLoad(MethodHook):
             paths = p.paths.get(param.thisObject)
             op = paths.get(name)
             s = p.sessions.get(op)
+            reader = stream is not None and stream != p.warm and str(stream.getClass().getName()) == STREAM
+            if reader:
+                p.reads += 1
             if op is not None and s is None:
-                return
+                # A native cacheType=10 preload has no UI download token. FileLoader
+                # promotes it in place, so inspect the flag BEFORE the original call.
+                if not (reader and op.isPreloadVideoOperation()
+                        and p.ui_paths.get(param.thisObject).get(name) is None):
+                    if reader:
+                        p.existing += 1
+                    return
             warm = stream is not None and stream == p.warm
-            if (stream is None or (not warm and str(stream.getClass().getName()) != STREAM)
+            if (stream is None or (not warm and not reader)
                     or str(a[11]).lower() != "false" or int(a[12]) != 0 or doc.key is not None
                     or str(doc.mime_type) != "video/mp4" or doc.size <= 0
                     or getattr(a[5], "putInDownloadsStore", False)):
+                if reader or s is not None:
+                    p.skipped += 1
                 p.sessions.pop(op, None)
                 return
             if s is not None:
                 if (key(doc) != s.video or (s.stream is not None and s.stream != stream
                         and (warm or p.opened.getBoolean(s.stream)))):
+                    p.skipped += 1
                     p.sessions.pop(op, None)
                 elif not warm:
                     s.stream, s.closed = stream, 0
                     s.generation += 1
                     s.queued = s.exiting = False
+                    s.exit_time = 0
                     self.pending = s
                 return
             account = p.account.getInt(param.thisObject)
             self.pending = paths, name, account, key(doc), None if warm else stream
-        except Exception:
+        except Exception as exc:
+            p.last_error = "Observe " + type(exc).__name__
             p.fallback()
 
     def after_hooked_method(self, param):
@@ -206,7 +240,8 @@ class ObserveLoad(MethodHook):
             s.ui_token = s.ui_paths.get(s.name)
             p.sessions[op] = s
             run_on_ui_thread(lambda: p.sample(s))
-        except Exception:
+        except Exception as exc:
+            p.last_error = "Attach " + type(exc).__name__
             p.fallback()
 
 
@@ -223,12 +258,11 @@ class PlayerScope(MethodHook):
             return
         try:
             player = param.thisObject
-            viewer = jclass(VIEWER)
-            if not viewer.hasInstance() or not player.isStreaming():
+            v = current_viewer()
+            if v is None or not player.isStreaming():
                 return
-            v = viewer.getInstance()
-            if (v.getVideoPlayer() == player and not p.inline.getBoolean(v)
-                    and eligible(v.getCurrentMessageObject())):
+            current, msg, _ = viewer_state(v)
+            if (player.equals(current) and not p.inline.getBoolean(v) and eligible(msg)):
                 p.scope.goal = p.seconds * 1000
         except Exception:
             p.errors += 1
@@ -268,7 +302,7 @@ class Closed(MethodHook):
 
     def after_hooked_method(self, param):
         p = self.p
-        if not p.active or not p.stop:
+        if not p.active or not (p.stop or p.limit):
             return
         try:
             obj = param.thisObject
@@ -282,6 +316,7 @@ class Closed(MethodHook):
                     continue
                 if self.viewer and s.viewer == obj:
                     s.exiting = True
+                    s.exit_time = monotonic()
                     s.target = 0
                     p.release(s)
                 elif not self.viewer and s.stream == obj:
@@ -290,6 +325,12 @@ class Closed(MethodHook):
                         p.release(s)
         except Exception:
             p.errors += 1
+
+
+class PlayerReleased(Closed):
+    def after_hooked_method(self, param):
+        if str(param.args[0]).lower() == "true":
+            super().after_hooked_method(param)
 
 
 class Release(dynamic_proxy(jclass("java.lang.Runnable"))):
@@ -311,7 +352,8 @@ class Release(dynamic_proxy(jclass("java.lang.Runnable"))):
                 s.op.cancel()  # Native cancel(false) keeps partial files.
                 p.sessions.pop(s.op, None)
                 p.stops += 1
-        except Exception:
+        except Exception as exc:
+            p.last_error = "Stop " + type(exc).__name__
             p.errors += 1
 
 
@@ -326,16 +368,21 @@ class Refill(MethodHook):
         self.stack.append(None)
         if not p.active or not p.sessions or not (p.limit or p.stop):
             return
+        s = None
         try:
             s = p.sessions.get(param.thisObject)
-            if s is not None:
+            if s is not None and not s.native_buffer:
                 cap = p.refill(s, param)
                 if cap is not None:
                     field, original, reduced = cap
                     self.stack[-1] = cap
                     field.setInt(s.op, jint(reduced))
-        except Exception:
-            p.fallback()
+        except Exception as exc:
+            # Scheduling is optional. Ownership checks in Release remain mandatory.
+            p.errors += 1
+            p.last_error = "Refill " + type(exc).__name__
+            if s is not None:
+                s.native_buffer = True
 
     def after_hooked_method(self, param):
         cap = self.stack.pop()
@@ -370,6 +417,10 @@ class StreamSaver(BasePlugin):
     stop = limit = True
     seconds = 10
     stops = players = 0
+    reads = existing = skipped = misses = timing = refills = blocked = 0
+    last_error = ""
+    peak_ms = 0
+    remaining = None
     capacity = delayed = None
     policy = False
 
@@ -387,6 +438,9 @@ class StreamSaver(BasePlugin):
             return
         self.sessions, self.handles = {}, []
         self.holds = self.errors = self.matches = self.stops = self.players = 0
+        self.reads = self.existing = self.skipped = self.misses = self.timing = self.refills = self.blocked = 0
+        self.last_error = ""
+        self.peak_ms = 0
         self.policy = False
         self.scope = local()
         try:
@@ -403,6 +457,10 @@ class StreamSaver(BasePlugin):
             self.inline = field(VIEWER, "isInline")
             self.opened = field(STREAM, "opened")
             self.cursor = field(STREAM, "currentOffset")
+            try:
+                self.remaining = field(STREAM, "bytesRemaining")
+            except Exception:
+                self.remaining = None
             self.start = field(OP + "$Range", "start")
             self.end = field(OP + "$Range", "end")
             self.fields = {n: field(OP, n) for n in (
@@ -431,6 +489,11 @@ class StreamSaver(BasePlugin):
             except Exception:
                 pass  # UI sampling also detects exit.
             try:
+                self.install(method(VIEWER, "releasePlayer", ("boolean",), "void"),
+                             PlayerReleased(self, True))
+            except Exception:
+                pass
+            try:
                 builder = method(BUILDER, "setBufferDurationsMs", ("int",) * 4, BUILDER)
                 scope = method(PLAYER, "ensurePlayerCreated", (), "void")
                 self.install(builder, BufferPolicy(self))
@@ -457,13 +520,12 @@ class StreamSaver(BasePlugin):
         self.sessions.clear()
 
     def viewer_window(self, s):
-        viewer = jclass(VIEWER)
-        if not viewer.hasInstance():
+        v = current_viewer()
+        if v is None or self.inline.getBoolean(v):
             return 0
-        v = viewer.getInstance()
-        if not v.isVisible() or self.inline.getBoolean(v):
+        player, msg, visible = viewer_state(v)
+        if not visible:
             return 0
-        player, msg = v.getVideoPlayer(), v.getCurrentMessageObject()
         if player is None or not eligible(msg) or msg.currentAccount != s.account:
             return 0
         media = msg.messageOwner.media
@@ -481,13 +543,25 @@ class StreamSaver(BasePlugin):
                 s.selected = current is not None and key(current) == s.video
             except Exception:
                 pass
-        seconds = float(msg.getDuration()) or player.getDuration() / 1000
-        if not self.limit or seconds <= 0:
-            return -1  # Matched without a buffer limit.
-        buffered = 0
-        if player.isStreaming():
-            buffered = max(0, player.getBufferedPosition() - player.getCurrentPosition())
-        return window(s.video[2], seconds, player.isPlaying(), self.seconds, buffered)
+        # A missing timing API must never discard a verified exit-cleanup session.
+        if not self.limit:
+            return -1
+        seconds, buffered, playing = 0, 0, True
+        try:
+            seconds = float(msg.getDuration()) or player.getDuration() / 1000
+            playing = player.isPlaying()
+            if player.isStreaming():
+                position = player.getCurrentPosition()
+                end = player.getBufferedPosition()
+                if 0 <= position <= end:
+                    buffered = end - position
+                    self.peak_ms = max(self.peak_ms, buffered)
+        except Exception as exc:
+            if not s.timing_failed:
+                self.timing += 1
+                s.timing_failed = True
+                self.last_error = "Timing " + type(exc).__name__
+        return window(s.video[2], seconds, playing, self.seconds, buffered) if seconds > 0 else 1
 
     def release(self, s):
         if (self.stop and not s.queued and s.stream is not None
@@ -525,12 +599,15 @@ class StreamSaver(BasePlugin):
                 s.closed = 0
                 expired = now > (s.valid_until + 10 if s.valid_until else s.created + 3)
             if expired:
+                if not s.valid_until and s.stream is not None:
+                    self.misses += 1
                 self.sessions.pop(s.op, None)
             else:
                 run_on_ui_thread(lambda: self.sample(s), 250)
-        except Exception:
+        except Exception as exc:
             self.sessions.pop(s.op, None)
             self.errors += 1
+            self.last_error = "Viewer " + type(exc).__name__
 
     def exclusive(self, s):
         op, f, stream = s.op, self.fields, s.stream
@@ -545,15 +622,21 @@ class StreamSaver(BasePlugin):
     def refill(self, s, param):
         # Runs on stageQueue. Never block a priority read, seek or metadata probe.
         op, f, stream = s.op, self.fields, s.stream
+        self.refills += 1
         if (not s.valid_until or not self.exclusive(s)
                 or f["streamPriorityStartOffset"].getLong(op)
                 or f["nextPartWasPreloaded"].getBoolean(op)):
+            self.blocked += 1
             return
         now = monotonic()
         if not self.opened.getBoolean(stream):
-            if (self.stop and s.closed and (now - s.closed < 1.5
+            if ((self.stop or self.limit) and s.closed and (now - s.closed < 1.5
                     or (s.selected and now <= s.valid_until))):
                 self.hold(s, param)
+            return
+        if self.stop and s.exiting and now - s.exit_time < 1.5:
+            # Deferred player release can leave the decoder open for another second.
+            self.hold(s, param)
             return
         if not self.limit or not s.target or now > s.valid_until:
             return
@@ -565,20 +648,27 @@ class StreamSaver(BasePlugin):
                 return
         offset, size = self.cursor.getLong(stream), s.video[2]
         chunk = f["currentDownloadChunkSize"].getInt(op)
-        if not 0 <= offset < size or chunk <= 0:
+        if not 0 <= offset <= size or chunk <= 0:
             return
         ranges = f["notLoadedBytesRanges"].get(op)
         holes = [] if ranges is None else [(self.start.getLong(r), self.end.getLong(r))
                                             for r in items(ranges)]
         ahead = contiguous(offset, size, f["downloadedBytes"].getLong(op), holes)
-        threshold = max(chunk, s.target // 2 if s.holding else s.target)
+        # Near EOF or a bounded HLS range the entire remainder can be smaller
+        # than a single accelerated chunk. Do not backfill old holes in that case.
+        remaining = size - offset
+        if self.remaining is not None:
+            length = self.remaining.getLong(stream)
+            if length >= 0:
+                remaining = min(remaining, length)
+        threshold = min(remaining, max(chunk, s.target // 2 if s.holding else s.target))
         if self.sessions.get(op) is not s or s.stream != stream:
             return
         if ahead < threshold:
             s.holding = False
             if self.capacity is not None:
                 native = self.capacity.getInt(op)
-                reduced = slots(s.target, ahead, chunk, native)
+                reduced = slots(min(s.target, remaining), ahead, chunk, native)
                 if 0 < reduced < native:
                     return self.capacity, native, reduced
             return
@@ -615,10 +705,18 @@ class StreamSaver(BasePlugin):
                    on_change=lambda value: setattr(self, "limit", bool(value))),
             Selector(key="seconds_index", default=1, text="提前缓冲目标" if zh else "Read-ahead target",
                      items=[f"{n} 秒" if zh else f"{n} seconds" for n in SECONDS], on_change=self.set_seconds),
-            Divider(text=("下次打开视频时完整生效。下载加速、大分片和已发请求可能使缓冲超过目标。手动下载优先。"
-                          if zh else "Reopen the video to apply all changes. Boost, large chunks and pending requests can exceed the target. Manual downloads take priority.")),
+            Divider(text=("下次打开视频时完整生效。统计从插件启用时累计。下载加速、大分片和已发请求可能使缓冲超过目标。手动下载优先。"
+                          if zh else "Reopen the video to apply changes. Stats since plugin load. Boost, large chunks and pending requests can exceed the target. Manual downloads take priority.")),
             Text(text=(f"匹配视频流 {self.matches} · 暂缓 {self.holds} · 请求停止 {self.stops}" if zh else
                        f"Streams {self.matches} · Holds {self.holds} · Stop requests {self.stops}")),
+            Text(text=(f"播放器提前缓冲峰值 {self.peak_ms / 1000:.1f} 秒" if zh else
+                       f"Peak player buffer {self.peak_ms / 1000:.1f} s") if self.peak_ms else
+                      ("未读到播放器缓冲时长" if zh else "Player buffer not measured")),
+            Divider(text=(f"视频读取 {self.reads} · 已有任务 {self.existing} · 让出 {self.skipped} · 未匹配 {self.misses}\n"
+                          f"补充回调 {self.refills} · 跳过 {self.blocked} · 进度不可用 {self.timing}" if zh else
+                          f"Video reads {self.reads} · Existing {self.existing} · Passed {self.skipped} · Unmatched {self.misses}\n"
+                          f"Refills {self.refills} · Skipped {self.blocked} · Timing unavailable {self.timing}") +
+                         ("\n" + self.last_error if self.last_error else "")),
             Divider(text=(("播放器 " + (str(self.players) if self.policy else "原生") + f" · 异常 {self.errors}") if zh else
                           "Player " + (str(self.players) if self.policy else "native") + f" · Errors {self.errors}")),
         ]

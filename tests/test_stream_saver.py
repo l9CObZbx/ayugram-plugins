@@ -302,9 +302,79 @@ class SaverTests(unittest.TestCase):
         viewer = Obj(hasInstance=lambda: True, getInstance=lambda: v)
         with patch.object(m, "jclass", return_value=viewer), patch.object(m, "eligible", return_value=True):
             self.assertEqual(self.p.viewer_window(s), 2*m.MIB)
+            v.getVideoPlayer = lambda: Obj(isStreaming=lambda: True, isPlaying=lambda: True,
+                                          getCurrentPosition=lambda: 22000, getBufferedPosition=lambda: 28000)
+            self.assertEqual(self.p.viewer_window(s), int(0.8*m.MIB))
+            self.assertEqual(self.p.peak_ms, 6000)
             v.inline = True
             self.assertEqual(self.p.viewer_window(s), 0)
             v.inline, msg.currentAccount = False, 0
             self.assertEqual(self.p.viewer_window(s), 0)
             msg.currentAccount, alt.id = 1, 99
             self.assertEqual(self.p.viewer_window(s), 0)
+
+    def test_promoted_preload_only_without_manual_token(self):
+        self.loader.paths["video"] = self.op
+        self.op.isPreloadVideoOperation = lambda: True
+        self.load(self.stream)
+        self.assertFalse(self.p.sessions)
+        self.loader.tokens.clear()
+        self.load(self.stream)
+        self.assertIn(self.op, self.p.sessions)
+        self.assertFalse(self.p.exclusive(self.p.sessions[self.op]))
+        self.load(None)
+        self.assertFalse(self.p.sessions)
+
+    def test_missing_timing_and_viewer_getters_still_cancel(self):
+        s = self.ready()
+        media = Obj(document=Obj(dc_id=4, id=50, size=100*m.MIB))
+        msg = Obj(currentAccount=1, messageOwner=Obj(media=media), getDuration=lambda: 500)
+        v = Obj(inline=False, isVisible=True, currentMessageObject=msg, videoPlayer=Obj())
+        self.p.inline = Field("inline")
+        with patch.object(m, "current_viewer", return_value=v), patch.object(m, "field", side_effect=lambda _, name: Field(name)), patch.object(m, "eligible", return_value=True):
+            self.p.sample(s)
+        self.assertEqual(self.p.timing, 1)
+        self.assertIs(s.viewer, v)
+        self.assertEqual(s.target, 2*m.MIB)
+        self.close(s).run()
+        self.op.cancel.assert_called_once_with()
+
+    def test_short_range_does_not_fill_unrelated_holes(self):
+        s = self.ready()
+        self.p.remaining = Field("remaining")
+        self.stream.remaining = 32768
+        self.op.downloadedBytes = 32768
+        self.op.currentDownloadChunkSize = m.MIB
+        self.p.refill(s, self.param)
+        self.param.setResult.assert_called_once_with(None)
+        self.stream.remaining = m.MIB
+        self.p.refill(s, self.param)
+        self.assertFalse(s.holding)
+
+    def test_refill_exception_keeps_cleanup(self):
+        s = self.ready()
+        self.p.cursor = Field("missing")
+        hook = m.Refill(self.p)
+        hook.before_hooked_method(self.param)
+        hook.after_hooked_method(self.param)
+        self.assertTrue(s.native_buffer)
+        self.param.setResult.assert_not_called()
+        self.close(s).run()
+        self.op.cancel.assert_called_once_with()
+
+    def test_deferred_player_release_stops_refill_before_decoder_close(self):
+        s = self.ready()
+        self.p.inline = Field("inline")
+        s.viewer = Obj(inline=False)
+        self.op.downloadedBytes = 0
+        hook = m.PlayerReleased(self.p, True)
+        hook.after_hooked_method(Obj(thisObject=s.viewer, args=[False]))
+        self.assertFalse(s.exiting)
+        hook.after_hooked_method(Obj(thisObject=s.viewer, args=[True]))
+        self.p.refill(s, self.param)
+        self.param.setResult.assert_called_once_with(None)
+        self.op.cancel.assert_not_called()
+        self.stream.opened = False
+        m.Closed(self.p, False).after_hooked_method(Obj(thisObject=self.stream))
+        self.p.queue.postRunnable.call_args.args[0].run()
+        self.op.cancel.assert_called_once_with()

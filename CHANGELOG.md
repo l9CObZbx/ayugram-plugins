@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Stream Saver 0.2.1 — Android test preview / 安卓测试预览
+
+- Recognize native preloads promoted to playback without a download token. Respect short range boundaries, watch deferred viewer releases and retain exit tracking on timing or refill errors. Show aggregate diagnostics and sampled peak player buffer.
+- 识别没有下载标记、转为播放的原生预加载任务。按实际剩余范围限制补充，监听播放器延迟释放。读取进度或调度失败时保留退出检查。设置页增加累计统计和播放器提前缓冲峰值。
+
 ## Stream Saver 0.2.0 — Android test preview / 安卓测试预览
 
 - Track viewer and stream closure independently of network callbacks. Recheck ownership before requesting cancellation. Add independent stop and buffer switches, scoped Media3 targets and temporary per-refill concurrency limits.
