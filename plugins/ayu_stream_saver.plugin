@@ -1,17 +1,18 @@
 """Limit speculative refills for private full-screen video streams."""
 from dataclasses import dataclass
+from threading import local
 from time import monotonic
 
 from android_utils import run_on_ui_thread
 from base_plugin import BasePlugin, MethodHook
-from java import dynamic_proxy, jclass, jlong
-from ui.settings import Divider, Text
+from java import dynamic_proxy, jclass, jint, jlong
+from ui.settings import Divider, Selector, Switch, Text
 
 __id__ = "ayu_stream_saver"
 __name__ = "全屏播放省流 · Stream Saver"
-__description__ = "全屏看在线视频时按需补充缓存，手动下载优先。 / Reduce full-screen video read-ahead. Explicit downloads take priority."
+__description__ = "调整全屏视频预缓冲，退出时停止独占的播放下载。 / Tune full-screen buffering and stop playback-only transfers on exit."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __category__ = ["media"]
 
 M = "org.telegram.messenger."
@@ -23,6 +24,9 @@ STREAM = M + "FileStreamLoadOperation"
 LOAD = (TL + "Document", M + "SecureDocument", M + "WebFile",
         TL + "TL_fileLocationToBeDeprecated", M + "ImageLocation", "java.lang.Object",
         "java.lang.String", "long", "int", M + "FileLoadOperationStream", "long", "boolean", "int")
+PLAYER = "org.telegram.ui.Components.VideoPlayer"
+BUILDER = "androidx.media3.exoplayer.DefaultLoadControl$Builder"
+SECONDS = (5, 10, 20, 30)
 MIB = 1024 * 1024
 
 
@@ -50,9 +54,15 @@ def items(values):
         yield values.get(i)
 
 
-def window(size, seconds, playing):
-    # Additional contiguous data beyond the decoder's read cursor.
-    return max(MIB // 2, min(4 * MIB, int(size * 10 / seconds))) if playing else MIB // 4
+def window(size, seconds, playing, goal=10, buffered_ms=0):
+    # Only spend the time left after Media3's own buffer. Keep the old byte ceiling.
+    remaining = max(0, goal - buffered_ms / 1000)
+    return max(1, min(4 * MIB, int(size * remaining / seconds))) if playing else 1
+
+
+def slots(target, ahead, chunk, native):
+    # Total slots, not additional slots. Native code subtracts in-flight requests.
+    return min(native, max(1, (target - ahead + chunk - 1) // chunk))
 
 
 def contiguous(offset, size, downloaded, holes):
@@ -126,6 +136,11 @@ class Session:
     ui_paths: object = None
     ui_token: object = None
     wake: object = None
+    viewer: object = None
+    exiting: bool = False
+    generation: int = 0
+    queued: bool = False
+    selected: bool = False
 
 
 class ObserveLoad(MethodHook):
@@ -138,7 +153,7 @@ class ObserveLoad(MethodHook):
     def before_hooked_method(self, param):
         self.pending = None
         p = self.p
-        if not p.active:
+        if not p.active or not (p.limit or p.stop or p.sessions):
             return
         try:
             a = param.args
@@ -164,6 +179,8 @@ class ObserveLoad(MethodHook):
                     p.sessions.pop(op, None)
                 elif not warm:
                     s.stream, s.closed = stream, 0
+                    s.generation += 1
+                    s.queued = s.exiting = False
                     self.pending = s
                 return
             account = p.account.getInt(param.thisObject)
@@ -193,21 +210,142 @@ class ObserveLoad(MethodHook):
             p.fallback()
 
 
-class Refill(MethodHook):
+class PlayerScope(MethodHook):
+    """The builder is local to ensurePlayerCreated. Never change unrelated builders."""
     def __init__(self, plugin):
         super().__init__()
         self.p = plugin
 
     def before_hooked_method(self, param):
         p = self.p
-        if not p.active or not p.sessions:
+        p.scope.goal = 0
+        if not p.active or not p.limit:
+            return
+        try:
+            player = param.thisObject
+            viewer = jclass(VIEWER)
+            if not viewer.hasInstance() or not player.isStreaming():
+                return
+            v = viewer.getInstance()
+            if (v.getVideoPlayer() == player and not p.inline.getBoolean(v)
+                    and eligible(v.getCurrentMessageObject())):
+                p.scope.goal = p.seconds * 1000
+        except Exception:
+            p.errors += 1
+
+    def after_hooked_method(self, param):
+        self.p.scope.goal = 0
+
+
+class BufferPolicy(MethodHook):
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def before_hooked_method(self, param):
+        p = self.p
+        goal = getattr(p.scope, "goal", 0)
+        if not goal or not p.active or not p.limit:
+            return
+        p.scope.goal = 0
+        try:
+            a = param.args
+            low, high, start, restart = map(int, a)
+            # Preserve startup/rebuffer requirements and never increase native limits.
+            if 0 <= max(start, restart) <= low <= high:
+                floor = max(start, restart, min(4000, goal // 2))
+                a[0] = jint(min(low, floor))
+                a[1] = jint(min(high, max(goal, floor)))
+                p.players += 1
+        except Exception:
+            p.errors += 1
+
+
+class Closed(MethodHook):
+    def __init__(self, plugin, viewer):
+        super().__init__()
+        self.p, self.viewer = plugin, viewer
+
+    def after_hooked_method(self, param):
+        p = self.p
+        if not p.active or not p.stop:
+            return
+        try:
+            obj = param.thisObject
+            if self.viewer and p.inline.getBoolean(obj):
+                for s in list(p.sessions.values()):
+                    if s.viewer == obj:
+                        p.sessions.pop(s.op, None)
+                return
+            for s in list(p.sessions.values()):
+                if not s.valid_until:
+                    continue
+                if self.viewer and s.viewer == obj:
+                    s.exiting = True
+                    s.target = 0
+                    p.release(s)
+                elif not self.viewer and s.stream == obj:
+                    s.closed = monotonic()
+                    if s.exiting:
+                        p.release(s)
+        except Exception:
+            p.errors += 1
+
+
+class Release(dynamic_proxy(jclass("java.lang.Runnable"))):
+    def __init__(self, plugin, session):
+        super().__init__()
+        self.p, self.s, self.generation = plugin, session, session.generation
+
+    def run(self):
+        p, s = self.p, self.s
+        if not p.active or p.sessions.get(s.op) is not s or s.generation != self.generation:
+            return
+        s.queued = False
+        try:
+            if (not p.stop or not s.valid_until or not (s.exiting or s.closed)
+                    or p.opened.getBoolean(s.stream) or not p.exclusive(s)
+                    or s.ui_token is None or s.ui_paths.get(s.name) != s.ui_token):
+                return
+            if p.sessions.get(s.op) is s and s.generation == self.generation:
+                s.op.cancel()  # Native cancel(false) keeps partial files.
+                p.sessions.pop(s.op, None)
+                p.stops += 1
+        except Exception:
+            p.errors += 1
+
+
+class Refill(MethodHook):
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+        self.stack = []  # startDownloadRequest is serialized on stageQueue.
+
+    def before_hooked_method(self, param):
+        p = self.p
+        self.stack.append(None)
+        if not p.active or not p.sessions or not (p.limit or p.stop):
             return
         try:
             s = p.sessions.get(param.thisObject)
             if s is not None:
-                p.refill(s, param)
+                cap = p.refill(s, param)
+                if cap is not None:
+                    field, original, reduced = cap
+                    self.stack[-1] = cap
+                    field.setInt(s.op, jint(reduced))
         except Exception:
             p.fallback()
+
+    def after_hooked_method(self, param):
+        cap = self.stack.pop()
+        if cap is not None:
+            field, original, reduced = cap
+            try:
+                if field.getInt(param.thisObject) == reduced:
+                    field.setInt(param.thisObject, jint(original))
+            except Exception:
+                self.p.fallback()
 
 
 class LegacyWake(dynamic_proxy(jclass("java.lang.Runnable"))):
@@ -229,13 +367,32 @@ class LegacyWake(dynamic_proxy(jclass("java.lang.Runnable"))):
 
 class StreamSaver(BasePlugin):
     active = False
+    stop = limit = True
+    seconds = 10
+    stops = players = 0
+    capacity = delayed = None
+    policy = False
+
+    def install(self, target, callback):
+        handle = self.hook_method(target, callback)
+        if handle is None:
+            raise RuntimeError()
+        self.handles.append(handle)
+
+    def set_seconds(self, index):
+        self.seconds = SECONDS[index] if type(index) is int and 0 <= index < len(SECONDS) else 10
 
     def on_plugin_load(self):
         if self.active:
             return
         self.sessions, self.handles = {}, []
-        self.holds = self.errors = self.matches = 0
+        self.holds = self.errors = self.matches = self.stops = self.players = 0
+        self.policy = False
+        self.scope = local()
         try:
+            self.stop = bool(self.get_setting("stop_on_exit", True))
+            self.limit = bool(self.get_setting("limit_buffer", True))
+            self.set_seconds(self.get_setting("seconds_index", 1))
             self.paths = field(LOADER, "loadOperationPaths")
             self.account = field(M + "BaseController", "currentAccount")
             self.ui_paths = field(LOADER, "loadOperationPathsUI")
@@ -260,13 +417,27 @@ class StreamSaver(BasePlugin):
                 self.pacer = None
             self.downloading = field(OP, "stateDownloading").getInt(None)
             self.queue = jclass(M + "Utilities").stageQueue
-            for target, callback in (
-                    (method(LOADER, "loadFileInternal", LOAD, OP), ObserveLoad(self)),
-                    (self.request, Refill(self))):
-                handle = self.hook_method(target, callback)
-                if handle is None:
-                    raise RuntimeError()
-                self.handles.append(handle)
+            try:
+                self.delayed = field(OP, "delayedRequestInfos")
+                self.capacity = field(OP, "currentMaxDownloadRequests")
+            except Exception:
+                self.capacity = None
+            self.install(method(LOADER, "loadFileInternal", LOAD, OP), ObserveLoad(self))
+            self.install(self.request, Refill(self))
+            self.install(method(STREAM, "close", (), "void"), Closed(self, False))
+            try:
+                self.install(method(VIEWER, "onPhotoClosed", (VIEWER + "$PlaceProviderObject",), "void"),
+                             Closed(self, True))
+            except Exception:
+                pass  # UI sampling also detects exit.
+            try:
+                builder = method(BUILDER, "setBufferDurationsMs", ("int",) * 4, BUILDER)
+                scope = method(PLAYER, "ensurePlayerCreated", (), "void")
+                self.install(builder, BufferPolicy(self))
+                self.install(scope, PlayerScope(self))
+                self.policy = True
+            except Exception:
+                pass  # Keep native player buffer, still manage downloader.
             self.active = True
         except Exception:
             self.on_plugin_unload()
@@ -299,90 +470,122 @@ class StreamSaver(BasePlugin):
         if key(media.document) != s.video and not any(
                 d is not None and key(d) == s.video for d in items(media.alt_documents)):
             return 0
+        if getattr(msg, "putInDownloadsStore", False):
+            self.sessions.pop(s.op, None)
+            return 0
+        s.viewer = v
+        s.selected = False
+        if s.closed:
+            try:
+                current = player.getCurrentDocument()
+                s.selected = current is not None and key(current) == s.video
+            except Exception:
+                pass
         seconds = float(msg.getDuration()) or player.getDuration() / 1000
-        return window(s.video[2], seconds, player.isPlaying()) if seconds > 0 else 0
+        if not self.limit or seconds <= 0:
+            return -1  # Matched without a buffer limit.
+        buffered = 0
+        if player.isStreaming():
+            buffered = max(0, player.getBufferedPosition() - player.getCurrentPosition())
+        return window(s.video[2], seconds, player.isPlaying(), self.seconds, buffered)
+
+    def release(self, s):
+        if (self.stop and not s.queued and s.stream is not None
+                and not self.opened.getBoolean(s.stream)):
+            s.queued = True
+            if not self.queue.postRunnable(Release(self, s), jlong(0)):
+                s.queued = False
 
     def sample(self, s):
-        # PhotoViewer and player state are confined to the UI thread.
+        # UI state can vanish before the decoder closes. Keep watching independently
+        # of the next network callback, including when the native pacer goes idle.
         try:
             if not self.active or self.sessions.get(s.op) is not s:
                 return
             now = monotonic()
-            if s.paths.get(s.name) != s.op:
+            if s.paths.get(s.name) != s.op or (s.viewer is not None and self.inline.getBoolean(s.viewer)):
                 self.sessions.pop(s.op, None)
                 return
-            target = self.viewer_window(s) if s.stream is not None else 0
+            target = self.viewer_window(s) if s.stream is not None and not s.exiting else 0
             if target:
                 if not s.valid_until:
                     self.matches += 1
-                s.target, s.valid_until = target, now + 1.2
-            elif s.valid_until and self.opened.getBoolean(s.stream):
+                s.target, s.valid_until = max(0, target), now + 1.2
+            else:
                 s.target = 0
-                if now <= s.valid_until:
-                    run_on_ui_thread(lambda: self.sample(s), 250)
-                    return
+            if s.valid_until and not self.opened.getBoolean(s.stream):
+                if not s.closed:
+                    s.closed = now
+                # Close/open pairs are normal during seeks and HLS segment changes.
+                waiting = bool(target and s.selected and not s.exiting)
+                if not waiting and (s.exiting or now - s.closed >= 1.2):
+                    self.release(s)
+                expired = not waiting and not s.queued and now - s.closed > 5
+            else:
+                s.closed = 0
+                expired = now > (s.valid_until + 10 if s.valid_until else s.created + 3)
+            if expired:
                 self.sessions.pop(s.op, None)
-                return
-            elif not s.valid_until and now - s.created > 3:
-                self.sessions.pop(s.op, None)
-                return
-            elif s.valid_until and now > s.valid_until + 2:
-                self.sessions.pop(s.op, None)
-                return
-            run_on_ui_thread(lambda: self.sample(s), 250)
+            else:
+                run_on_ui_thread(lambda: self.sample(s), 250)
         except Exception:
             self.sessions.pop(s.op, None)
             self.errors += 1
 
-    def refill(self, s, param):
-        # Runs on stageQueue. The public range query waits on this very queue.
-        now = monotonic()
+    def exclusive(self, s):
         op, f, stream = s.op, self.fields, s.stream
-        if (not s.valid_until or stream is None or op.isPaused() or getattr(op, "isStory", False)
+        if (stream is None or op.isPaused() or getattr(op, "isStory", False)
                 or op.isPreloadVideoOperation() or f["state"].getInt(op) != self.downloading
-                or f["streamPriorityStartOffset"].getLong(op)
-                or f["nextPartWasPreloaded"].getBoolean(op)
-                or f["stream"].get(op) != stream or s.paths.get(s.name) != op):
-            return
+                or f["stream"].get(op) != stream or s.paths.get(s.name) != op
+                or s.ui_token is None or s.ui_paths.get(s.name) != s.ui_token):
+            return False
         listeners = f["streamListeners"].get(op)
-        if listeners is not None and any(x != stream and x != self.warm for x in items(listeners)):
+        return listeners is None or all(x == stream or x == self.warm for x in items(listeners))
+
+    def refill(self, s, param):
+        # Runs on stageQueue. Never block a priority read, seek or metadata probe.
+        op, f, stream = s.op, self.fields, s.stream
+        if (not s.valid_until or not self.exclusive(s)
+                or f["streamPriorityStartOffset"].getLong(op)
+                or f["nextPartWasPreloaded"].getBoolean(op)):
             return
+        now = monotonic()
         if not self.opened.getBoolean(stream):
-            if now > s.valid_until + 1.5:
+            if (self.stop and s.closed and (now - s.closed < 1.5
+                    or (s.selected and now <= s.valid_until))):
+                self.hold(s, param)
+            return
+        if not self.limit or not s.target or now > s.valid_until:
+            return
+        # Out-of-order chunks can consume the entire reduced slot count.
+        # Let the loader fetch any missing predecessor with its original capacity.
+        if self.delayed is not None:
+            delayed = self.delayed.get(op)
+            if delayed is not None and delayed.size():
                 return
-            # Allow the data source to close and reopen during seeks. Never
-            # delete partial data or cancel a stream taken over by a download.
-            if not s.closed:
-                if now > s.valid_until:
-                    return
-                s.closed = now
-            if now - s.closed >= 1.0:
-                if (self.sessions.get(op) is s and s.stream == stream
-                        and s.ui_token is not None and s.ui_paths.get(s.name) == s.ui_token
-                        and not self.opened.getBoolean(stream) and f["stream"].get(op) == stream):
-                    op.cancel()
-                    self.sessions.pop(op, None)
-                    param.setResult(None)
-                return
-        else:
-            s.closed = 0
-            if now > s.valid_until or s.target <= 0:
-                return
-            offset = self.cursor.getLong(stream)
-            size = s.video[2]
-            if not 0 <= offset < size:
-                return
-            ranges = f["notLoadedBytesRanges"].get(op)
-            holes = [] if ranges is None else [(self.start.getLong(r), self.end.getLong(r))
-                                                for r in items(ranges)]
-            ahead = contiguous(offset, size, f["downloadedBytes"].getLong(op), holes)
-            threshold = max(f["currentDownloadChunkSize"].getInt(op),
-                            s.target // 2 if s.holding else s.target)
-            if ahead < threshold:
-                s.holding = False
-                return
+        offset, size = self.cursor.getLong(stream), s.video[2]
+        chunk = f["currentDownloadChunkSize"].getInt(op)
+        if not 0 <= offset < size or chunk <= 0:
+            return
+        ranges = f["notLoadedBytesRanges"].get(op)
+        holes = [] if ranges is None else [(self.start.getLong(r), self.end.getLong(r))
+                                            for r in items(ranges)]
+        ahead = contiguous(offset, size, f["downloadedBytes"].getLong(op), holes)
+        threshold = max(chunk, s.target // 2 if s.holding else s.target)
         if self.sessions.get(op) is not s or s.stream != stream:
             return
+        if ahead < threshold:
+            s.holding = False
+            if self.capacity is not None:
+                native = self.capacity.getInt(op)
+                reduced = slots(s.target, ahead, chunk, native)
+                if 0 < reduced < native:
+                    return self.capacity, native, reduced
+            return
+        self.hold(s, param)
+
+    def hold(self, s, param):
+        op = s.op
         # The native pacer checks paused/cancelling state itself. Queue its
         # next attempt before suppressing this one, including during unload.
         if self.pacer is None:
@@ -406,8 +609,16 @@ class StreamSaver(BasePlugin):
         if not self.active:
             return [Text(text="当前版本不兼容，沿用原生缓冲" if zh else "Unsupported build · Native buffering")]
         return [
-            Text(text=(f"匹配视频流 {self.matches} · 暂缓补充 {self.holds} 次 · 异常 {self.errors}" if zh else
-                       f"Matched streams {self.matches} · Holds {self.holds} · Errors {self.errors}")),
-            Divider(text=("重新打开设置刷新计数。仅限制全屏播放的额外预读，播放器自身仍会缓冲。"
-                          if zh else "Reopen settings to refresh. The full-screen player still keeps its own buffer.")),
+            Switch(key="stop_on_exit", default=True, text="退出时停止播放下载" if zh else "Stop playback transfers on exit",
+                   on_change=lambda value: setattr(self, "stop", bool(value))),
+            Switch(key="limit_buffer", default=True, text="限制提前缓冲" if zh else "Limit read-ahead",
+                   on_change=lambda value: setattr(self, "limit", bool(value))),
+            Selector(key="seconds_index", default=1, text="提前缓冲目标" if zh else "Read-ahead target",
+                     items=[f"{n} 秒" if zh else f"{n} seconds" for n in SECONDS], on_change=self.set_seconds),
+            Divider(text=("下次打开视频时完整生效。下载加速、大分片和已发请求可能使缓冲超过目标。手动下载优先。"
+                          if zh else "Reopen the video to apply all changes. Boost, large chunks and pending requests can exceed the target. Manual downloads take priority.")),
+            Text(text=(f"匹配视频流 {self.matches} · 暂缓 {self.holds} · 请求停止 {self.stops}" if zh else
+                       f"Streams {self.matches} · Holds {self.holds} · Stop requests {self.stops}")),
+            Divider(text=(("播放器 " + (str(self.players) if self.policy else "原生") + f" · 异常 {self.errors}") if zh else
+                          "Player " + (str(self.players) if self.policy else "native") + f" · Errors {self.errors}")),
         ]

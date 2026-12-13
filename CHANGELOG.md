@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Stream Saver 0.2.0 — Android test preview / 安卓测试预览
+
+- Track viewer and stream closure independently of network callbacks. Recheck ownership before requesting cancellation. Add independent stop and buffer switches, scoped Media3 targets and temporary per-refill concurrency limits.
+- 退出清理不再依赖下一次网络回调，取消前重新检查任务归属。增加独立的退出停止和提前缓冲开关，可选 5、10、20、30 秒。按实际分片临时限制本次补充的并发，不改全局下载加速。
+
 ## Traffic Monitor 0.2.10 — Android test preview / 安卓测试预览
 
 - Undo 0.2.9's visibility handoff. Keep the chat bubble and frost in place, and follow the viewer backdrop opacity with only the upper tint on supported builds.

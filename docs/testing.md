@@ -100,7 +100,11 @@ selection shows an excluded count. An empty selection shows one short hint.
 
 See the [compatibility notes and offline Android test](cache-first-playback.md).
 
-## Stream Saver 0.1.0 / 全屏播放省流
+## Stream Saver 0.2.0 / 全屏播放省流
+
+- On Wi-Fi, switch from cached medium to uncached high quality, close to chat and home. Check per-file received bytes after outstanding requests settle. Repeat with each switch independently off, each boost level and 5/10/20/30 s targets. Reopen the viewer each time. A stop request counter alone does not prove cancellation.
+- 用 Wi-Fi 从已缓存的中画质切到未缓存的高清，退回频道和首页，检查在途请求结束后该文件接收量是否停止增长。分别关闭两个开关，切换加速档和目标秒数，每次重新打开视频。请求停止次数仅代表发出请求。
+
 
 - On Wi-Fi, disable auto-download and use an ordinary uncached long MP4. Observe received bytes during play, pause for 30 seconds, seek beyond the buffer, resume and exit. Reopen settings to inspect stream matches and holds. Repeat with a comparable uncached clip and the plugin off. The player's own buffer and already issued requests still count.
 - Start an explicit download before playback, then try starting one during playback. Check that it continues after closing the viewer. Repeat with batch caching and an unrelated concurrent transfer. Test switching quality, PiP, local playback and disabling the plugin during a hold.

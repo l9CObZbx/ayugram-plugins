@@ -19,15 +19,15 @@
     {
       "id": "ayu_stream_saver",
       "name": "全屏播放省流 · Stream Saver",
-      "description": "全屏看在线视频时按需补充缓存，手动下载优先。 / Reduce full-screen video read-ahead. Explicit downloads take priority.",
+      "description": "调整全屏视频预缓冲，退出时停止独占的播放下载。 / Tune full-screen buffering and stop playback-only transfers on exit.",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "category": [
         "media"
       ],
       "file": "plugins/ayu_stream_saver.plugin",
-      "sha256": "3050639d46e9d33c82eedb00117e39b93c2500cc4342967c34ab2b6eceb63a15",
-      "size": 16469
+      "sha256": "2651e1c28218c85651d988169c9f5fc91362e6402e326284e9940bf236f93355",
+      "size": 25462
     },
     {
       "id": "ayu_traffic_monitor",

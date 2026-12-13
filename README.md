@@ -13,7 +13,7 @@ API key, telemetry, or third-party Python requirements.
 | [Traffic Monitor](plugins/ayu_traffic_monitor.plugin) | Tap a video transfer to inspect its likely source, initial progress and call stack. [Details](docs/traffic-monitor.md) |
 | [Stream Saver](plugins/ayu_stream_saver.plugin) | Limit extra read-ahead for new full-screen video streams. Manual and batch downloads take priority. |
 
-**Stream Saver 0.1.0** is optional. Enable it before opening a new uncached MP4. It targets about 10 seconds (0.5–4 MiB) beyond the player read cursor. Player buffering and in-flight requests can exceed this. Reopen plugin settings to check matched streams and holds. Shared transfers and unsupported builds keep native behavior.
+**Stream Saver 0.2.0** independently controls stop on exit and read-ahead (both on by default). Choose 5, 10, 20 or 30 seconds (default 10) and reopen the video. Targets are approximate. Native boost, initial batches, player startup and in-flight chunks can exceed them. Only matching, newly started exclusive MP4 streams are managed. Shared and manual downloads keep native scheduling. Settings show player matches, stream matches, holds and cancellation requests.
 
 **Playback settings** Keep automatic downloads off. To preview local videos, turn on Cache First → Autoplay cached videos only and Power Saving → Autoplay Videos, then reopen the chat. Traffic Monitor hides when idle and shows transfers from 128 KiB/s by default. The two selection tools are optional.
 
