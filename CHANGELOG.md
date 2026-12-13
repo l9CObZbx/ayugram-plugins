@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## Stream Saver 0.3.0 — Android test preview / 安卓测试预览
+
+- Prefer complete local files, pin a starting tier by network and use the native direct source for a selected group. Preserve manual quality changes. Add reader-level tracking, manual queue guards and a settings refresh action.
+- 完整缓存优先，按网络固定起播画质，选中档位后使用原生单文件路径。保留手动切档。增加播放器读取入口识别、手动入队保护和统计刷新。
+
 ## Traffic Monitor 0.2.11 — Android test preview / 安卓测试预览
 
 - Recover the current message from the viewer field when its getter is unavailable. Refresh expired message references and reuse local video covers and native download thumbnails without requesting media.

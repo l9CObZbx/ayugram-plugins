@@ -378,3 +378,255 @@ class SaverTests(unittest.TestCase):
         m.Closed(self.p, False).after_hooked_method(Obj(thisObject=self.stream))
         self.p.queue.postRunnable.call_args.args[0].run()
         self.op.cancel.assert_called_once_with()
+
+def array(*entries):
+    return Obj(size=lambda: len(entries), get=entries.__getitem__)
+
+
+class PlaybackPathTests(unittest.TestCase):
+    def setUp(self):
+        self.p = p = m.StreamSaver()
+        p.active = p.quality_ready = p.stream_ready = True
+        p.errors = p.matches = p.stops = p.holds = 0
+        p.pending_streams, p.sessions = {}, {}
+        p.paths, p.ui_paths, p.account = Field("paths"), Field("tokens"), Field("account")
+        p.cursor, p.opened, p.inline = Field("offset"), Field("opened"), Field("inline")
+        p.fields = {n: Field(n) for n in ("state", "stream", "streamListeners", "downloadedBytes",
+                    "notLoadedBytesRanges", "nextPartWasPreloaded", "streamPriorityStartOffset",
+                    "currentDownloadChunkSize")}
+        p.pacer, p.downloading, p.queue, p.warm = Field("tick"), 1, Mock(), object()
+        self.loader = Obj(paths={}, tokens={}, account=1)
+        self.docs = []
+        self.player = Obj(isStreaming=lambda: True, isPlaying=lambda: True, getCurrentPosition=lambda: 5000,
+                          getBufferedPosition=lambda: 25000)
+        self.player.equals = lambda other: other is self.player
+        self.original = self.quality(720, 565, True)
+        self.high = self.quality(720, 159)
+        self.low = self.quality(480, 93)
+        self.alt = self.quality(480, 112)
+        self.low.uris = array(self.alt.getDownloadUri(), self.low.getDownloadUri())
+        self.choices = array(self.original, self.high, self.low)
+        self.msg = Obj(currentAccount=1, getDuration=lambda: 1348,
+                       messageOwner=Obj(media=Obj(document=self.docs[0], alt_documents=array(*self.docs[1:]))))
+        self.viewer = Obj(inline=False, isVisible=lambda: True, getVideoPlayer=lambda: self.player,
+                          getCurrentMessageObject=lambda: self.msg)
+        self.player.getQuality = self.choices.get
+        self.player.getQualitiesCount = self.choices.size
+        self.player.getSelectedQuality = lambda: 2
+        self.wifi = False
+        classes = {m.LOADER: Obj(getAttachFileName=lambda doc: str(doc.id), getInstance=lambda a: self.loader),
+                   m.M+"ApplicationLoader": Obj(isConnectedToWiFi=lambda: self.wifi),
+                   "android.os.Looper": Obj(getMainLooper=lambda: Obj(isCurrentThread=lambda: True)),
+                   m.VIEWER: Obj(hasInstance=lambda: True, getInstance=lambda: self.viewer),
+                   "java.io.File": lambda path: Obj(isFile=lambda: True, length=lambda: self.length)}
+        self.loader.equals = lambda other: other is self.loader
+        for ctx in [patch.object(m, "eligible", return_value=True), patch.object(m, "jclass", side_effect=classes.__getitem__)]:
+            ctx.start()
+            self.addCleanup(ctx.stop)
+
+    def quality(self, height, size, original=False):
+        doc = Obj(key=None, mime_type="video/mp4", dc_id=4, id=len(self.docs)+1, size=size*m.MIB)
+        self.docs.append(doc)
+        uri = Obj(getScheme=lambda: "tg", getQueryParameter=lambda k: {"account": 1, "id": doc.id}[k])
+        src = Obj(document=doc, docId=doc.id, currentAccount=1, size=doc.size, fileVideoOffset=0, uri=uri)
+        q = Obj(original=original, p=lambda: height, getDownloadUri=lambda: src, uris=array(src))
+        q.equals = lambda obj: q is obj
+        return q
+
+    def select(self, action, *args):
+        param = Obj(thisObject=self.player, args=list(args), setResult=Mock())
+        m.QualityPolicy(self.p, action).before_hooked_method(param)
+        self.assertEqual(self.p.errors, 0)
+        return param
+
+    def test_start_auto_manual_and_same_height_codecs(self):
+        self.assertIs(self.select("prepare", self.choices, self.original).args[1], self.low)
+        self.select("manifest", self.choices).setResult.assert_called_once_with(None)
+        self.assertEqual(self.select("auto", -1).args[0], 2)
+        self.assertEqual(self.select("auto", 0).args[0], 0)
+        self.wifi = True
+        self.assertIs(self.select("prepare", self.choices, None).args[1], self.high)
+        self.p.network_index("wifi", 5)
+        self.assertIs(self.select("prepare", self.choices, None).args[1], self.original)
+        self.p.pin = False
+        self.assertIsNone(self.select("prepare", self.choices, None).args[1])
+        self.select("manifest", self.choices).setResult.assert_not_called()
+
+    def test_cache_requires_exact_length_and_account(self):
+        source = self.high.getDownloadUri()
+        source.uri = Obj(getScheme=lambda: "file", getAuthority=lambda: None, getQuery=lambda: None,
+                         getFragment=lambda: None, getPath=lambda: "mock")
+        self.length = source.size
+        self.assertIs(self.select("prepare", self.choices, None).args[1], self.high)
+        self.length -= 1
+        self.assertIs(self.select("prepare", self.choices, None).args[1], self.low)
+        source.currentAccount = 2
+        self.length += 1
+        self.assertIs(self.select("prepare", self.choices, None).args[1], self.low)
+
+    def test_missing_tier_and_nonviewer(self):
+        self.assertIs(m.choose([self.high, self.original], self.msg, 480)[2], self.high)
+        self.assertIs(m.choose([self.low, self.original], self.msg, 720)[2], self.low)
+        self.assertIs(m.choose([self.low, self.high], self.msg, 0)[2], self.low)
+        self.viewer.inline = True
+        self.assertIsNone(self.select("prepare", self.choices, None).args[1])
+        self.viewer.inline = False
+        with patch.object(m, "eligible", return_value=False):
+            self.assertIsNone(self.select("prepare", self.choices, None).args[1])
+
+    def start(self, doc, inner=False, manual=False, short=False):
+        p, loader = self.p, self.loader
+        stream = Obj(opened=False, offset=0, getClass=lambda: Obj(getName=lambda: m.STREAM))
+        # Like a Java stream this reader is hashable.
+        reader = Mock(spec=["opened", "offset", "getClass"])
+        reader.opened, reader.offset, reader.getClass = False, 0, stream.getClass
+        op = Native()
+        op.stream, op.state, op.tick = reader, 1, object()
+        op.streamListeners = array(reader)
+        op.notLoadedBytesRanges = None
+        op.streamPriorityStartOffset = op.nextPartWasPreloaded = 0
+        op.downloadedBytes, op.currentDownloadChunkSize = 2*m.MIB, m.MIB
+        op.cancel = Mock()
+        a = [reader, doc, None, self.msg, 0, False, 3] + ([] if short else [0])
+        call = Obj(args=a, thisObject=loader, getResult=lambda: op, hasThrowable=lambda: False)
+        outer = m.ReaderLoad(p)
+        outer.before_hooked_method(call)
+        if manual:
+            m.ManualLoad(p).before_hooked_method(Obj(thisObject=loader, args=[doc, self.msg, 1, 0]))
+        if inner:
+            hook = m.ObserveLoad(p)
+            args = [doc]+[None]*8+[reader, 0, False, 0]
+            request = Obj(args=args, thisObject=loader, getResult=lambda: op)
+            hook.before_hooked_method(request)
+        loader.paths[str(doc.id)], loader.tokens[str(doc.id)] = op, Obj(runnable=None)
+        if inner:
+            hook.after_hooked_method(request)
+        outer.after_hooked_method(call)
+        reader.opened = True
+        self.assertEqual(p.errors, 0)
+        return op
+
+    def test_outer_reader_alone_to_refill_two_variants_and_exit(self):
+        p = self.p
+        self.select("prepare", self.choices, None)
+        ops = [self.start(self.docs[2]), self.start(self.docs[1], short=True)]
+        for op in ops:
+            s = p.sessions[op]
+            p.sample(s)
+            self.assertEqual(s.target, 1)
+            call = Obj(thisObject=op, setResult=Mock())
+            p.refill(s, call)
+            call.setResult.assert_called_once_with(None)
+        self.assertEqual((p.stream_calls, p.recovered, p.matches), (2, 2, 2))
+        self.assertEqual(p.peak_ms, 20000)
+        ops[0].stream.opened = False
+        m.Closed(p, False).after_hooked_method(Obj(thisObject=ops[0].stream))
+        m.Closed(p, True).after_hooked_method(Obj(thisObject=self.viewer))
+        ops[1].stream.opened = False
+        m.Closed(p, False).after_hooked_method(Obj(thisObject=ops[1].stream))
+        for call in p.queue.postRunnable.call_args_list:
+            if isinstance(call.args[0], m.Release):
+                call.args[0].run()
+        self.assertEqual(p.stops, 2)
+        for op in ops:
+            op.cancel.assert_called_once_with()
+        self.assertFalse(p.sessions)
+
+    def test_both_hooks_and_manual_race(self):
+        p = self.p
+        op = self.start(self.docs[2], inner=True)
+        self.assertEqual(len(p.sessions), 1)
+        self.assertEqual(p.recovered, 0)
+        m.ManualLoad(p).before_hooked_method(Obj(thisObject=self.loader, args=[self.docs[2], None, 0, 0]))
+        self.assertNotIn(op, p.sessions)
+        other = self.start(self.docs[1], manual=True)
+        self.assertNotIn(other, p.sessions)
+        self.loader.tokens["1"] = object()
+        self.assertNotIn(self.start(self.docs[0]), p.sessions)
+
+    def test_warmup_only_for_authorized_playback(self):
+        param = Obj(args=[self.docs[0], self.msg], thisObject=self.loader, setResult=Mock())
+        hook = m.SkipWarmup(self.p)
+        hook.before_hooked_method(param)
+        param.setResult.assert_called_once_with(None)
+        self.msg.putInDownloadsStore = True
+        hook.before_hooked_method(param)
+        self.assertEqual(param.setResult.call_count, 1)
+
+    def test_pending_manual_token_blocks_inner_and_release(self):
+        p = self.p
+        p.manual_token = Field("runnable")
+        marker = Obj(runnable=object())
+        self.loader.tokens["3"] = marker
+        self.start(self.docs[2], inner=True)
+        self.assertFalse(p.sessions)
+        self.loader.tokens.clear()
+        op = self.start(self.docs[1])
+        s = p.sessions[op]
+        p.sample(s)
+        s.ui_token = self.loader.tokens["2"] = marker
+        op.stream.opened = False
+        s.exiting = True
+        m.Release(p, s).run()
+        op.cancel.assert_not_called()
+
+    def test_rapid_reopen_outer_reader_invalidates_exit(self):
+        p = self.p
+        op = self.start(self.docs[2])
+        s = p.sessions[op]
+        p.sample(s)
+        op.stream.opened = False
+        s.exiting = True
+        p.release(s)
+        old = p.queue.postRunnable.call_args.args[0]
+        new = Mock()
+        new.getClass.return_value.getName.return_value = m.STREAM
+        new.opened = False
+        hook = m.ReaderLoad(p)
+        call = Obj(args=[new,self.docs[2],None,self.msg,0,False,3,0],thisObject=self.loader,
+                   getResult=lambda: op,hasThrowable=lambda: False)
+        hook.before_hooked_method(call)
+        self.loader.tokens["3"] = object()
+        op.stream, op.streamListeners = new, array(new)
+        hook.after_hooked_method(call)
+        old.run()
+        self.assertIs(s.stream, new)
+        self.assertFalse(s.exiting)
+        op.cancel.assert_not_called()
+
+    def test_builder_fallback_and_settings_refresh(self):
+        p = self.p
+        p.scope = Obj()
+        p.policy = True
+        scope = m.QualityPolicy(p, "prepare")
+        p.seconds = 20
+        call = Obj(thisObject=self.player, args=[self.choices, None])
+        scope.before_hooked_method(call)
+        config = Obj(args=[50000,50000,100,5000])
+        m.BufferPolicy(p).before_hooked_method(config)
+        scope.after_hooked_method(call)
+        self.assertEqual(config.args, [5000,20000,100,5000])
+        self.assertEqual(p.scope.goal, 0)
+        p.get_setting, p.set_setting = Mock(return_value=False), Mock()
+        p.live(False)
+        p.set_setting.assert_called_once_with("stats_refresh", True, reload_settings=True)
+
+    def test_registration_and_unload_for_both_reader_overloads(self):
+        for count in (7, 8):
+            p = self.p
+            p.active = False
+            p.get_setting = lambda key, default: default
+            p.hook_method = Mock(side_effect=lambda target, callback: (target, callback))
+            p.unhook_method = Mock()
+            def lookup(owner, name, args, result):
+                if name == "loadStreamFile" and len(args) != count:
+                    raise LookupError()
+                return name, args
+            with patch.object(m, "field", return_value=Mock()), patch.object(m, "method", side_effect=lookup), patch.object(m, "jclass", return_value=Mock()):
+                p.on_plugin_load()
+                self.assertTrue(p.active and p.stream_ready and p.quality_ready)
+                self.assertEqual([len(target[1]) for target, _ in p.handles if target[0] == "loadStreamFile"], [count])
+                size = len(p.handles)
+                p.on_plugin_unload()
+                self.assertEqual(p.unhook_method.call_count, size)
+                self.assertFalse(p.active)
