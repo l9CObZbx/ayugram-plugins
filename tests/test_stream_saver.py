@@ -77,6 +77,30 @@ class SaverTests(unittest.TestCase):
         s.valid_until, s.target = m.monotonic() + 1, 2*m.MIB
         return s
 
+    def test_channel_access_without_mocking_eligibility(self):
+        empty = Obj(isEmpty=lambda: True)
+        media = Obj(document=Obj(key=None), ttl_seconds=0, extended_media=empty, live_photo=False,
+                    getClass=lambda: Obj(getName=lambda: m.TL+"TL_messageMediaDocument"))
+        raw = Obj(media=media, ttl=0, ttl_period=0, noforwards=False, restriction_reason=empty,
+                  id=3, send_state=0, getClass=lambda: Obj(getName=lambda: m.TL+"TL_message"))
+        msg = Obj(messageOwner=raw, currentAccount=1, getDialogId=lambda: -11, isVideo=lambda: True,
+                  isRoundVideo=lambda: False, isGif=lambda: False, isSecretMedia=lambda: False,
+                  needDrawBluredPreview=lambda: False, canForwardMessage=lambda: True)
+        chat = Obj(noforwards=False)
+        controller = Obj(isPeerNoForwards=lambda did: False, getChat=lambda n: chat if n.value == 11 else None)
+        classes = {m.M+"MessageObject": Obj(isEphemeral=lambda owner: owner.ttl > 0),
+                   m.M+"UserConfig": Obj(selectedAccount=1),
+                   m.M+"DialogObject": Obj(isEncryptedDialog=lambda did: False),
+                   m.M+"MessagesController": Obj(getInstance=lambda a: controller),
+                   "java.lang.Long": lambda n: Obj(value=n)}
+        with patch.object(m, "jclass", side_effect=classes.__getitem__):
+            self.assertTrue(m.eligible(msg))
+            chat.noforwards = True
+            self.assertFalse(m.eligible(msg))
+            chat.noforwards = False
+            media.live_photo = True
+            self.assertFalse(m.eligible(msg))
+
     def test_download_first_is_never_adopted(self):
         self.load(None)
         self.load(self.stream)
@@ -594,6 +618,77 @@ class PlaybackPathTests(unittest.TestCase):
         self.assertFalse(s.exiting)
         op.cancel.assert_not_called()
 
+    def test_first_batch_before_reader_returns_and_after_manual_takeover(self):
+        p = self.p
+        p.capacity = Field("capacity")
+        self.select("prepare", self.choices, None)
+        doc = self.docs[2]
+        op = self.start(doc)
+        op.capacity = 16
+        s = p.sessions.pop(op)
+        p.pending_streams[op.stream] = (1, s.video, s.name, s.paths, s.ui_paths, None, None)
+        hook = m.Refill(p)
+        param = Obj(thisObject=op, setResult=Mock())
+        hook.before_hooked_method(param)
+        self.assertEqual(op.capacity, 1)
+        hook.after_hooked_method(param)
+        self.assertEqual(op.capacity, 16)
+        p.startup = (m.monotonic()-1, 1, {s.video})
+        hook.before_hooked_method(param)
+        self.assertEqual(op.capacity, 16)
+        hook.after_hooked_method(param)
+        p.remember_start(self.msg)
+        m.ManualLoad(p).before_hooked_method(Obj(thisObject=self.loader, args=[doc, self.msg, 1, 0]))
+        hook.before_hooked_method(param)
+        self.assertEqual(op.capacity, 16)
+        hook.after_hooked_method(param)
+        param.setResult.assert_not_called()
+        self.assertEqual(p.errors, 0)
+
+    def test_single_uri_start_and_unrelated_file(self):
+        p = self.p
+        p.scope = Obj()
+        p.capacity = Field("capacity")
+        self.msg.messageOwner.media.alt_documents = array()
+        prepare = m.PlayerScope(p, True)
+        call = Obj(thisObject=self.player, args=[self.original.getDownloadUri().uri, "other", 2, 0])
+        prepare.before_hooked_method(call)
+        prepare.after_hooked_method(call)
+        for doc, expected in [(self.docs[0], 1), (self.docs[1], 16)]:
+            op = self.start(doc)
+            op.capacity = 16
+            hook = m.Refill(p)
+            param = Obj(thisObject=op)
+            hook.before_hooked_method(param)
+            self.assertEqual(op.capacity, expected)
+            hook.after_hooked_method(param)
+            self.assertEqual(op.capacity, 16)
+
+    def test_early_exit_before_first_sample(self):
+        op = self.start(self.docs[0])
+        self.viewer.isVisible = lambda: False
+        release = m.PlayerReleased(self.p, True)
+        param = Obj(thisObject=self.viewer, args=[True])
+        release.before_hooked_method(param)
+        self.viewer.getVideoPlayer = lambda: None
+        release.after_hooked_method(param)
+        op.cancel.assert_not_called()
+        op.stream.opened = False
+        m.Closed(self.p, False).after_hooked_method(Obj(thisObject=op.stream))
+        self.p.queue.postRunnable.call_args.args[0].run()
+        op.cancel.assert_called_once_with()
+
+    def test_saved_quality_requires_exact_viewer_and_respects_manual_selection(self):
+        self.msg.equals = lambda other: other is self.msg
+        call = Obj(args=[self.choices, self.msg], hasThrowable=lambda: False, setResult=Mock())
+        hook = m.Startup(self.p)
+        hook.after_hooked_method(call)
+        call.setResult.assert_called_once_with(self.low)
+        self.viewer.getCurrentMessageObject = lambda: object()
+        hook.after_hooked_method(call)
+        self.assertEqual(call.setResult.call_count, 1)
+        self.assertEqual(self.select("auto", 1).args[0], 1)
+
     def test_builder_fallback_and_settings_refresh(self):
         p = self.p
         p.scope = Obj()
@@ -607,9 +702,16 @@ class PlaybackPathTests(unittest.TestCase):
         scope.after_hooked_method(call)
         self.assertEqual(config.args, [5000,20000,100,5000])
         self.assertEqual(p.scope.goal, 0)
-        p.get_setting, p.set_setting = Mock(return_value=False), Mock()
-        p.live(False)
-        p.set_setting.assert_called_once_with("stats_refresh", True, reload_settings=True)
+        dialog = Mock()
+        with patch.dict(sys.modules, {"client_utils": Obj(get_last_fragment=Mock()),
+                                      "ui.alert": Obj(AlertDialogBuilder=lambda activity: dialog)}):
+            click = next(x.on_click for x in p.create_settings() if hasattr(x, "on_click"))
+            click()
+            self.assertIn("Reader calls 0", dialog.set_message.call_args.args[0])
+            p.stream_calls = 4
+            click()
+            self.assertIn("Reader calls 4", dialog.set_message.call_args.args[0])
+            self.assertEqual(dialog.show.call_count, 2)
 
     def test_registration_and_unload_for_both_reader_overloads(self):
         for count in (7, 8):
@@ -618,7 +720,7 @@ class PlaybackPathTests(unittest.TestCase):
             p.get_setting = lambda key, default: default
             p.hook_method = Mock(side_effect=lambda target, callback: (target, callback))
             p.unhook_method = Mock()
-            def lookup(owner, name, args, result):
+            def lookup(owner, name, args, result, static=False):
                 if name == "loadStreamFile" and len(args) != count:
                     raise LookupError()
                 return name, args

@@ -1,7 +1,7 @@
 """Limit speculative refills for private full-screen video streams."""
 from dataclasses import dataclass
 from threading import local
-from time import monotonic
+from time import monotonic, strftime
 
 from android_utils import run_on_ui_thread
 from base_plugin import BasePlugin, MethodHook
@@ -12,7 +12,7 @@ __id__ = "ayu_stream_saver"
 __name__ = "全屏播放省流 · Stream Saver"
 __description__ = "全屏优先缓存，按网络固定画质，限制预读并在退出时停止独占播放下载。 / Prefer cached video, pin quality by network and limit playback transfers."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __category__ = ["media"]
 
 M = "org.telegram.messenger."
@@ -41,9 +41,9 @@ def field(owner, name):
     return f
 
 
-def method(owner, name, args, result):
+def method(owner, name, args, result, static=False):
     match, = (m for m in jclass(owner).getClass().getDeclaredMethods()
-              if str(m.getName()) == name and not (int(m.getModifiers()) & 8)
+              if str(m.getName()) == name and bool(int(m.getModifiers()) & 8) == static
               and tuple(str(t.getName()) for t in m.getParameterTypes()) == args
               and str(m.getReturnType().getName()) == result)
     match.setAccessible(True)
@@ -58,13 +58,19 @@ def current_viewer():
         return field(VIEWER, "Instance").get(None)
 
 
-def viewer_state(v):
-    # Some Full builds expose the viewer fields, but not all three getters.
+def viewer_value(v, getter, name, boolean=False):
     try:
-        return v.getVideoPlayer(), v.getCurrentMessageObject(), v.isVisible()
+        value = getattr(v, getter)
+        return value() if callable(value) else value
     except AttributeError:
-        return (field(VIEWER, "videoPlayer").get(v), field(VIEWER, "currentMessageObject").get(v),
-                field(VIEWER, "isVisible").getBoolean(v))
+        member = field(VIEWER, name)
+        return member.getBoolean(v) if boolean else member.get(v)
+
+
+def viewer_state(v):
+    return (viewer_value(v, "getVideoPlayer", "videoPlayer"),
+            viewer_value(v, "getCurrentMessageObject", "currentMessageObject"),
+            viewer_value(v, "isVisible", "isVisible", True))
 
 
 def key(doc):
@@ -99,6 +105,20 @@ def contiguous(offset, size, downloaded, holes):
     return max(0, end - offset)
 
 
+def live_photo(msg):
+    try:
+        return msg.isLivePhoto()
+    except AttributeError:
+        return msg.messageOwner.media.live_photo
+
+
+def ephemeral(msg):
+    try:
+        return msg.isEphemeral()
+    except AttributeError:
+        return jclass(M + "MessageObject").isEphemeral(msg.messageOwner)
+
+
 def eligible(msg):
     # Only ordinary, unrestricted video messages. No exports or downloads.
     if msg is None or not msg.isVideo() or msg.isRoundVideo() or msg.isGif():
@@ -118,7 +138,7 @@ def eligible(msg):
             or not media.extended_media.isEmpty()
             or media.document is None or media.document.key is not None
             or msg.isSecretMedia() or msg.needDrawBluredPreview()
-            or msg.isEphemeral() or msg.isLivePhoto()
+            or ephemeral(msg) or live_photo(msg)
             or not msg.canForwardMessage()):
         return False
     account = int(msg.currentAccount)
@@ -131,7 +151,7 @@ def eligible(msg):
     if controller.isPeerNoForwards(jlong(did)):
         return False
     if did < 0:
-        chat = controller.getChat(jlong(-did))
+        chat = controller.getChat(jclass("java.lang.Long")(-did))
         if chat is None or chat.noforwards or getattr(chat, "ayuNoforwards", False):
             return False
     else:
@@ -201,10 +221,41 @@ def viewer_for(p, player):
     v = current_viewer()
     if v is None or p.inline.getBoolean(v):
         return None
-    current, msg, _ = viewer_state(v)
-    if player.equals(current) and eligible(msg):
+    current = viewer_value(v, "getVideoPlayer", "videoPlayer")
+    msg = viewer_value(v, "getCurrentMessageObject", "currentMessageObject")
+    if player.equals(current) and p.allowed(msg):
         return msg
     return None
+
+
+class Startup(MethodHook):
+    """PhotoViewer reads this immediately before preparePlayer, even on Auto."""
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def after_hooked_method(self, param):
+        p = self.p
+        if not p.active or not p.pin:
+            return
+        p.lookups += 1
+        try:
+            if param.hasThrowable() or not jclass("android.os.Looper").getMainLooper().isCurrentThread():
+                return
+            choices, msg = param.args
+            v = current_viewer()
+            if (v is None or choices is None or msg is None or p.inline.getBoolean(v)
+                    or not msg.equals(viewer_value(v, "getCurrentMessageObject", "currentMessageObject"))
+                    or not p.allowed(msg)):
+                return
+            pick = choose(list(items(choices)), msg, p.network_target())
+            if pick:
+                _, _, quality, kind = pick
+                param.setResult(quality)
+                p.start_picks += 1
+                p.last_pick = str(quality.p()) + "p" + (" · local" if kind == "local" else "")
+        except Exception as exc:
+            p.error("Startup", exc)
 
 
 class QualityPolicy(MethodHook):
@@ -218,7 +269,7 @@ class QualityPolicy(MethodHook):
             p.prepares += 1
             if p.policy:
                 p.scope.goal = 0
-        if not p.active or not p.quality_ready:
+        if not p.active or not (p.quality_ready or self.action in p.quality_hooks):
             return
         try:
             player, args = param.thisObject, param.args
@@ -227,8 +278,10 @@ class QualityPolicy(MethodHook):
             msg = viewer_for(p, player)
             if msg is None:
                 return
-            if self.action == "prepare" and p.policy and p.limit:
-                p.scope.goal = p.seconds * 1000
+            if self.action == "prepare" and p.limit:
+                p.remember_start(msg)
+                if p.policy:
+                    p.scope.goal = p.seconds * 1000
             if not p.pin:
                 return
             if self.action == "manifest":
@@ -436,6 +489,7 @@ class ReaderLoad(MethodHook):
             return
         try:
             a = param.args
+            p.raw_reads += 1
             stream, doc = a[0], a[1]
             if stream is None or doc is None or str(stream.getClass().getName()) != STREAM:
                 return
@@ -520,10 +574,12 @@ class PlayerScope(MethodHook):
                 if uri is None or str(uri.getScheme()) != "tg":
                     return
             current, msg, _ = viewer_state(v)
-            if (player.equals(current) and not p.inline.getBoolean(v) and eligible(msg)):
+            if (player.equals(current) and not p.inline.getBoolean(v) and p.allowed(msg)):
                 p.scope.goal = p.seconds * 1000
-        except Exception:
-            p.errors += 1
+                if self.preparing:
+                    p.remember_start(msg)
+        except Exception as exc:
+            p.error("Player", exc)
 
     def after_hooked_method(self, param):
         self.p.scope.goal = 0
@@ -564,6 +620,8 @@ class Closed(MethodHook):
             return
         try:
             obj = param.thisObject
+            if not self.viewer:
+                p.closes += 1
             if self.viewer and p.inline.getBoolean(obj):
                 for s in list(p.sessions.values()):
                     if s.viewer == obj:
@@ -586,6 +644,23 @@ class Closed(MethodHook):
 
 
 class PlayerReleased(Closed):
+    def before_hooked_method(self, param):
+        # releasePlayer(true) nulls videoPlayer before the next UI sample.
+        p = self.p
+        if not p.active or not p.stop or str(param.args[0]).lower() != "true":
+            return
+        try:
+            v = param.thisObject
+            if not p.sessions or p.inline.getBoolean(v) or v != current_viewer():
+                return
+            for s in list(p.sessions.values()):
+                if not s.valid_until and s.stream is not None and p.viewer_window(s, closing=True):
+                    s.valid_until = monotonic() + 1.2
+                    p.matches += 1
+        except Exception as exc:
+            p.error("Exit", exc)
+
+
     def after_hooked_method(self, param):
         if str(param.args[0]).lower() == "true":
             super().after_hooked_method(param)
@@ -624,17 +699,21 @@ class Refill(MethodHook):
     def before_hooked_method(self, param):
         p = self.p
         self.stack.append(None)
-        if not p.active or not p.sessions or not (p.limit or p.stop):
+        if not p.active or not (p.limit or p.stop) or not (p.sessions or p.startup and p.pending_streams):
             return
         s = None
         try:
             s = p.sessions.get(param.thisObject)
-            if s is not None and not s.native_buffer:
+            if s is not None and s.native_buffer:
+                return
+            if s is None or not s.valid_until:
+                cap = p.initial_capacity(param.thisObject, s)
+            else:
                 cap = p.refill(s, param)
-                if cap is not None:
-                    field, original, reduced = cap
-                    self.stack[-1] = cap
-                    field.setInt(s.op, jint(reduced))
+            if cap is not None:
+                field, original, reduced = cap
+                self.stack[-1] = cap
+                field.setInt(param.thisObject, jint(reduced))
         except Exception as exc:
             # Scheduling is optional. Ownership checks in Release remain mandatory.
             p.errors += 1
@@ -688,6 +767,17 @@ class StreamSaver(BasePlugin):
     prepares = picks = direct = warm_skips = stream_calls = recovered = 0
     last_pick = "—"
 
+    startup = None
+    bursts = 0
+    quality_hooks = frozenset()
+    lookups = start_picks = raw_reads = denied = closes = 0
+
+    def allowed(self, msg):
+        if eligible(msg):
+            return True
+        self.denied += 1
+        return False
+
     def error(self, stage, exc):
         self.errors += 1
         self.last_error = stage + " " + type(exc).__name__
@@ -720,6 +810,9 @@ class StreamSaver(BasePlugin):
         if self.active:
             return
         self.sessions, self.handles = {}, []
+        self.quality_hooks = set()
+        self.startup, self.bursts = None, 0
+        self.lookups = self.start_picks = self.raw_reads = self.denied = self.closes = 0
         self.holds = self.errors = self.matches = self.stops = self.players = 0
         self.reads = self.existing = self.skipped = self.misses = self.timing = self.refills = self.blocked = 0
         self.last_error = ""
@@ -805,24 +898,33 @@ class StreamSaver(BasePlugin):
             try:
                 builder = method(BUILDER, "setBufferDurationsMs", ("int",) * 4, BUILDER)
                 self.install(builder, BufferPolicy(self))
-                for name, args in (("ensurePlayerCreated", ()),
-                                   ("preparePlayer", ("android.net.Uri", "java.lang.String", "int", "long"))):
-                    try:
-                        self.install(method(PLAYER, name, args, "void"), PlayerScope(self, bool(args)))
-                        self.policy = True
-                    except Exception:
-                        continue
+                self.policy = True
             except Exception:
-                pass  # Keep native player buffer, still manage downloader.
+                pass
+            for name, args in (("ensurePlayerCreated", ()),
+                               ("preparePlayer", ("android.net.Uri", "java.lang.String", "int", "long"))):
+                if not args and not self.policy:
+                    continue
+                try:
+                    self.install(method(PLAYER, name, args, "void"), PlayerScope(self, bool(args)))
+                except Exception:
+                    continue
             try:
-                for action, name, args, result in (
-                        ("manifest", "makeManifest", (ARRAY,), "android.net.Uri"),
-                        ("auto", "setSelectedQuality", ("int",), "void"),
-                        ("prepare", "preparePlayer", (ARRAY, QUALITY), "void")):
-                    self.install(method(PLAYER, name, args, result), QualityPolicy(self, action))
-                self.quality_ready = True
+                self.install(method(PLAYER, "getSavedQuality", (ARRAY, M + "MessageObject"), QUALITY, True),
+                             Startup(self))
+                self.quality_hooks.add("saved")
             except Exception as exc:
-                self.error("Quality hooks", exc)
+                self.error("Saved quality", exc)
+            for action, name, args, result in (
+                    ("manifest", "makeManifest", (ARRAY,), "android.net.Uri"),
+                    ("auto", "setSelectedQuality", ("int",), "void"),
+                    ("prepare", "preparePlayer", (ARRAY, QUALITY), "void")):
+                try:
+                    self.install(method(PLAYER, name, args, result), QualityPolicy(self, action))
+                    self.quality_hooks.add(action)
+                except Exception as exc:
+                    self.error(action, exc)
+            self.quality_ready = "prepare" in self.quality_hooks
             try:
                 self.install(method(LOADER, "startVideoStream", (TL + "Document", "java.lang.Object"), "void"),
                              SkipWarmup(self))
@@ -835,6 +937,7 @@ class StreamSaver(BasePlugin):
     def on_plugin_unload(self):
         # Queued wakes still perform the final native refill after unhooking.
         self.active = False
+        self.startup = None
         getattr(self, "pending_streams", {}).clear()
         self.sessions.clear()
         while self.handles:
@@ -848,14 +951,14 @@ class StreamSaver(BasePlugin):
         getattr(self, "pending_streams", {}).clear()
         self.sessions.clear()
 
-    def viewer_window(self, s):
+    def viewer_window(self, s, closing=False):
         v = current_viewer()
         if v is None or self.inline.getBoolean(v):
             return 0
         player, msg, visible = viewer_state(v)
-        if not visible:
+        if not visible and not closing:
             return 0
-        if player is None or not eligible(msg) or msg.currentAccount != s.account:
+        if player is None or not self.allowed(msg) or msg.currentAccount != s.account:
             return 0
         if not contains_video(msg, s.video):
             return 0
@@ -871,7 +974,7 @@ class StreamSaver(BasePlugin):
             except Exception:
                 pass
         # A missing timing API must never discard a verified exit-cleanup session.
-        if not self.limit:
+        if closing or not self.limit:
             return -1
         seconds, buffered, playing = 0, 0, True
         try:
@@ -935,6 +1038,47 @@ class StreamSaver(BasePlugin):
             self.sessions.pop(s.op, None)
             self.errors += 1
             self.last_error = "Viewer " + type(exc).__name__
+
+    def remember_start(self, msg):
+        # Keep only short-lived document keys, never a viewer or MessageObject.
+        self.startup = None
+        if getattr(msg, "putInDownloadsStore", False):
+            return
+        media = msg.messageOwner.media
+        keys = {key(media.document)}
+        alternatives = getattr(media, "alt_documents", None)
+        for doc in items(alternatives) if alternatives is not None else ():
+            if doc is not None and doc.key is None and str(doc.mime_type) == "video/mp4":
+                keys.add(key(doc))
+        self.startup = monotonic() + 2, int(msg.currentAccount), keys
+
+    def initial_capacity(self, op, s):
+        # The native queue can send its entire first batch before loadStreamFile
+        # returns. Borrow a single slot only for a verified new viewer read.
+        start = self.startup
+        if not self.limit or self.capacity is None or not start or monotonic() > start[0]:
+            return
+        if s is None:
+            stream = self.fields["stream"].get(op)
+            pending = self.pending_streams.get(stream)
+            if pending is None:
+                return
+            account, video, name, paths, tokens, prior, old = pending
+            if prior is not None or old is not None:
+                return
+            s = Session(op, paths, name, account, video, stream, monotonic(),
+                        ui_paths=tokens, ui_token=tokens.get(name))
+        if (s.account != start[1] or s.video not in start[2] or not self.exclusive(s)
+                or self.fields["streamPriorityStartOffset"].getLong(op)
+                or self.fields["nextPartWasPreloaded"].getBoolean(op)):
+            return
+        delayed = self.delayed.get(op) if self.delayed is not None else None
+        if delayed is not None and delayed.size():
+            return
+        native = self.capacity.getInt(op)
+        if native > 1:
+            self.bursts += 1
+            return self.capacity, native, 1
 
     def exclusive(self, s):
         op, f, stream = s.op, self.fields, s.stream
@@ -1031,12 +1175,31 @@ class StreamSaver(BasePlugin):
                 f"Refills {self.refills} · Holds {self.holds} · Stop requests {self.stops} · Errors {self.errors}")
 
     def live(self, zh):
-        # The settings host may retain rows built before the last playback.
+        # Read counters in the callback. The SDK caches the settings rows.
+        stamp = strftime("%H:%M:%S")
+        peak = f"{self.peak_ms / 1000:.1f} s" if self.peak_ms else "—"
+        extra = (f"偏好读取 {self.lookups} · 起播选档 {self.start_picks} · 未通过核验 {self.denied}\n"
+                 f"起播限并发 {self.bursts} · 读取回调 {self.raw_reads} · 关闭 {self.closes} · 视频读取 {self.reads}\n"
+                 f"已有 {self.existing} · 让出 {self.skipped} · 未匹配 {self.misses} · 跳过 {self.blocked}\n"
+                 f"缓冲设置 {self.players} · 峰值 {peak} · 进度不可用 {self.timing}" if zh else
+                 f"Lookups {self.lookups} · Startup picks {self.start_picks} · Ineligible {self.denied}\n"
+                 f"Startup caps {self.bursts} · Read callbacks {self.raw_reads} · Closes {self.closes} · Video reads {self.reads}\n"
+                 f"Existing {self.existing} · Passed {self.skipped} · Unmatched {self.misses} · Skipped {self.blocked}\n"
+                 f"Player policies {self.players} · Peak {peak} · Timing unavailable {self.timing}")
+        body = self.summary(zh) + "\n" + extra + "\n" + " ".join(sorted(self.quality_hooks))
+        if self.last_error:
+            body += "\n" + self.last_error
         try:
-            self.set_setting("stats_refresh", not self.get_setting("stats_refresh", False), reload_settings=True)
+            from client_utils import get_last_fragment
+            from ui.alert import AlertDialogBuilder
+            dialog = AlertDialogBuilder(get_last_fragment().getParentActivity())
+            dialog.set_title(("播放统计 · " if zh else "Playback stats · ") + stamp)
+            dialog.set_message(body)
+            dialog.set_positive_button("确定" if zh else "OK", lambda d, *_: d.dismiss())
+            dialog.show()
         except Exception:
             from ui.bulletin import BulletinHelper
-            BulletinHelper.show_info(self.summary(zh))
+            BulletinHelper.show_info(stamp + " " + body)
 
     def create_settings(self):
         try:
@@ -1064,18 +1227,7 @@ class StreamSaver(BasePlugin):
                      text="Wi-Fi", on_change=lambda i: self.network_index("wifi", i)),
             Divider(text=("有完整缓存优先用本地，否则按当前网络选档。可手动切换，选自动时重新按规则选档。缺档时优先较低的转码档。"
                           if zh else "Use full cache first, then pick by network. Switch manually anytime. Auto reapplies the rule. Missing tiers prefer a lower transcode.")),
-            Text(text=("刷新播放统计" if zh else "Refresh playback stats"), on_click=lambda *args: self.live(zh)),
-            Divider(text=self.summary(zh)),
+            Text(text=("查看实时播放统计" if zh else "View live playback stats"), on_click=lambda *args: self.live(zh)),
             Divider(text=("下次打开视频时完整生效。统计从插件启用时累计。下载加速、大分片和已发请求可能使缓冲超过目标。手动下载优先。"
                           if zh else "Reopen the video to apply changes. Stats since plugin load. Boost, large chunks and pending requests can exceed the target. Manual downloads take priority.")),
-            Text(text=(f"播放器提前缓冲峰值 {self.peak_ms / 1000:.1f} 秒" if zh else
-                       f"Peak player buffer {self.peak_ms / 1000:.1f} s") if self.peak_ms else
-                      ("未读到播放器缓冲时长" if zh else "Player buffer not measured")),
-            Divider(text=(f"视频读取 {self.reads} · 已有任务 {self.existing} · 让出 {self.skipped} · 未匹配 {self.misses}\n"
-                          f"跳过 {self.blocked} · 进度不可用 {self.timing}" if zh else
-                          f"Video reads {self.reads} · Existing {self.existing} · Passed {self.skipped} · Unmatched {self.misses}\n"
-                          f"Skipped {self.blocked} · Timing unavailable {self.timing}") +
-                         ("\n" + self.last_error if self.last_error else "")),
-            Divider(text=(("播放器缓冲设置 " + (str(self.players) if self.policy else "原生")) if zh else
-                          "Player buffer policies " + (str(self.players) if self.policy else "native"))),
         ]

@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## Stream Saver 0.3.1 / Traffic Monitor 0.2.13 — Android test preview / 安卓测试预览
+
+- Check the viewer message at saved-quality lookup. Install quality hooks independently, limit the first verified stream batch before UI sampling and check ownership before deferred release. Show live counters in a timestamped dialog.
+- 在读取画质偏好时核验全屏消息，各画质入口独立安装。首次采样前限制已核实的播放任务并发，延迟释放播放器前补查任务归属。统计改为点击时读取并显示时间。
+- Use boxed channel IDs and support static ephemeral checks. Explain missing local previews while keeping access checks and local-only display.
+- 兼容频道 ID 和临时消息检查接口。区分封面受限、接口不可用和缺少本地缩略图，保留权限检查，仅使用本地图片。
+
 ## Traffic Monitor 0.2.12 — Android test preview / 安卓测试预览
 
 - Use native translation and opacity animations for the traffic bubble. Resize once per expansion or collapse, reuse the tint and let touches outside the reveal pass through to chat.

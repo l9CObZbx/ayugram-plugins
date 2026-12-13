@@ -13,7 +13,7 @@ API key, telemetry, or third-party Python requirements.
 | [Traffic Monitor](plugins/ayu_traffic_monitor.plugin) | Tap a video transfer to inspect its likely source, initial progress and call stack. [Details](docs/traffic-monitor.md) |
 | [Stream Saver](plugins/ayu_stream_saver.plugin) | Limit extra read-ahead for new full-screen video streams. Manual and batch downloads take priority. |
 
-**Stream Saver 0.3.0** prefers verified local playback and selects a fixed starting tier for mobile (480p) or Wi-Fi (720p) by default. Manual changes are allowed. Auto reapplies the rule. Disable pinning to restore native selection. See the [playback paths and limitations](docs/stream-saver.md).
+**Stream Saver 0.3.1** prefers verified local playback and selects a fixed starting tier for mobile (480p) or Wi-Fi (720p) by default. Manual changes are allowed. Auto reapplies the rule. Disable pinning to restore native selection. See the [playback paths and limitations](docs/stream-saver.md).
 
 Stream Saver independently controls stop on exit and read-ahead (both on by default). Choose 5, 10, 20 or 30 seconds (default 10) and reopen the video. Targets are approximate. Native boost, initial batches, player startup and in-flight chunks can exceed them. Only matching, exclusive MP4 streams including promoted native preloads are managed. Shared and manual downloads keep native scheduling. Settings show player matches, stream matches, holds and cancellation requests.
 

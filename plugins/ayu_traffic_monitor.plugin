@@ -14,7 +14,7 @@ from ui.settings import Switch, Text
 __id__ = "ayu_traffic_monitor"
 __name__ = "流量监控 · Traffic Monitor"
 __description__ = "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress."
-__version__ = "0.2.12"
+__version__ = "0.2.13"
 __author__ = "ayugram-plugins contributors"
 __category__ = ["tools"]
 
@@ -138,6 +138,7 @@ class FileInfo:
     from_queue: bool = False
     cell_ref: object = None
     thumb_key: int | None = None
+    cover_issue: str = ""
 
 
 @dataclass
@@ -419,41 +420,64 @@ def attachments(media, loader):
                 yield name, None, -1
 
 
-def safe_preview(msg):
+COVER_ISSUES = {
+    "restricted": ("消息受限或已隐藏", "Restricted or hidden media"),
+    "type": ("不支持此媒体类型", "Unsupported media"),
+    "account": ("账号或会话未核实", "Account or chat unavailable"),
+    "api": ("无法读取消息权限", "Message checks unavailable"),
+    "reference": ("无法保留消息引用", "Message reference unavailable"),
+}
+
+
+def ephemeral(msg):
+    try:
+        return msg.isEphemeral()
+    except AttributeError:
+        return jclass(M + "MessageObject").isEphemeral(msg.messageOwner)
+
+
+def preview_issue(msg):
     try:
         raw = msg.messageOwner
         media = raw.media
         media_type = str(media.getClass().getName())
         if media_type == T + "TLRPC$TL_messageMediaDocument":
             if media.document is None or media.document.key is not None:
-                return False
+                return "restricted"
             if not (msg.isVideo() or msg.isGif() or str(media.document.mime_type or "").startswith("image/")):
-                return False
+                return "type"
         elif media_type == T + "TLRPC$TL_messageMediaPhoto":
             if media.photo is None or media.photo.key is not None:
-                return False
+                return "restricted"
         else:
-            return False
+            return "type"
         if (msg.isSecretMedia() or msg.needDrawBluredPreview()
-                or msg.isEphemeral() or msg.isHiddenSensitive() or msg.hasMediaSpoilers()
+                or ephemeral(msg) or msg.isHiddenSensitive() or msg.hasMediaSpoilers()
                 or raw.noforwards or getattr(raw, "ayuNoforwards", False)
                 or getattr(raw, "deleted", False) or getattr(raw, "ayuDeleted", False)
                 or getattr(msg, "deleted", False) or raw.ttl or raw.ttl_period or media.ttl_seconds
                 or not raw.restriction_reason.isEmpty() or not media.extended_media.isEmpty()
                 or not msg.canForwardMessage()):
-            return False
+            return "restricted"
         account, did = int(msg.currentAccount), int(msg.getDialogId())
         if not did or account != int(jclass(M + "UserConfig").selectedAccount):
-            return False
+            return "account"
         controller = jclass(M + "MessagesController").getInstance(account)
         if jclass(M + "DialogObject").isEncryptedDialog(jlong(did)) or controller.isPeerNoForwards(jlong(did)):
-            return False
+            return "restricted"
         if did < 0:
-            chat = controller.getChat(jlong(-did))
-            return chat is not None and not chat.noforwards and not getattr(chat, "ayuNoforwards", False)
-        return True
+            chat = controller.getChat(jclass("java.lang.Long")(-did))
+            if chat is None:
+                return "account"
+            if chat.noforwards or getattr(chat, "ayuNoforwards", False):
+                return "restricted"
+        return ""
     except Exception:
-        return False
+        return "api"
+
+
+def safe_preview(msg):
+    return not preview_issue(msg)
 
 
 def viewer_message(viewer):
@@ -775,10 +799,10 @@ class NativeTransfers:
         did = int(parent.getDialogId())
         controller = jclass(M + "MessagesController").getInstance(parent.currentAccount)
         if did < 0:
-            peer = controller.getChat(jlong(-did))
+            peer = controller.getChat(jclass("java.lang.Long")(-did))
             title = str(peer.title or "") if peer else ""
         else:
-            peer = controller.getUser(jlong(did))
+            peer = controller.getUser(jclass("java.lang.Long")(did))
             title = " ".join(str(v) for v in (peer.first_name, peer.last_name) if v) if peer else ""
         return re.sub(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "", title).strip()[:80]
 
@@ -879,8 +903,11 @@ class NativeTransfers:
             return FileInfo(kind)
 
     def enrich(self, parent, info):
-        if info.kind not in ("video", "image") or not getattr(self.monitor, "tracing", False) or not safe_preview(parent):
+        if info.kind not in ("video", "image") or not getattr(self.monitor, "tracing", False):
             return info
+        issue = preview_issue(parent)
+        if issue:
+            return replace(info, cover_issue=issue)
         try:
             info = replace(info, message_id=int(parent.getId()), chat=self.chat_details(parent))
         except Exception:
@@ -889,7 +916,7 @@ class NativeTransfers:
             info = replace(info, cover_ref=jclass("java.lang.ref.WeakReference")(parent),
                            cell_ref=self.book.cells.get(info.message))
         except Exception:
-            pass
+            info = replace(info, cover_issue="reference")
         return info
 
     def event(self, param):
@@ -1810,7 +1837,8 @@ class FloatingMonitor:
                 elif info.message is None:
                     body += "\n" + self.t("封面不可用 · 未匹配到原消息", "No cover · no matching message")
                 elif info.cover_ref is None:
-                    body += "\n" + self.t("封面不可用 · 消息或权限未通过核验", "No cover · message or access unverified")
+                    reason = COVER_ISSUES.get(info.cover_issue, ("未核实消息", "Message unverified"))
+                    body += "\n" + self.t("无封面 · ", "No cover · ") + self.t(*reason)
                 if info.from_queue:
                     body += "\n" + self.t("按原生下载列表匹配", "Matched in Telegram downloads")
                 elif info.inferred:

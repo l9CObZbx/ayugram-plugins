@@ -536,7 +536,7 @@ class TrafficMonitorTests(unittest.TestCase):
                   isVideo=lambda: True, messageOwner=Obj(media=Obj(document=doc)))
         op = Obj(currentAccount=1, getCurrentType=lambda: 1, parentObject=None)
         lookup = lambda: self.native.metadata(op, "v.mp4")
-        with patch.object(traffic, "safe_preview", return_value=True), patch.object(
+        with patch.object(traffic, "preview_issue", return_value=""), patch.object(
                 traffic, "jclass", return_value=lambda v: Obj(get=lambda: v)), patch.object(
                 traffic, "monotonic", return_value=1) as clock:
             self.native.remember(msg)
@@ -571,7 +571,7 @@ class TrafficMonitorTests(unittest.TestCase):
         self.book.payload(key, 1, 16, 19, lambda: traffic.FileInfo("video"), 1, False)
         self.book.finish(key, "ended")
         with patch.object(traffic, "jclass", side_effect=classes.__getitem__), patch.object(
-                traffic, "safe_preview", return_value=True):
+                traffic, "preview_issue", return_value=""):
             self.native.match_downloads(2)
             self.assertFalse(self.book.files[key].info.chat)
             controller.downloadingFiles = entries([])
@@ -658,7 +658,7 @@ class TrafficMonitorTests(unittest.TestCase):
                    "android.graphics.Bitmap$Config": Obj(ARGB_8888=1),
                    traffic.M + "FileLoader": Obj(getInstance=lambda account: loader)}
         with patch.object(traffic, "jclass", side_effect=classes.__getitem__), patch.object(
-                traffic, "safe_preview", return_value=True), patch.object(traffic, "monotonic", return_value=100):
+                traffic, "preview_issue", return_value=""), patch.object(traffic, "monotonic", return_value=100):
             self.native.bound_document(Obj(thisObject=cell, args=[msg, True]))
             video, photo = (self.book.files[key].info for key in keys)
             self.assertEqual((video.chat, video.height, video.duration), ("Group", 720, 22))
@@ -677,6 +677,35 @@ class TrafficMonitorTests(unittest.TestCase):
             self.book.clear()
             self.assertFalse(self.book.cells)
 
+    def test_real_preview_checks_and_categorized_fallback(self):
+        self.monitor.tracing = True
+        empty = Obj(isEmpty=lambda: True)
+        media = Obj(document=Obj(key=None), ttl_seconds=0, extended_media=empty,
+                    getClass=lambda: Obj(getName=lambda: traffic.T+"TLRPC$TL_messageMediaDocument"))
+        raw = Obj(media=media, ttl=0, ttl_period=0, noforwards=False, restriction_reason=empty)
+        msg = Obj(messageOwner=raw, currentAccount=1, getId=lambda: 7, getDialogId=lambda: -11,
+                  isVideo=lambda: True, isSecretMedia=lambda: False, needDrawBluredPreview=lambda: False,
+                  isHiddenSensitive=lambda: False, hasMediaSpoilers=lambda: False, canForwardMessage=lambda: True)
+        chat = Obj(title="Channel", noforwards=False)
+        controller = Obj(isPeerNoForwards=lambda did: False, getChat=lambda n: chat if n.value == 11 else None)
+        classes = {traffic.M+"MessageObject": Obj(isEphemeral=lambda owner: owner.ttl > 0),
+                   traffic.M+"UserConfig": Obj(selectedAccount=1),
+                   traffic.M+"DialogObject": Obj(isEncryptedDialog=lambda did: False),
+                   traffic.M+"MessagesController": Obj(getInstance=lambda a: controller),
+                   "java.lang.Long": lambda n: Obj(value=n),
+                   "java.lang.ref.WeakReference": lambda v: Obj(get=lambda: v)}
+        with patch.object(traffic, "jclass", side_effect=classes.__getitem__):
+            enrich = lambda: self.native.enrich(msg, traffic.FileInfo("video"))
+            info = enrich()
+            self.assertEqual(info.chat, "Channel")
+            self.assertIs(info.cover_ref.get(), msg)
+            chat.noforwards = True
+            self.assertEqual(enrich().cover_issue, "restricted")
+            self.assertIsNone(enrich().cover_ref)
+            chat.noforwards = False
+            del msg.isHiddenSensitive
+            self.assertEqual(enrich().cover_issue, "api")
+
     def test_attribute_errors_do_not_lose_source_or_trace(self):
         self.monitor.tracing = True
         self.native.chat_details = lambda msg: "Group"
@@ -684,7 +713,7 @@ class TrafficMonitorTests(unittest.TestCase):
         doc = Obj(mime_type="video/mp4", attributes=Obj(size=lambda: 1, get=lambda i: object()))
         msg = Obj(currentAccount=1, getId=lambda: 123, getDialogId=lambda: -15,
                   messageOwner=Obj(media=Obj(document=doc)))
-        with patch.object(traffic, "safe_preview", return_value=True), patch.object(
+        with patch.object(traffic, "preview_issue", return_value=""), patch.object(
                 traffic, "jclass", return_value=lambda value: Obj(get=lambda: value)):
             info = self.native.describe(msg, "v.mp4", "video")
             self.assertEqual((info.height, info.chat), (0, "Group"))
