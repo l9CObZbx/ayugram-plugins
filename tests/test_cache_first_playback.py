@@ -572,6 +572,48 @@ class CacheFirstTests(unittest.TestCase):
     def finish(self, call):
         p.SelectionHook(self.plugin).after_hooked_method(call)
 
+    def test_spoiler_notice_waits_for_native_playback_without_revealing(self):
+        self.channel(chat=Obj(noforwards=False))
+        raw = self.msg.messageOwner
+        raw.restriction_reason = List([Obj(reason="sensitive")])
+        raw.restriction_reason.isEmpty = lambda: False
+        self.msg.isRestrictedMessage = self.msg.isMediaSpoilersRevealed = False
+        self.msg.hasMediaSpoilers = lambda: True
+        self.msg.isHiddenSensitive = self.msg.hasVideoQualities = lambda: False
+        raw.attachPath = "local"
+        raw.media.document.size = self.sizes["local"] = 100
+        local = uri("file", "local")
+        config = Obj(uri=local)
+        engine = Obj(isPlaying=lambda: False, getCurrentMediaItem=lambda: Obj(localConfiguration=config))
+        player = Obj(player=engine, getCurrentUri=lambda: local)
+        self.viewer.getVideoPlayer = lambda: player
+        queue = []
+        ui = module("android_utils", run_on_ui_thread=lambda fn, delay=0: queue.append(fn))
+        with patch.dict(sys.modules, {"android_utils": ui}):
+            self.plugin.check_local_item(player, local)
+            queue.pop(0)()
+            self.assertFalse(self.notices)
+            engine.isPlaying = lambda: True
+            queue.pop(0)()
+            self.assertFalse(queue)
+        self.assertEqual(self.notices, [("本地播放", True)])
+        self.assertFalse(self.msg.isMediaSpoilersRevealed)
+        self.assertIn("遮罩", p.check_message(self.msg))
+        self.assertIsNone(self.plugin.local)
+        self.plugin.single = None
+        self.notices.clear()
+        config.uri = uri("tg", "stream")
+        self.plugin.check_local_item(player, local)
+        self.assertFalse(self.notices)
+        self.assertIn(p.WAIT_PLAYBACK, self.plugin.recent_checks[0])
+        config.uri = local
+        self.msg.isHiddenSensitive = lambda: True
+        self.plugin.check_local_item(player, local)
+        self.msg.isHiddenSensitive = lambda: False
+        raw.noforwards = True
+        self.plugin.check_local_item(player, local)
+        self.assertFalse(self.notices)
+
     def test_group_direct_then_injected_player_notifies_each_video_once(self):
         self.channel(chat=Obj(noforwards=False))
         self.language = "en"

@@ -11,7 +11,7 @@ __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
 __description__ = "优先播放完整缓存，可在聊天中使用原生倒计时预览本地视频。 / Prefer cached video with native chat preview controls."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.2.8"
+__version__ = "0.2.9"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -40,7 +40,21 @@ def ordinary_type(value, name):
 MENU_ONLY = "含其他限制类型，仅核验原生画质菜单"
 
 
-def skip_reason(msg):
+WAIT_PLAYBACK = "带遮罩视频尚未确认全屏本地起播"
+
+
+def playing_file(player, uri):
+    # VideoPlayer.isPlaying() only reports playWhenReady. Require the
+    # engine to be playing this exact item, not buffering or preparing it.
+    engine = getattr(player, "player", None)
+    if engine is None or not engine.isPlaying():
+        return False
+    item = engine.getCurrentMediaItem()
+    config = item.localConfiguration if item is not None else None
+    return config is not None and str(uri.getScheme()) == "file" and uri.equals(config.uri)
+
+
+def skip_reason(msg, *, notice=None):
     if msg is None or not msg.isVideo() or msg.isRoundVideo() or msg.isGif():
         return "非普通视频"
     raw = msg.messageOwner
@@ -70,13 +84,16 @@ def skip_reason(msg):
             return "客户端限制显示"
         if msg.isHiddenSensitive():
             return "客户端仍隐藏敏感媒体"
-        # hasMediaSpoilers describes the message even after native reveal.
-        # Only accept an explicit reveal in the current visible viewer.
-        if msg.hasMediaSpoilers() and not getattr(msg, "isMediaSpoilersRevealed", False):
+        # The list reveal flag may stay false on the viewer's message.
+        # Only a read-only notice can rely on actual full-screen playback.
+        masked = msg.hasMediaSpoilers() and not getattr(msg, "isMediaSpoilersRevealed", False)
+        if masked and notice is None:
             return "媒体遮罩尚未揭开"
-        _, current, visible = viewer_state(jclass(VIEWER).getInstance())
+        player, current, visible = viewer_state(jclass(VIEWER).getInstance())
         if not visible or not msg.equals(current):
             return "未确认当前媒体可见"
+        if masked and (not notice[0].equals(player) or not playing_file(player, notice[1])):
+            return WAIT_PLAYBACK
     if (raw.ttl or raw.ttl_period or media.ttl_seconds or not media.extended_media.isEmpty()
             or media.document is None or media.document.key is not None
             or msg.isSecretMedia() or msg.needDrawBluredPreview()):
@@ -127,9 +144,9 @@ def skip_reason(msg):
     return ""
 
 
-def check_message(msg):
+def check_message(msg, *, notice=None):
     try:
-        return skip_reason(msg)
+        return skip_reason(msg, notice=notice)
     except Exception as exc:
         return "消息核验异常 " + type(exc).__name__
 
@@ -316,8 +333,10 @@ def viewer_notice(plugin, *, warning=False, single=False):
                         return
                     if message_key(current) != local.message:
                         return
-                    if single and (skip_reason(current) not in ("", MENU_ONLY) or not complete_file(local.uri, local.size)):
-                        return
+                    if single:
+                        reason = check_message(current, notice=(local.player_ref.get(), local.uri))
+                        if reason not in ("", MENU_ONLY) or not complete_file(local.uri, local.size):
+                            return
                     if not single and not warning and not complete(local.source, current):
                         return
                 except Exception:
@@ -1025,7 +1044,7 @@ class CacheFirstPlayback(BasePlugin):
         from android_utils import run_on_ui_thread
         ref = jclass("java.lang.ref.WeakReference")(player)
 
-        def check(retry=True):
+        def check(retry=True, waits=2, bound=None):
             try:
                 current = ref.get()
                 if not self.active or not self.show_notice or current is None:
@@ -1038,7 +1057,7 @@ class CacheFirstPlayback(BasePlugin):
                         self.counts["全屏播放器未就绪"] += 1
                     return
                 key = message_key(msg)
-                if expected is not None and expected != key:
+                if (expected is not None and expected != key) or (bound is not None and bound != key):
                     return
                 if (expected is not None and self.single is not None and self.single.message == key
                         and current.equals(self.single.player_ref.get()) and uri is not None
@@ -1062,18 +1081,25 @@ class CacheFirstPlayback(BasePlugin):
                 if str(actual.getScheme()) != "file":
                     self.file_check("播放器使用非本地地址")
                     return
+                source = None
                 if choices is None:
-                    if uri.equals(actual):
-                        self.notice_single(current, msg, uri)
-                    else:
+                    if not uri.equals(actual):
                         self.file_check("播放文件与起播文件不同")
+                        return
+                else:
+                    sources = (src for group in items(choices) for src in items(group.uris))
+                    source = next((src for src in sources if actual.equals(src.uri)), None)
+                    if source is None:
+                        self.file_check("当前文件未匹配画质列表")
+                        return
+                reason = check_message(msg, notice=(current, actual))
+                if reason == WAIT_PLAYBACK and waits:
+                    run_on_ui_thread(lambda: check(False, waits - 1, key), 300 if waits == 2 else 600)
                     return
-                for group in items(choices):
-                    for source in items(group.uris):
-                        if actual.equals(source.uri):
-                            self.notice_single(current, msg, actual, source)
-                            return
-                self.file_check("当前文件未匹配画质列表")
+                if reason not in ("", MENU_ONLY):
+                    self.file_check(reason)
+                    return
+                self.notice_single(current, msg, actual, source)
             except Exception as exc:
                 self.counts["单档本地检查异常 " + type(exc).__name__] += 1
 
@@ -1084,10 +1110,6 @@ class CacheFirstPlayback(BasePlugin):
         same_player = previous is not None and player.equals(previous.player_ref.get())
         # MENU_ONLY may report an already playing, verified local file. It
         # never changes the playback source or grants access to another file.
-        reason = check_message(msg)
-        if reason not in ("", MENU_ONLY):
-            self.file_check(reason)
-            return
         if source is not None:
             if not uri.equals(source.uri) or not complete(source, msg):
                 self.file_check("画质文件未通过完整性核验")
