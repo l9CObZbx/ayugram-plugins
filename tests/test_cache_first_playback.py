@@ -572,6 +572,58 @@ class CacheFirstTests(unittest.TestCase):
     def finish(self, call):
         p.SelectionHook(self.plugin).after_hooked_method(call)
 
+    def test_group_direct_then_injected_player_notifies_each_video_once(self):
+        self.channel(chat=Obj(noforwards=False))
+        self.language = "en"
+        self.msg.hasVideoQualities = lambda: False
+        raw = self.msg.messageOwner
+        raw.media.document.size = 100
+        player = Obj(getCurrentUri=lambda: active)
+        self.viewer.getVideoPlayer = lambda: player
+        hook = p.ViewerSourceHook(self.plugin)
+        for n in (1, 2):
+            self.msg.getId = lambda: n
+            raw.attachPath = str(n)
+            self.sizes[str(n)] = 100
+            active = uri("file", str(n))
+            if n == 1:
+                direct = Param(active, "other")
+                direct.args.extend([1, 0])
+                direct.thisObject = player
+                p.SingleSourceHook(self.plugin).after_hooked_method(direct)
+            event = Param(None, active)
+            event.args.extend([True, False, None, False, 0])
+            event.thisObject = self.viewer
+            hook.after_hooked_method(event)
+            self.assertEqual(event.writes, 0)
+            self.assertEqual(self.notices, [("Playing locally", True)] * n)
+
+    def test_viewer_current_item_fallback_and_stale_quality_flag(self):
+        self.channel(chat=Obj(noforwards=False))
+        self.msg.hasVideoQualities = lambda: True
+        raw = self.msg.messageOwner
+        raw.media.document.size = self.sizes["cache"] = 100
+        local = uri("file", "cache")
+        config = Obj(uri=uri("tg", "cache"))
+        player = Obj(getCurrentUri=lambda: None, player=Obj(
+            getCurrentMediaItem=lambda: Obj(localConfiguration=config)))
+        self.viewer.getVideoPlayer = lambda: player
+        files[p.M + "FileLoader"] = Obj(getInstance=lambda account: Obj(
+            getPathToAttach=lambda doc, cache_only: Obj(getAbsolutePath=lambda: "cache")))
+        event = Param(None, local)
+        event.args.extend([True, False, None, False, 0])
+        event.thisObject = self.viewer
+        hook = p.ViewerSourceHook(self.plugin)
+        hook.after_hooked_method(event)
+        self.assertIn("非本地地址", self.plugin.recent_checks[0])
+        config.uri = local
+        raw.noforwards = True
+        hook.after_hooked_method(event)
+        self.assertFalse(self.notices)
+        raw.noforwards = False
+        hook.after_hooked_method(event)
+        self.assertEqual(self.notices, [("本地播放", True)])
+
     def test_single_file_delayed_viewer_and_native_menu_label(self):
         self.language = "en"
         self.channel(chat=Obj(noforwards=False, restriction_reason=List()))
@@ -1002,7 +1054,12 @@ class CacheFirstTests(unittest.TestCase):
         files[p.P] = Obj(getClass=lambda: Obj(getDeclaredMethods=lambda: methods))
         files[p.M + "FileLoader"] = Obj(getClass=lambda: Obj(getDeclaredMethods=lambda: [download]))
         files[p.M + "ImageReceiver"] = Obj(getClass=lambda: Obj(getDeclaredMethods=lambda: [preview]))
+        viewer_prepare = method("preparePlayer", (array, "android.net.Uri", "boolean", "boolean",
+                                p.M + "MediaController$SavedFilterState", "boolean", "long"), "void", 2)
         for private_available in (True, False):
+            viewer_class = files[p.VIEWER].getClass()
+            viewer_class.getDeclaredMethods = lambda: [viewer_prepare] if private_available else []
+            files[p.VIEWER].getClass = lambda: viewer_class
             plugin = p.CacheFirstPlayback()
             plugin.get_setting = lambda key, default: default
             installed, removed, hooks = [], [], {}
@@ -1017,7 +1074,7 @@ class CacheFirstTests(unittest.TestCase):
             self.assertTrue(plugin.active)
             self.assertEqual(plugin.direct, private_available)
             self.assertEqual(plugin.track_preparation, private_available)
-            self.assertEqual(installed, methods[:2] + [preview] + (methods[2:] + [download] if private_available else []))
+            self.assertEqual(installed, methods[:1] + ([viewer_prepare] if private_available else []) + methods[1:2] + [preview] + (methods[2:] + [download] if private_available else []))
             # Follow PhotoViewer's getSavedQuality -> preparePlayer -> initial selection chain.
             choices = List([self.quality(720, local=True), self.quality(1080)])
             choices[0].uris.append(self.quality(721).uris[0])

@@ -5,6 +5,11 @@
 - Removed Stream Saver from the repository and subscription catalog. Uninstall any existing copy in AyuGram.
 - 已从仓库和订阅目录移除「全屏播放省流」。已安装的版本请在 AyuGram 中手动卸载。
 
+## Cache First 0.2.8 — Android test preview / 安卓测试预览
+
+- Check a player handed to the viewer for verified local playback. Report file checks in diagnostics.
+- 全屏接手已有播放器时补查单档视频，核验完整本地文件后提示一次。播放诊断增加文件核验结果。
+
 ## Cache First 0.2.7 — Android test preview / 安卓测试预览
 
 - Use the same “Playing locally” notice for verified single- and multi-quality playback. Wait for the viewer and recheck the active file before notifying.

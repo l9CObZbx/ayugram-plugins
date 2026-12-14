@@ -11,7 +11,7 @@ __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
 __description__ = "优先播放完整缓存，可在聊天中使用原生倒计时预览本地视频。 / Prefer cached video with native chat preview controls."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.2.7"
+__version__ = "0.2.8"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -438,6 +438,28 @@ class PrepareHook(MethodHook):
             p.check_local_item(param.thisObject, choices=choices)
         except Exception as exc:
             p.counts["单档本地检查异常 " + type(exc).__name__] += 1
+
+
+class ViewerSourceHook(MethodHook):
+    # An injected player skips VideoPlayer.preparePlayer entirely.
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        p = self.plugin
+        if not p.active or not p.show_notice or not on_ui_thread():
+            return
+        try:
+            groups, uri, _, preview, _, live, offset = param.args
+            if param.hasThrowable() or preview or live or int(offset):
+                return
+            if groups is not None and groups.size() != 1:
+                return
+            player, msg, _ = viewer_state(param.thisObject)
+            if player is not None and msg is not None:
+                p.check_local_item(player, uri=uri, choices=groups, expected=message_key(msg))
+        except Exception as exc:
+            p.counts["全屏本地检查异常 " + type(exc).__name__] += 1
 
 
 class SingleSourceHook(MethodHook):
@@ -985,12 +1007,18 @@ class CacheFirstPlayback(BasePlugin):
         line = f"{strftime('%H:%M:%S')} · {context} · {tiers} 档 · {self.last_check}"
         self.recent_checks = (line, *self.recent_checks[:5])
 
-    def check_local_item(self, player, uri=None, choices=None):
+    def file_check(self, result):
+        line = f"{strftime('%H:%M:%S')} · 本地播放检查 · {result}"
+        self.recent_checks = (line, *self.recent_checks[:5])
+
+    def check_local_item(self, player, uri=None, choices=None, expected=None):
         # The viewer may still be opening when preparePlayer returns. Run the
         # check at the same time as the normal notice, without delaying playback.
         if not self.show_notice:
             return
         if choices is None and (uri is None or str(uri.getScheme()).lower() != "file"):
+            if expected is not None:
+                self.file_check("全屏未提供本地文件")
             if self.single and player.equals(self.single.player_ref.get()):
                 self.single = None
             return
@@ -1002,33 +1030,50 @@ class CacheFirstPlayback(BasePlugin):
                 current = ref.get()
                 if not self.active or not self.show_notice or current is None:
                     return
-                if self.local is not None and current.equals(self.local.player_ref.get()):
-                    return
                 msg = viewer_message(current)
                 if msg is None:
                     if retry:
                         run_on_ui_thread(lambda: check(False), 200)
+                    elif expected is not None:
+                        self.counts["全屏播放器未就绪"] += 1
                     return
-                if choices is None and hasattr(current, "getCurrentUri"):
-                    if uri.equals(current.getCurrentUri()):
-                        self.notice_single(current, msg, uri)
+                key = message_key(msg)
+                if expected is not None and expected != key:
                     return
-                item = current.player.getCurrentMediaItem()
-                config = item.localConfiguration if item is not None else None
-                if config is None or config.uri is None:
+                if (expected is not None and self.single is not None and self.single.message == key
+                        and current.equals(self.single.player_ref.get()) and uri is not None
+                        and uri.equals(self.single.uri)):
+                    return
+                if (self.local is not None and current.equals(self.local.player_ref.get())
+                        and self.local.message == key):
+                    return
+                actual = current.getCurrentUri() if choices is None and hasattr(current, "getCurrentUri") else None
+                if actual is None:
+                    engine = getattr(current, "player", None)
+                    item = engine.getCurrentMediaItem() if engine is not None else None
+                    config = item.localConfiguration if item is not None else None
+                    actual = config.uri if config is not None else None
+                if actual is None:
                     if retry:
                         run_on_ui_thread(lambda: check(False), 200)
+                    else:
+                        self.file_check("播放器未提供当前地址")
+                    return
+                if str(actual.getScheme()) != "file":
+                    self.file_check("播放器使用非本地地址")
                     return
                 if choices is None:
-                    if uri.equals(config.uri):
+                    if uri.equals(actual):
                         self.notice_single(current, msg, uri)
+                    else:
+                        self.file_check("播放文件与起播文件不同")
                     return
-                if str(config.uri.getScheme()) == "file":
-                    for group in items(choices):
-                        for source in items(group.uris):
-                            if config.uri.equals(source.uri):
-                                self.notice_single(current, msg, config.uri, source)
-                                return
+                for group in items(choices):
+                    for source in items(group.uris):
+                        if actual.equals(source.uri):
+                            self.notice_single(current, msg, actual, source)
+                            return
+                self.file_check("当前文件未匹配画质列表")
             except Exception as exc:
                 self.counts["单档本地检查异常 " + type(exc).__name__] += 1
 
@@ -1039,39 +1084,45 @@ class CacheFirstPlayback(BasePlugin):
         same_player = previous is not None and player.equals(previous.player_ref.get())
         # MENU_ONLY may report an already playing, verified local file. It
         # never changes the playback source or grants access to another file.
-        if check_message(msg) not in ("", MENU_ONLY):
+        reason = check_message(msg)
+        if reason not in ("", MENU_ONLY):
+            self.file_check(reason)
             return
         if source is not None:
             if not uri.equals(source.uri) or not complete(source, msg):
+                self.file_check("画质文件未通过完整性核验")
                 return
             size = int(source.document.size)
-        elif msg.hasVideoQualities():
-            # A direct URI can also originate from a multi-quality message.
-            groups = getattr(msg, "videoQualities", None)
-            if groups is None:
-                return
-            sources = (src for q in items(groups)
-                       for src in items(q.uris))
-            matched = next((src for src in sources if uri.equals(src.uri) and complete(src, msg)), None)
-            if matched is None:
-                return
-            size = int(matched.document.size)
         else:
             raw = msg.messageOwner
             doc = raw.media.document
-            size = int(doc.size)
-            if not complete_file(uri, size):
-                return
-            path = str(uri.getPath())
-            if not raw.attachPath or path != str(raw.attachPath):
-                loader = jclass(M + "FileLoader").getInstance(msg.currentAccount)
-                native_files = (loader.getPathToAttach(doc, cache_only) for cache_only in (False, True))
-                if not any(file is not None and path == str(file.getAbsolutePath()) for file in native_files):
+            multi = msg.hasVideoQualities()
+            groups = getattr(msg, "videoQualities", None) if multi else None
+            matched = None
+            if groups is not None:
+                sources = (src for group in items(groups) for src in items(group.uris))
+                matched = next((src for src in sources if uri.equals(src.uri) and complete(src, msg)), None)
+            if matched is not None:
+                size = int(matched.document.size)
+            else:
+                # Direct playback may precede initialization of videoQualities.
+                size = int(doc.size)
+                if not complete_file(uri, size):
+                    self.file_check("文件不完整或大小不符")
                     return
+                path = str(uri.getPath())
+                if multi or not raw.attachPath or path != str(raw.attachPath):
+                    loader = jclass(M + "FileLoader").getInstance(msg.currentAccount)
+                    native_files = (loader.getPathToAttach(doc, cache_only) for cache_only in (False, True))
+                    if not any(file is not None and path == str(file.getAbsolutePath()) for file in native_files):
+                        self.file_check("文件与消息附件不匹配")
+                        return
         key = message_key(msg)
         if same_player and previous.message == key and uri.equals(previous.uri):
             return
         self.single = SinglePlayback(jclass("java.lang.ref.WeakReference")(player), key, uri, size)
+        if source is None:
+            self.file_check("已核验完整本地文件")
         self.counts["单档本地播放"] += 1
         viewer_notice(self, single=True)
 
@@ -1173,6 +1224,12 @@ class CacheFirstPlayback(BasePlugin):
             self.status = "挂钩失败 · " + type(exc).__name__
             return
         uri, string = "android.net.Uri", "java.lang.String"
+        try:
+            self._install("preparePlayer", (array, uri, "boolean", "boolean",
+                          M + "MediaController$SavedFilterState", "boolean", "long"),
+                          "void", False, ViewerSourceHook, VIEWER)
+        except Exception:
+            self.counts["全屏接手检测不可用"] += 1
         try:
             self._install("preparePlayer", (uri, string, "int", "long"), "void", False,
                           SingleSourceHook)
