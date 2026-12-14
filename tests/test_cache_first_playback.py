@@ -160,6 +160,63 @@ class CacheFirstTests(unittest.TestCase):
         files[p.M + "MessagesController"] = Obj(getInstance=lambda account: Obj(
             isPeerNoForwards=lambda did: False, getUserFull=lambda did: None))
 
+    def channel(self, did=-10000000001, chat=None):
+        self.ordinary_message()
+        self.msg.getDialogId = lambda: did
+        files["java.lang.Long"] = lambda value: Obj(value=value)
+        files[p.M+"MessagesController"] = Obj(getInstance=lambda account: Obj(
+            isPeerNoForwards=lambda peer: False,
+            getChat=lambda peer: chat if peer.value == -did else None))
+
+    def test_same_cached_file_in_saved_channel_and_legacy_group(self):
+        choices = List([self.quality(480, local=True), self.quality(1080)])
+        self.plugin.status = "ready"
+        for saved, message, media in [(True, "", ""), (False, "", ""),
+                                      (False, "_layer117", ""), (False, "", "_layer197"),
+                                      (False, "_layer117", "_layer187")]:
+            with self.subTest(saved=saved, message=message, media=media):
+                if saved:
+                    self.ordinary_message()
+                else:
+                    self.channel(chat=Obj(noforwards=False))
+                raw = self.msg.messageOwner
+                raw.getClass = lambda: Obj(getName=lambda: p.TL + "TL_message" + message)
+                raw.media.getClass = lambda: Obj(getName=lambda: p.TL + "TL_messageMediaDocument" + media)
+                hit = Param(choices, self.msg)
+                self.hook.after_hooked_method(hit)
+                self.assertIs(hit.result, choices[0])
+                self.assertIn("480p", self.plugin._status()[1].text)
+                player = Obj(player=object(), getQualitiesCount=lambda: 2, getQuality=choices.__getitem__)
+                self.viewer.getVideoPlayer = lambda: player
+                select = Param(True, hit.result)
+                select.thisObject = player
+                hook = p.SelectionHook(self.plugin)
+                hook.before_hooked_method(select)
+                hook.after_hooked_method(select)
+                self.assertEqual(self.notices.pop(), ("本地播放", True))
+
+    def test_channel_legacy_checks_fail_closed_and_explain(self):
+        choices = List([self.quality(480, local=True), self.quality(720)])
+        for chat, suffix, reason in [(None, "_layer197", "未取得"),
+                                    (Obj(noforwards=True), "_layer197", "限制转发"),
+                                    (Obj(noforwards=False, ayuNoforwards=True), "_layer197", "限制转发"),
+                                    (Obj(noforwards=False), "_layer197_secret", "格式不支持")]:
+            self.channel(chat=chat)
+            raw = self.msg.messageOwner
+            raw.media.getClass = lambda: Obj(getName=lambda: p.TL + "TL_messageMediaDocument" + suffix)
+            hit = Param(choices, self.msg)
+            self.hook.after_hooked_method(hit)
+            self.assertEqual(hit.writes, 0)
+            self.assertIn(reason, self.plugin.last_check)
+        self.channel(chat=Obj(noforwards=False))
+        del self.msg.isEphemeral, self.msg.isLivePhoto
+        files[p.M+"MessageObject"] = Obj(isEphemeral=lambda raw: raw.ttl > 0)
+        self.assertFalse(p.eligible(self.msg))
+        self.msg.messageOwner.media.live_photo = False
+        self.assertTrue(p.eligible(self.msg))
+        self.msg.messageOwner.media.live_photo = True
+        self.assertFalse(p.eligible(self.msg))
+
     def list_preview(self, choices, enabled=True, system=True, image_filter="g", other=False):
         self.ordinary_message()
         self.plugin._previews_changed(enabled)

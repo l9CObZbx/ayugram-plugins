@@ -8,13 +8,13 @@
       "name": "缓存优先播放 · Cache First",
       "description": "优先播放完整缓存，可在聊天中使用原生倒计时预览本地视频。 / Prefer cached video with native chat preview controls.",
       "author": "ayugram-plugins contributors",
-      "version": "0.2.2",
+      "version": "0.2.3",
       "category": [
         "media"
       ],
       "file": "plugins/ayu_cache_first_playback.plugin",
-      "sha256": "6ea73d91c2e3d7d113cbab7e687b03978c950bb70547f1145328e78f0ab7b090",
-      "size": 47414
+      "sha256": "84793bd77f8a7915ea62bfe6fd694ccb6a7faaf50d0eca716eac4bbae9d7f74c",
+      "size": 49154
     },
     {
       "id": "ayu_traffic_monitor",

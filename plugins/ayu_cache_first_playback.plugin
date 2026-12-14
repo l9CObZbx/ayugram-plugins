@@ -1,4 +1,5 @@
 """Cached playback and local-source notices for ordinary videos (AyuGram Full)."""
+import re
 from collections import Counter
 from dataclasses import dataclass
 from base_plugin import BasePlugin, MethodHook
@@ -9,7 +10,7 @@ __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
 __description__ = "优先播放完整缓存，可在聊天中使用原生倒计时预览本地视频。 / Prefer cached video with native chat preview controls."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -26,47 +27,80 @@ def items(values):
         yield values.get(i)
 
 
-def eligible(msg):
-    # Only ordinary, unrestricted video messages. No exports or downloads.
+def ordinary_type(value, name):
+    if value is None:
+        return False
+    actual = str(value.getClass().getName())
+    base = TL + name
+    return actual == base or (actual.startswith(base) and
+                              re.fullmatch(r"_layer[0-9]+(?:_[0-9]+)?", actual[len(base):]) is not None)
+
+
+def skip_reason(msg):
     if msg is None or not msg.isVideo() or msg.isRoundVideo() or msg.isGif():
-        return False
+        return "非普通视频"
     raw = msg.messageOwner
-    if raw is None or str(raw.getClass().getName()) != TL + "TL_message":
-        return False
+    if not ordinary_type(raw, "TL_message"):
+        return "消息格式不支持"
     media = raw.media
-    if media is None or str(media.getClass().getName()) != TL + "TL_messageMediaDocument":
-        return False
-    if (raw.id <= 0 or raw.send_state or raw.noforwards
-            or getattr(raw, "ayuNoforwards", False)
-            or getattr(raw, "deleted", False) or getattr(raw, "ayuDeleted", False)
-            or getattr(msg, "deleted", False)
-            or raw.ttl or raw.ttl_period or media.ttl_seconds
-            or not raw.restriction_reason.isEmpty()
-            or not media.extended_media.isEmpty()
+    if not ordinary_type(media, "TL_messageMediaDocument"):
+        return "媒体格式不支持"
+    if (raw.id <= 0 or raw.send_state or getattr(raw, "deleted", False)
+            or getattr(raw, "ayuDeleted", False) or getattr(msg, "deleted", False)):
+        return "消息状态不可用"
+    if raw.noforwards or getattr(raw, "ayuNoforwards", False) or not msg.canForwardMessage():
+        return "消息限制转发"
+    if not raw.restriction_reason.isEmpty() or getattr(msg, "isRestrictedMessage", False):
+        return "消息含限制标记"
+    if (raw.ttl or raw.ttl_period or media.ttl_seconds or not media.extended_media.isEmpty()
             or media.document is None or media.document.key is not None
-            or msg.isSecretMedia() or msg.needDrawBluredPreview()
-            or msg.isEphemeral() or msg.isLivePhoto()
-            or not msg.canForwardMessage()):
-        return False
+            or msg.isSecretMedia() or msg.needDrawBluredPreview()):
+        return "临时或受限媒体"
+    try:
+        temporary = msg.isEphemeral()
+    except AttributeError:
+        temporary = jclass(M + "MessageObject").isEphemeral(raw)
+    try:
+        live = msg.isLivePhoto()
+    except AttributeError:
+        live = media.live_photo
+    if temporary or live:
+        return "临时消息或动态照片"
     account = int(msg.currentAccount)
     if account != int(jclass(M + "UserConfig").selectedAccount):
-        return False
+        return "非当前账号"
     did = int(msg.getDialogId())
     if not did or jclass(M + "DialogObject").isEncryptedDialog(jlong(did)):
-        return False
+        return "会话不可用"
     controller = jclass(M + "MessagesController").getInstance(account)
     if controller.isPeerNoForwards(jlong(did)):
-        return False
+        return "会话限制转发"
     if did < 0:
-        chat = controller.getChat(jlong(-did))
-        if chat is None or chat.noforwards or getattr(chat, "ayuNoforwards", False):
-            return False
+        # MessagesController.getChat takes a boxed Long, unlike isPeerNoForwards.
+        try:
+            chat = controller.getChat(jclass("java.lang.Long")(-did))
+        except TypeError:
+            chat = controller.getChat(jlong(-did))
+        if chat is None:
+            return "未取得群组或频道信息"
+        if chat.noforwards or getattr(chat, "ayuNoforwards", False):
+            return "群组或频道限制转发"
     else:
         full = controller.getUserFull(jlong(did))
         if full is not None and (full.noforwards_peer_enabled or full.noforwards_my_enabled
                                  or getattr(full, "ayuNoforwards", False)):
-            return False
-    return True
+            return "会话限制转发"
+    return ""
+
+
+def eligible(msg, report=None):
+    try:
+        reason = skip_reason(msg)
+    except Exception as exc:
+        reason = "消息核验异常 " + type(exc).__name__
+    if reason and report is not None:
+        report.last_check = reason
+    return not reason
 
 
 def complete(source, msg):
@@ -796,6 +830,7 @@ class StartupHook(MethodHook):
         if not p.active:
             return
         p.counts["原生查档"] += 1
+        p.last_check = "原生查档未完成"
         try:
             if param.hasThrowable():
                 return
@@ -804,9 +839,10 @@ class StartupHook(MethodHook):
                 p.local = None
             if choices is None or choices.size() < 2:
                 p.observation = None
+                p.last_check = "客户端未提供多个画质"
                 p.counts["非多档"] += 1
                 return
-            if not eligible(msg):
+            if not eligible(msg, p):
                 p.observation = None
                 p.counts["非适用消息"] += 1
                 return
@@ -814,6 +850,7 @@ class StartupHook(MethodHook):
             native = param.getResult()
             best = select_cached(items(choices), native, msg, p.counts)
             if best is None:
+                p.last_check = "未匹配到完整缓存，保留原生选档"
                 p.counts["保留原生"] += 1
                 return
             quality, source, local = best
@@ -823,21 +860,25 @@ class StartupHook(MethodHook):
                 # Verify again against exactly what native startup will consume.
                 if not source.equals(quality.getDownloadUri()) or not complete(source, msg):
                     source.uri = original_uri
+                    p.last_check = "缓存复核失败"
                     p.counts["最终检查失败"] += 1
                     return
                 param.setResult(quality)
             except Exception:
                 source.uri = original_uri
                 raise
+            p.last_check = f"选中缓存 {min(quality.width, quality.height)}p"
             p.counts["命中缓存"] += 1
             p.counts["已选 " + str(min(quality.width, quality.height)) + "p"] += 1
             if p.direct and on_ui_thread():
                 p.remember_startup(choices, msg, quality, source)
         except Exception as exc:
-            p.counts["查档异常 " + type(exc).__name__] += 1
+            p.last_check = "查档异常 " + type(exc).__name__
+            p.counts[p.last_check] += 1
 
 
 class CacheFirstPlayback(BasePlugin):
+    last_check = ""
     autoplay_field = None
     show_notice = True
     cached_previews = False
@@ -964,6 +1005,7 @@ class CacheFirstPlayback(BasePlugin):
     def on_plugin_load(self):
         if self.active:
             return
+        self.last_check = ""
         self.marked = {}
         self.autoplay_field = None
         self.show_notice = bool(self.get_setting("show_notice", True))
@@ -1091,6 +1133,8 @@ class CacheFirstPlayback(BasePlugin):
 
     def _status(self):
         rows = [Divider(text=self.status)]
+        if self.last_check:
+            rows.append(Divider(text="最近一次起播查档 · " + self.last_check))
         report = self.observation
         if report is not None:
             rows.append(Divider(text="最近视频 · " + report.playback))
