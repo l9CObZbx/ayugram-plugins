@@ -11,7 +11,7 @@ __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
 __description__ = "优先播放完整缓存，可在聊天中使用原生倒计时预览本地视频。 / Prefer cached video with native chat preview controls."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.2.5"
+__version__ = "0.2.6"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -37,6 +37,9 @@ def ordinary_type(value, name):
                               re.fullmatch(r"_layer[0-9]+(?:_[0-9]+)?", actual[len(base):]) is not None)
 
 
+MENU_ONLY = "含其他限制类型，仅核验原生画质菜单"
+
+
 def skip_reason(msg):
     if msg is None or not msg.isVideo() or msg.isRoundVideo() or msg.isGif():
         return "非普通视频"
@@ -53,14 +56,14 @@ def skip_reason(msg):
         return "消息限制转发"
     if getattr(msg, "isRestrictedMessage", False):
         return "客户端限制显示"
+    menu_only = False
     if not raw.restriction_reason.isEmpty():
-        # Only the current viewer can confirm a visible sensitivity label.
-        # Keep all hidden, protected and other restricted messages excluded.
+        # Metadata may include labels for other platforms. Only the host
+        # decides visibility. Nonstandard labels never enter direct playback.
         reasons = raw.restriction_reason
         if not 0 < reasons.size() <= 32:
             return "限制标记数量异常"
-        if any(str(r.reason) != "sensitive" for r in items(reasons)):
-            return "含其他限制类型，保留原生播放"
+        menu_only = any(str(r.reason) != "sensitive" for r in items(reasons))
         if not on_ui_thread():
             return "非界面线程，无法核实可见状态"
         if msg.isRestrictedMessage:
@@ -112,17 +115,27 @@ def skip_reason(msg):
         if full is not None and (full.noforwards_peer_enabled or full.noforwards_my_enabled
                                  or getattr(full, "ayuNoforwards", False)):
             return "会话限制转发"
+    if menu_only:
+        try:
+            if controller.getRestrictionReason(raw.restriction_reason):
+                return "客户端限制此消息"
+            if did < 0 and controller.getRestrictionReason(chat.restriction_reason):
+                return "客户端限制此群组或频道"
+        except Exception:
+            return "含其他限制类型，无法核实客户端权限"
+        return MENU_ONLY
     return ""
 
 
-def eligible(msg, report=None):
+def check_message(msg):
     try:
-        reason = skip_reason(msg)
+        return skip_reason(msg)
     except Exception as exc:
-        reason = "消息核验异常 " + type(exc).__name__
-    if reason and report is not None:
-        report.last_check = reason
-    return not reason
+        return "消息核验异常 " + type(exc).__name__
+
+
+def eligible(msg):
+    return not check_message(msg)
 
 
 def complete(source, msg):
@@ -154,6 +167,24 @@ def complete_file(uri, size):
         return False
     file = jclass("java.io.File")(path)
     return size > 0 and file.isFile() and int(file.length()) == int(size)
+
+
+def native_cached_group(choices, msg):
+    # Use only entries offered by this viewer. No path discovery, URI rewrite,
+    # manifest interception, warmup cancellation or manual selection override.
+    best, pixels = None, 0
+    for group in items(choices):
+        source = group.getDownloadUri()
+        if source is None or not source.isCached():
+            continue
+        doc = group.getDownloadDocument()
+        if (doc is None or document_key(doc) != document_key(source.document)
+                or doc.size != source.size or not complete(source, msg)):
+            continue
+        width, height = int(group.width), int(group.height)
+        if min(width, height) > 0 and width * height > pixels:
+            best, pixels = group, width * height
+    return best
 
 
 def candidate(quality, msg):
@@ -283,7 +314,7 @@ def viewer_notice(plugin, zh, en, warning=False, single=False):
                         return
                     if message_key(current) != local.message:
                         return
-                    if single and not complete_file(local.uri, local.size):
+                    if single and (skip_reason(current) not in ("", MENU_ONLY) or not complete_file(local.uri, local.size)):
                         return
                     if not single and not warning and not complete(local.source, current):
                         return
@@ -891,8 +922,19 @@ class StartupHook(MethodHook):
                 p.last_check = "未提供画质列表"
                 p.counts["非多档"] += 1
                 return
-            if not eligible(msg, p):
+            decision = check_message(msg)
+            if decision:
+                p.last_check = decision
                 p.observation = None
+                if decision == MENU_ONLY:
+                    group = native_cached_group(choices, msg)
+                    if group is None:
+                        p.last_check = "原生画质菜单未确认完整缓存"
+                    else:
+                        param.setResult(group)
+                        p.last_check = f"原生菜单选中缓存 {min(group.width, group.height)}p"
+                        p.counts["原生菜单选档"] += 1
+                    return
                 p.counts["非适用消息"] += 1
                 return
             p.observe_playback(msg, choices)
@@ -956,7 +998,10 @@ class CacheFirstPlayback(BasePlugin):
         if uri is None or str(uri.getScheme()).lower() != "file":
             return
         msg = viewer_message(player)
-        if msg is None or not eligible(msg):
+        if msg is None:
+            return
+        reason = skip_reason(msg)
+        if reason and not (reason == MENU_ONLY and source is not None):
             return
         if source is not None:
             if not uri.equals(source.uri) or not complete(source, msg):

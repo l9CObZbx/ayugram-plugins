@@ -138,7 +138,7 @@ class CacheFirstTests(unittest.TestCase):
 
     def run_hook(self, choices, native=None, eligible=True):
         param = Param(List(choices), self.msg, native)
-        with patch.object(p, "eligible", return_value=eligible):
+        with patch.object(p, "check_message", return_value="" if eligible else "blocked"):
             self.hook.after_hooked_method(param)
         return param
 
@@ -325,6 +325,58 @@ class CacheFirstTests(unittest.TestCase):
         with patch.object(p, "on_ui_thread", return_value=False):
             self.assertIsNone(attempt())
             self.assertIn("非界面线程", self.plugin.last_check)
+
+    def test_other_label_uses_only_authorized_native_cached_group(self):
+        chat = Obj(noforwards=False, restriction_reason=List())
+        self.channel(chat=chat)
+        controller = files[p.M+"MessagesController"].getInstance(0)
+        controller.getRestrictionReason = lambda reasons: None
+        files[p.M+"MessagesController"].getInstance = lambda a: controller
+        reasons = List([Obj(reason="other")])
+        reasons.isEmpty = lambda: False
+        self.msg.messageOwner.restriction_reason = reasons
+        self.msg.isRestrictedMessage = False
+        self.msg.isHiddenSensitive = self.msg.hasMediaSpoilers = lambda: False
+        choices = List([self.quality(480, local=True), self.quality(720), self.quality(1080)])
+        low = choices[0]
+        src = low.uris[0]
+        low.getDownloadDocument = lambda: src.document
+        config = Obj(uri=choices[1].uris[0].uri)
+        player = Obj(player=Obj(getCurrentMediaItem=lambda: Obj(localConfiguration=config)))
+        self.viewer.getVideoPlayer = lambda: player
+
+        def attempt():
+            call = Param(choices, self.msg)
+            self.hook.after_hooked_method(call)
+            return call.result
+
+        with patch.object(p, "candidate", side_effect=AssertionError):
+            self.assertIs(attempt(), low)
+            self.assertIn("原生菜单选中缓存 480p", self.plugin.last_check)
+            self.assertFalse(p.eligible(self.msg))
+            self.assertIsNone(self.plugin.pending)
+            prep = Param(choices, low)
+            prep.thisObject = player
+            hook = p.PrepareHook(self.plugin)
+            hook.after_hooked_method(prep)
+            self.assertFalse(self.notices)
+            config.uri = src.uri
+            hook.after_hooked_method(prep)
+            self.assertEqual(self.notices, [("本地播放", True)])
+            self.sizes["480"] = 99
+            self.assertIsNone(attempt())
+            self.sizes["480"] = 100
+            chat.noforwards = True
+            self.assertIsNone(attempt())
+            self.assertIn("限制转发", self.plugin.last_check)
+            chat.noforwards = False
+            for denied in (reasons, chat.restriction_reason):
+                controller.getRestrictionReason = lambda x: "denied" if x is denied else None
+                self.assertIsNone(attempt())
+                self.assertIn("客户端限制", self.plugin.last_check)
+            del controller.getRestrictionReason
+            self.assertIsNone(attempt())
+            self.assertIn("无法核实", self.plugin.last_check)
 
     def list_preview(self, choices, enabled=True, system=True, image_filter="g", other=False):
         self.ordinary_message()

@@ -5,6 +5,11 @@
 - Removed Stream Saver from the repository and subscription catalog. Uninstall any existing copy in AyuGram.
 - 已从仓库和订阅目录移除「全屏播放省流」。已安装的版本请在 AyuGram 中手动卸载。
 
+## Cache First 0.2.6 — Android test preview / 安卓测试预览
+
+- For visible media with extra labels, check message and chat visibility with the client. Only select a verified cached native menu entry. Keep native sources, manifests and access restrictions intact.
+- 带其他标记的可见视频由客户端核实消息和群组限制，仅从原生菜单选择已经完整缓存的档位。保留原生播放源、清单和权限检查。
+
 ## Cache First 0.2.5 — Android test preview / 安卓测试预览
 
 - Distinguish native spoiler reveal from hidden media for visible videos with only a sensitivity label. Report separate skip reasons without recording restriction text.
