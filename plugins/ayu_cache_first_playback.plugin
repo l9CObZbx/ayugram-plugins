@@ -11,7 +11,7 @@ __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
 __description__ = "优先播放完整缓存，可在聊天中使用原生倒计时预览本地视频。 / Prefer cached video with native chat preview controls."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.2.6"
+__version__ = "0.2.7"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -287,7 +287,9 @@ def quality_label(quality):
     return f"{kind} {min(quality.width, quality.height)}p"
 
 
-def viewer_notice(plugin, zh, en, warning=False, single=False):
+def viewer_notice(plugin, *, warning=False, single=False):
+    zh, en = (("该画质未缓存", "Quality not cached") if warning
+              else ("本地播放", "Playing locally"))
     if not warning and not plugin.show_notice:
         return
     try:
@@ -348,7 +350,10 @@ def viewer_notice(plugin, zh, en, warning=False, single=False):
                 plugin.counts["提示异常 " + stage + " " + type(exc).__name__] += 1
 
         # Opening the viewer can still be animating when native selection returns.
-        run_on_ui_thread(show, 0 if warning else 250)
+        if single:
+            show()  # The local-item check already waited on the UI thread.
+        else:
+            run_on_ui_thread(show, 0 if warning else 250)
     except Exception as exc:
         plugin.counts["提示异常 " + type(exc).__name__] += 1
 
@@ -430,17 +435,7 @@ class PrepareHook(MethodHook):
             choices = param.args[0]
             if param.hasThrowable() or choices is None or choices.size() == 0:
                 return
-            player = param.thisObject
-            if p.local is not None and player.equals(p.local.player_ref.get()):
-                return
-            item = player.player.getCurrentMediaItem()
-            config = item.localConfiguration if item is not None else None
-            if config is not None and config.uri is not None and str(config.uri.getScheme()) == "file":
-                for group in items(choices):
-                    for source in items(group.uris):
-                        if config.uri.equals(source.uri):
-                            p.notice_single(player, config.uri, source)
-                            return
+            p.check_local_item(param.thisObject, choices=choices)
         except Exception as exc:
             p.counts["单档本地检查异常 " + type(exc).__name__] += 1
 
@@ -458,7 +453,7 @@ class SingleSourceHook(MethodHook):
             byte_offset = int(options[1]) if options else 0
             if param.hasThrowable() or str(source_type) != "other" or byte_offset:
                 uri = None
-            p.notice_single(param.thisObject, uri)
+            p.check_local_item(param.thisObject, uri=uri)
         except Exception as exc:
             p.counts["单档本地检查异常 " + type(exc).__name__] += 1
 
@@ -536,7 +531,7 @@ class SelectionHook(MethodHook):
                                    message_key(msg), source, videos, manifests, choices,
                                    selection.identity is not None)
             if not selection.already_local:
-                viewer_notice(p, "本地播放", "Playing from cache")
+                viewer_notice(p)
         except Exception as exc:
             p.counts["请求范围检查异常 " + type(exc).__name__] += 1
 
@@ -613,7 +608,7 @@ class OfflineQualityHook(MethodHook):
                 # Skip before PhotoViewer starts playback or saves this manual choice.
                 param.setResult(None)
                 p.counts["离线未缓存切档已跳过"] += 1
-                viewer_notice(p, "该画质未缓存", "Quality not cached", warning=True)
+                viewer_notice(p, warning=True)
         except Exception as exc:
             p.counts["离线切档检查异常 " + type(exc).__name__] += 1
 
@@ -990,18 +985,61 @@ class CacheFirstPlayback(BasePlugin):
         line = f"{strftime('%H:%M:%S')} · {context} · {tiers} 档 · {self.last_check}"
         self.recent_checks = (line, *self.recent_checks[:5])
 
-    def notice_single(self, player, uri, source=None):
+    def check_local_item(self, player, uri=None, choices=None):
+        # The viewer may still be opening when preparePlayer returns. Run the
+        # check at the same time as the normal notice, without delaying playback.
+        if not self.show_notice:
+            return
+        if choices is None and (uri is None or str(uri.getScheme()).lower() != "file"):
+            if self.single and player.equals(self.single.player_ref.get()):
+                self.single = None
+            return
+        from android_utils import run_on_ui_thread
+        ref = jclass("java.lang.ref.WeakReference")(player)
+
+        def check(retry=True):
+            try:
+                current = ref.get()
+                if not self.active or not self.show_notice or current is None:
+                    return
+                if self.local is not None and current.equals(self.local.player_ref.get()):
+                    return
+                msg = viewer_message(current)
+                if msg is None:
+                    if retry:
+                        run_on_ui_thread(lambda: check(False), 200)
+                    return
+                if choices is None and hasattr(current, "getCurrentUri"):
+                    if uri.equals(current.getCurrentUri()):
+                        self.notice_single(current, msg, uri)
+                    return
+                item = current.player.getCurrentMediaItem()
+                config = item.localConfiguration if item is not None else None
+                if config is None or config.uri is None:
+                    if retry:
+                        run_on_ui_thread(lambda: check(False), 200)
+                    return
+                if choices is None:
+                    if uri.equals(config.uri):
+                        self.notice_single(current, msg, uri)
+                    return
+                if str(config.uri.getScheme()) == "file":
+                    for group in items(choices):
+                        for source in items(group.uris):
+                            if config.uri.equals(source.uri):
+                                self.notice_single(current, msg, config.uri, source)
+                                return
+            except Exception as exc:
+                self.counts["单档本地检查异常 " + type(exc).__name__] += 1
+
+        run_on_ui_thread(check, 250)
+
+    def notice_single(self, player, msg, uri, source=None):
         previous = self.single
         same_player = previous is not None and player.equals(previous.player_ref.get())
-        if same_player:
-            self.single = None
-        if uri is None or str(uri.getScheme()).lower() != "file":
-            return
-        msg = viewer_message(player)
-        if msg is None:
-            return
-        reason = skip_reason(msg)
-        if reason and not (reason == MENU_ONLY and source is not None):
+        # MENU_ONLY may report an already playing, verified local file. It
+        # never changes the playback source or grants access to another file.
+        if check_message(msg) not in ("", MENU_ONLY):
             return
         if source is not None:
             if not uri.equals(source.uri) or not complete(source, msg):
@@ -1032,11 +1070,10 @@ class CacheFirstPlayback(BasePlugin):
                     return
         key = message_key(msg)
         if same_player and previous.message == key and uri.equals(previous.uri):
-            self.single = previous
             return
         self.single = SinglePlayback(jclass("java.lang.ref.WeakReference")(player), key, uri, size)
         self.counts["单档本地播放"] += 1
-        viewer_notice(self, "本地播放", "Playing from cache", single=True)
+        viewer_notice(self, single=True)
 
     def remember_startup(self, choices, msg, quality, source):
         if not self.track_preparation:

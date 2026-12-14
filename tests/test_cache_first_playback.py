@@ -572,6 +572,65 @@ class CacheFirstTests(unittest.TestCase):
     def finish(self, call):
         p.SelectionHook(self.plugin).after_hooked_method(call)
 
+    def test_single_file_delayed_viewer_and_native_menu_label(self):
+        self.language = "en"
+        self.channel(chat=Obj(noforwards=False, restriction_reason=List()))
+        controller = files[p.M+"MessagesController"].getInstance(0)
+        controller.getRestrictionReason = lambda reasons: None
+        files[p.M+"MessagesController"].getInstance = lambda a: controller
+        reasons = List([Obj(reason="other")])
+        reasons.isEmpty = lambda: False
+        self.msg.messageOwner.restriction_reason = reasons
+        self.msg.isRestrictedMessage = False
+        self.msg.isHiddenSensitive = self.msg.hasMediaSpoilers = self.msg.hasVideoQualities = lambda: False
+        raw = self.msg.messageOwner
+        raw.attachPath = "single"
+        raw.media.document.size = self.sizes["single"] = 100
+        local = uri("file", "single")
+        player = Obj(getCurrentUri=lambda: local)
+        self.viewer.getVideoPlayer = lambda: player
+        self.viewer.isVisible = lambda: False
+        param = Param(local, "other")
+        param.thisObject = player
+        queue = []
+        ui = module("android_utils", run_on_ui_thread=lambda fn, delay=0: queue.append((fn, delay)))
+        with patch.dict(sys.modules, {"android_utils": ui}):
+            p.SingleSourceHook(self.plugin).after_hooked_method(param)
+            self.assertEqual(queue[0][1], 250)
+            queue.pop(0)[0]()
+            self.assertFalse(self.notices)
+            self.viewer.isVisible = lambda: True
+            queue.pop(0)[0]()
+            self.assertEqual(self.notices, [("Playing locally", True)])
+            self.assertFalse(queue)
+            self.assertEqual(param.writes, 0)
+
+    def test_single_file_pending_notice_checks_switch_and_exit(self):
+        self.ordinary_message()
+        self.msg.hasVideoQualities = lambda: False
+        raw = self.msg.messageOwner
+        raw.attachPath = "single"
+        raw.media.document.size = self.sizes["single"] = 100
+        local = uri("file", "single")
+        player = Obj(getCurrentUri=lambda: local)
+        self.viewer.getVideoPlayer = lambda: player
+        queue = []
+        ui = module("android_utils", run_on_ui_thread=lambda fn, delay=0: queue.append(fn))
+        with patch.dict(sys.modules, {"android_utils": ui}):
+            self.plugin.check_local_item(player, local)
+            player.getCurrentUri = lambda: uri("tg", "video")
+            queue.pop()()
+            player.getCurrentUri = lambda: local
+            self.plugin.check_local_item(player, local)
+            self.plugin._notice_changed(False)
+            queue.pop()()
+            self.plugin._notice_changed(True)
+            self.plugin.check_local_item(player, local)
+            self.viewer.getVideoPlayer = Obj
+            while queue:
+                queue.pop()()
+        self.assertFalse(self.notices)
+
     def test_single_rendition_native_file_shows_top_notice_without_intercepting(self):
         self.ordinary_message()
         self.msg.hasVideoQualities = lambda: False
@@ -587,6 +646,7 @@ class CacheFirstTests(unittest.TestCase):
         param.thisObject = player
         param.args.extend([1, 0])
         original_args = list(param.args)
+        player.getCurrentUri = lambda: param.args[0]
         hook = p.SingleSourceHook(self.plugin)
 
         hook.after_hooked_method(param)
@@ -608,6 +668,7 @@ class CacheFirstTests(unittest.TestCase):
         self.viewer.getVideoPlayer = lambda: player
         param = Param(None, None)
         param.thisObject = player
+        player.getCurrentUri = lambda: param.args[0]
         hook = p.SingleSourceHook(self.plugin)
         local = uri("file", "video.mp4")
         param.args = [local, "other"]
@@ -694,7 +755,7 @@ class CacheFirstTests(unittest.TestCase):
         for _ in range(2):
             call = self.select(Obj(), choices, mid)
             self.finish(call)
-        self.assertEqual(self.notices, [("Playing from cache", True)] * 2)
+        self.assertEqual(self.notices, [("Playing locally", True)] * 2)
         del files["org.telegram.ui.Components.BulletinFactory"]
         call = self.select(Obj(), choices, mid)
         self.finish(call)
