@@ -5,6 +5,11 @@
 - Removed Stream Saver from the repository and subscription catalog. Uninstall any existing copy in AyuGram.
 - 已从仓库和订阅目录移除「全屏播放省流」。已安装的版本请在 AyuGram 中手动卸载。
 
+## Cache First 0.2.4 — Android test preview / 安卓测试预览
+
+- Check single-tier groups and the native cache directory. Verify local media items for missing notices. Separate recent startup checks by conversation type without storing identifiers.
+- 单档也查完整缓存，补查原生缓存目录。根据播放器实际文件补充本地播放提示。诊断区按会话类型保留最近六次查档结果，不记录会话标识。
+
 ## Cache First 0.2.3 — Android test preview / 安卓测试预览
 
 - Recognize legacy message and document layers in groups and channels. Use boxed chat IDs and report the latest startup selection or skip reason in playback diagnostics.

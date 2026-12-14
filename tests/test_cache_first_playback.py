@@ -217,6 +217,76 @@ class CacheFirstTests(unittest.TestCase):
         self.msg.messageOwner.media.live_photo = True
         self.assertFalse(p.eligible(self.msg))
 
+    def test_single_group_tier_with_multi_flag_selects_cache_and_notifies(self):
+        self.channel(chat=Obj(noforwards=False))
+        self.msg.hasVideoQualities = lambda: True
+        q = self.quality(480, local=True)
+        call = Param(List([q]), self.msg)
+        self.hook.after_hooked_method(call)
+        self.assertIs(call.result, q)
+        config = Obj(uri=q.uris[0].uri)
+        player = Obj(player=Obj(getCurrentMediaItem=lambda: Obj(localConfiguration=config)))
+        self.viewer.getVideoPlayer = lambda: player
+        prep = Param(call.args[0], q)
+        prep.thisObject = player
+        p.PrepareHook(self.plugin).after_hooked_method(prep)
+        self.assertEqual(self.notices, [("本地播放", True)])
+        self.ordinary_message()
+        self.hook.after_hooked_method(Param(List(), self.msg))
+        self.assertIn("私聊/收藏 · 0 档", self.plugin.recent_checks[0])
+        self.assertIn("群组/频道 · 1 档 · 选中缓存 480p", self.plugin.recent_checks[1])
+
+    def test_unconfirmed_native_selection_checks_real_media_item(self):
+        self.channel(chat=Obj(noforwards=False))
+        self.msg.hasVideoQualities = lambda: True
+        low, high = self.quality(480, local=True), self.quality(1080)
+        config = Obj(uri=high.uris[0].uri)
+        player = Obj(player=Obj(getCurrentMediaItem=lambda: Obj(localConfiguration=config)))
+        self.viewer.getVideoPlayer = lambda: player
+        prep = Param(List([low, high]), low)
+        prep.thisObject = player
+        hook = p.PrepareHook(self.plugin)
+        hook.after_hooked_method(prep)
+        self.assertEqual(self.notices, [])
+        config.uri = low.uris[0].uri
+        hook.after_hooked_method(prep)
+        self.assertEqual(self.notices, [("本地播放", True)])
+
+    def test_channel_stale_uri_uses_exact_cache_file_only(self):
+        self.channel(chat=Obj(noforwards=False))
+        q = self.quality(480)
+        file = Obj(isFile=lambda: True, length=lambda: self.sizes["disk480"])
+        files["android.net.Uri"] = Obj(fromFile=lambda f: uri("file", "disk480"))
+        files[p.M+"FileLoader"] = Obj(getInstance=lambda a: Obj(
+            getPathToAttach=lambda doc, cache: file if cache and doc.id == 480 else None))
+        self.sizes["disk480"] = 99
+        hit = Param(List([q, self.quality(1080)]), self.msg)
+        self.hook.after_hooked_method(hit)
+        self.assertIsNone(hit.result)
+        self.sizes["disk480"] = 100
+        self.hook.after_hooked_method(hit)
+        self.assertIs(hit.result, q)
+        self.assertEqual(q.getDownloadUri().uri.getPath(), "disk480")
+
+    def test_only_visible_sensitive_label_with_no_protection(self):
+        chat = Obj(noforwards=False)
+        self.channel(chat=chat)
+        reasons = List([Obj(reason="sensitive")])
+        reasons.isEmpty = lambda: False
+        self.msg.messageOwner.restriction_reason = reasons
+        self.msg.isRestrictedMessage = False
+        self.msg.isHiddenSensitive = self.msg.hasMediaSpoilers = lambda: False
+        self.viewer.getVideoPlayer = Obj
+        self.assertTrue(p.eligible(self.msg))
+        chat.noforwards = True
+        self.assertFalse(p.eligible(self.msg))
+        chat.noforwards = False
+        self.viewer.isVisible = lambda: False
+        self.assertFalse(p.eligible(self.msg))
+        self.viewer.isVisible = lambda: True
+        reasons[0].reason = "other"
+        self.assertFalse(p.eligible(self.msg))
+
     def list_preview(self, choices, enabled=True, system=True, image_filter="g", other=False):
         self.ordinary_message()
         self.plugin._previews_changed(enabled)

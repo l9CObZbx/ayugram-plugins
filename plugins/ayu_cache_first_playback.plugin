@@ -1,5 +1,6 @@
 """Cached playback and local-source notices for ordinary videos (AyuGram Full)."""
 import re
+from time import strftime
 from collections import Counter
 from dataclasses import dataclass
 from base_plugin import BasePlugin, MethodHook
@@ -10,7 +11,7 @@ __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
 __description__ = "优先播放完整缓存，可在聊天中使用原生倒计时预览本地视频。 / Prefer cached video with native chat preview controls."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -50,8 +51,19 @@ def skip_reason(msg):
         return "消息状态不可用"
     if raw.noforwards or getattr(raw, "ayuNoforwards", False) or not msg.canForwardMessage():
         return "消息限制转发"
-    if not raw.restriction_reason.isEmpty() or getattr(msg, "isRestrictedMessage", False):
-        return "消息含限制标记"
+    if getattr(msg, "isRestrictedMessage", False):
+        return "客户端限制显示"
+    if not raw.restriction_reason.isEmpty():
+        # Only the current viewer can confirm a visible sensitivity label.
+        # Keep all hidden, protected and other restricted messages excluded.
+        reasons = raw.restriction_reason
+        if (not 0 < reasons.size() <= 32 or any(str(r.reason) != "sensitive" for r in items(reasons))
+                or not on_ui_thread() or msg.isRestrictedMessage or msg.isHiddenSensitive()
+                or msg.hasMediaSpoilers()):
+            return "消息含限制标记"
+        _, current, visible = viewer_state(jclass(VIEWER).getInstance())
+        if not visible or not msg.equals(current):
+            return "未确认当前媒体可见"
     if (raw.ttl or raw.ttl_period or media.ttl_seconds or not media.extended_media.isEmpty()
             or media.document is None or media.document.key is not None
             or msg.isSecretMedia() or msg.needDrawBluredPreview()):
@@ -139,17 +151,28 @@ def candidate(quality, msg):
     selected = quality.getDownloadUri()
     if complete(selected, msg):
         return selected, selected.uri
-    # A stale local URI takes precedence in getDownloadUri. Do not replace
-    # it with another codec or guess which source the player would consume.
-    if selected is not None and selected.isCached():
-        return None
-    for source in items(quality.uris):
-        if source.isCached():
+    # Keep the exact native codec when its local URI is stale. The list
+    # preview also checks the account's cache-only directory.
+    stale = selected is not None and selected.isCached()
+    for source in ([selected] if stale else items(quality.uris)):
+        if not matches_source(source, msg):
             continue
         before, manifest = source.uri, source.m3u8uri
         try:
-            # Native lookup only; updateCached does not start a download.
-            source.updateCached(True)
+            if not stale:
+                try:
+                    source.updateCached(True)
+                except (AttributeError, TypeError):
+                    pass
+            if not complete(source, msg):
+                try:
+                    loader = jclass(M + "FileLoader").getInstance(msg.currentAccount)
+                    file = loader.getPathToAttach(source.document, True)
+                    if file is None or not file.isFile() or int(file.length()) != int(source.size):
+                        continue
+                    source.uri = jclass("android.net.Uri").fromFile(file)
+                except Exception:
+                    continue
             selected = quality.getDownloadUri()
             if complete(selected, msg) and selected.equals(source):
                 return source, source.uri
@@ -242,7 +265,13 @@ def viewer_notice(plugin, zh, en, warning=False, single=False):
                     return
                 try:
                     current = viewer_message(local.player_ref.get())
-                    if current is None or message_key(current) != local.message:
+                    if current is None:
+                        if retry:
+                            run_on_ui_thread(lambda: show(False), 200)
+                        else:
+                            plugin.counts["提示时播放器未就绪"] += 1
+                        return
+                    if message_key(current) != local.message:
                         return
                     if single and not complete_file(local.uri, local.size):
                         return
@@ -358,13 +387,19 @@ class PrepareHook(MethodHook):
             p.prepared = None
         try:
             choices = param.args[0]
-            if param.hasThrowable() or choices is None or choices.size() != 1:
+            if param.hasThrowable() or choices is None or choices.size() == 0:
                 return
             player = param.thisObject
+            if p.local is not None and player.equals(p.local.player_ref.get()):
+                return
             item = player.player.getCurrentMediaItem()
             config = item.localConfiguration if item is not None else None
-            if config is not None:
-                p.notice_single(player, config.uri, choices.get(0).getDownloadUri())
+            if config is not None and config.uri is not None and str(config.uri.getScheme()) == "file":
+                for group in items(choices):
+                    for source in items(group.uris):
+                        if config.uri.equals(source.uri):
+                            p.notice_single(player, config.uri, source)
+                            return
         except Exception as exc:
             p.counts["单档本地检查异常 " + type(exc).__name__] += 1
 
@@ -420,7 +455,7 @@ class SelectionHook(MethodHook):
                 return
             choices = (local.choices if local is not None else
                        [player.getQuality(i) for i in range(player.getQualitiesCount())])
-            if len(choices) < 2:
+            if not choices:
                 return
             stage = "核验切档缓存"
             found = candidate(quality, msg)
@@ -505,7 +540,7 @@ class AutoQualityHook(MethodHook):
                 return
             player = param.thisObject
             msg = viewer_message(player)
-            if msg is None or player.getQualitiesCount() < 2 or not eligible(msg):
+            if msg is None or player.getQualitiesCount() < 1 or not eligible(msg):
                 return
             choices = [player.getQuality(i) for i in range(player.getQualitiesCount())]
             best = select_cached(choices, None, msg, p.counts)
@@ -831,15 +866,19 @@ class StartupHook(MethodHook):
             return
         p.counts["原生查档"] += 1
         p.last_check = "原生查档未完成"
+        context, tiers = "未分类", 0
         try:
             if param.hasThrowable():
                 return
             choices, msg = param.args
+            if msg is not None:
+                context = "群组/频道" if int(msg.getDialogId()) < 0 else "私聊/收藏"
+            tiers = choices.size() if choices is not None else 0
             if on_ui_thread():
-                p.local = None
-            if choices is None or choices.size() < 2:
+                p.local = p.single = p.pending = None
+            if not tiers:
                 p.observation = None
-                p.last_check = "客户端未提供多个画质"
+                p.last_check = "未提供画质列表"
                 p.counts["非多档"] += 1
                 return
             if not eligible(msg, p):
@@ -875,9 +914,12 @@ class StartupHook(MethodHook):
         except Exception as exc:
             p.last_check = "查档异常 " + type(exc).__name__
             p.counts[p.last_check] += 1
+        finally:
+            p.record_check(context, tiers)
 
 
 class CacheFirstPlayback(BasePlugin):
+    recent_checks = ()
     last_check = ""
     autoplay_field = None
     show_notice = True
@@ -892,6 +934,10 @@ class CacheFirstPlayback(BasePlugin):
     observe_downloads = False
     payload_fields = ()
 
+    def record_check(self, context, tiers):
+        line = f"{strftime('%H:%M:%S')} · {context} · {tiers} 档 · {self.last_check}"
+        self.recent_checks = (line, *self.recent_checks[:5])
+
     def notice_single(self, player, uri, source=None):
         previous = self.single
         same_player = previous is not None and player.equals(previous.player_ref.get())
@@ -900,10 +946,23 @@ class CacheFirstPlayback(BasePlugin):
         if uri is None or str(uri.getScheme()).lower() != "file":
             return
         msg = viewer_message(player)
-        if msg is None or msg.hasVideoQualities() or not eligible(msg):
+        if msg is None or not eligible(msg):
             return
-        if source is not None and uri.equals(source.uri) and complete(source, msg):
+        if source is not None:
+            if not uri.equals(source.uri) or not complete(source, msg):
+                return
             size = int(source.document.size)
+        elif msg.hasVideoQualities():
+            # A direct URI can also originate from a multi-quality message.
+            groups = getattr(msg, "videoQualities", None)
+            if groups is None:
+                return
+            sources = (src for q in items(groups)
+                       for src in items(q.uris))
+            matched = next((src for src in sources if uri.equals(src.uri) and complete(src, msg)), None)
+            if matched is None:
+                return
+            size = int(matched.document.size)
         else:
             raw = msg.messageOwner
             doc = raw.media.document
@@ -1006,6 +1065,7 @@ class CacheFirstPlayback(BasePlugin):
         if self.active:
             return
         self.last_check = ""
+        self.recent_checks = ()
         self.marked = {}
         self.autoplay_field = None
         self.show_notice = bool(self.get_setting("show_notice", True))
@@ -1133,8 +1193,7 @@ class CacheFirstPlayback(BasePlugin):
 
     def _status(self):
         rows = [Divider(text=self.status)]
-        if self.last_check:
-            rows.append(Divider(text="最近一次起播查档 · " + self.last_check))
+        rows.extend(Divider(text=line) for line in self.recent_checks)
         report = self.observation
         if report is not None:
             rows.append(Divider(text="最近视频 · " + report.playback))
