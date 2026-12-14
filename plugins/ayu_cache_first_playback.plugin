@@ -11,7 +11,7 @@ __id__ = "ayu_cache_first_playback"
 __name__ = "缓存优先播放 · Cache First"
 __description__ = "优先播放完整缓存，可在聊天中使用原生倒计时预览本地视频。 / Prefer cached video with native chat preview controls."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 __category__ = ["media"]
 
 P = "org.telegram.ui.Components.VideoPlayer"
@@ -57,10 +57,20 @@ def skip_reason(msg):
         # Only the current viewer can confirm a visible sensitivity label.
         # Keep all hidden, protected and other restricted messages excluded.
         reasons = raw.restriction_reason
-        if (not 0 < reasons.size() <= 32 or any(str(r.reason) != "sensitive" for r in items(reasons))
-                or not on_ui_thread() or msg.isRestrictedMessage or msg.isHiddenSensitive()
-                or msg.hasMediaSpoilers()):
-            return "消息含限制标记"
+        if not 0 < reasons.size() <= 32:
+            return "限制标记数量异常"
+        if any(str(r.reason) != "sensitive" for r in items(reasons)):
+            return "含其他限制类型，保留原生播放"
+        if not on_ui_thread():
+            return "非界面线程，无法核实可见状态"
+        if msg.isRestrictedMessage:
+            return "客户端限制显示"
+        if msg.isHiddenSensitive():
+            return "客户端仍隐藏敏感媒体"
+        # hasMediaSpoilers describes the message even after native reveal.
+        # Only accept an explicit reveal in the current visible viewer.
+        if msg.hasMediaSpoilers() and not getattr(msg, "isMediaSpoilersRevealed", False):
+            return "媒体遮罩尚未揭开"
         _, current, visible = viewer_state(jclass(VIEWER).getInstance())
         if not visible or not msg.equals(current):
             return "未确认当前媒体可见"

@@ -285,7 +285,46 @@ class CacheFirstTests(unittest.TestCase):
         self.assertFalse(p.eligible(self.msg))
         self.viewer.isVisible = lambda: True
         reasons[0].reason = "other"
-        self.assertFalse(p.eligible(self.msg))
+        self.assertIn("其他限制类型", p.skip_reason(self.msg))
+
+    def test_revealed_group_media_still_requires_visible_authorized_viewer(self):
+        chat = Obj(noforwards=False)
+        self.channel(chat=chat)
+        reasons = List([Obj(reason="sensitive")])
+        reasons.isEmpty = lambda: False
+        self.msg.messageOwner.restriction_reason = reasons
+        self.msg.isRestrictedMessage = False
+        self.msg.isHiddenSensitive = lambda: False
+        self.msg.hasMediaSpoilers = lambda: True
+        self.viewer.getVideoPlayer = Obj
+        choices = List([self.quality(480, local=True), self.quality(720), self.quality(1080)])
+
+        def attempt():
+            call = Param(choices, self.msg)
+            self.hook.after_hooked_method(call)
+            return call.result
+
+        self.assertIsNone(attempt())
+        self.assertIn("遮罩", self.plugin.last_check)
+        self.msg.isMediaSpoilersRevealed = True
+        self.assertIs(attempt(), choices[0])
+        self.msg.isHiddenSensitive = lambda: True
+        self.assertIsNone(attempt())
+        self.assertIn("隐藏敏感", self.plugin.last_check)
+        self.msg.isHiddenSensitive = lambda: False
+        self.viewer.isVisible = lambda: False
+        self.assertIsNone(attempt())
+        self.viewer.isVisible = lambda: True
+        chat.noforwards = True
+        self.assertIsNone(attempt())
+        chat.noforwards = False
+        reasons.append(Obj(reason="other"))
+        self.assertIsNone(attempt())
+        self.assertIn("其他限制类型", self.plugin.last_check)
+        reasons.pop()
+        with patch.object(p, "on_ui_thread", return_value=False):
+            self.assertIsNone(attempt())
+            self.assertIn("非界面线程", self.plugin.last_check)
 
     def list_preview(self, choices, enabled=True, system=True, image_filter="g", other=False):
         self.ordinary_message()
