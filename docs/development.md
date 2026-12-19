@@ -57,8 +57,10 @@ pointed at a tag. Do not publish a positive runtime claim without a device run.
 - For ordinary photos, the plugin uses native photo loading and cache storage.
   Telegram's Download Manager registration is document-oriented; photo progress,
   cancel, and offline behavior need separate checks on the phone.
-- Organizer sends new messages using server-side media references, without
-  forward attribution. It deliberately excludes unsupported or unverified
+- Organizer uses `messages.forwardMessages` with author and captions hidden for
+  single videos and video groups in source order from one album. Other groups
+  use media references to preserve custom grouping and order. A failed forward
+  never triggers a second send via media references. The plugin excludes unverified
   destinations (including unresolved or closed topics, slow mode, recipients requiring a fee,
   and secret chats). A stale reference or service rejection stops remaining
   groups without downloading or reuploading. Earlier accepted groups are not

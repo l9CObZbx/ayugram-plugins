@@ -49,14 +49,14 @@
       "name": "媒体整理 · Media Organizer",
       "description": "直接拖动、批量分组、撤销，确认后发送。 / Drag, select, regroup and undo before sharing.",
       "author": "ayugram-plugins contributors",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "category": [
         "chats",
         "tools"
       ],
       "file": "plugins/media_organizer.plugin",
-      "sha256": "4f381b3bc9aeb238d8597b0a4d2b44ca12657b442d28dfd837348b029507df75",
-      "size": 97421
+      "sha256": "57f704429605bafba1e0c0dfcb0bd85d2a73aec7da5f2d7c248efd1925673cc3",
+      "size": 99601
     }
   ]
 }

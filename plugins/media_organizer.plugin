@@ -1,9 +1,9 @@
-"""AyuGram native selection → local plan → confirmed reference-only sends."""
+"""AyuGram native selection → local plan → confirmed forwards or media sends."""
 __id__ = "media_organizer"
 __name__ = "媒体整理 · Media Organizer"
 __description__ = "直接拖动、批量分组、撤销，确认后发送。 / Drag, select, regroup and undo before sharing."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 __category__ = ["chats", "tools"]
 
 from dataclasses import dataclass
@@ -206,14 +206,27 @@ def _message_restriction(owner, media):
         return "protected"
     if getattr(owner, "ayuDeleted", False) or getattr(owner, "deleted", False):
         return "unsupported"
-    if owner.ttl or owner.ttl_period or media.ttl_seconds or getattr(owner, "ephemeral_receiver_bot_id", 0):
+    if (owner.ttl or owner.ttl_period or media.ttl_seconds or getattr(owner, "ephemeral_receiver_bot_id", 0)
+            or getattr(owner, "ephemeralReceiverBotId", 0)):
         return "unsupported"
     return None
 
 
 def _same_source_media(a, b):
     return (a.key == b.key and a.kind == b.kind and int(a.reference.id) == int(b.reference.id)
+            and a.source_group == b.source_group
             and bool(getattr(a.media, "spoiler", False)) == bool(getattr(b.media, "spoiler", False)))
+
+
+def _native_video_group(chunk):
+    # forwardMessages has no field for creating or rearranging an album.
+    if not any(e.kind == "video" for e in chunk):
+        return False
+    if len(chunk) == 1:
+        return True
+    return bool(chunk[0].source_group) and all(
+        _original_key(a) == _original_key(b) and a.key[1] < b.key[1]
+        for a, b in zip(chunk, chunk[1:]))
 
 
 def _can_refresh_reference(error):
@@ -611,7 +624,8 @@ class MediaOrganizer(BasePlugin):
     def _source_rejection(self, chat, controller, message, owner, media):
         if (not self._ordinary(chat) or not isinstance(owner, self.classes["TLMessage"])
                 or int(message.getId()) <= 0 or getattr(message, "deleted", False)
-                or message.scheduled or message.isSecretMedia()):
+                or message.scheduled or message.isSecretMedia()
+                or (hasattr(message, "isEphemeral") and message.isEphemeral())):
             return "unsupported"
         if not message.canForwardMessage() or getattr(message, "isRestrictedMessage", False):
             return "protected"
@@ -1756,8 +1770,16 @@ class MediaOrganizer(BasePlugin):
             builder = self._builder(context)
             builder.set_title(self._t("Review before sending", "发送前确认"))
             count = sum(map(len, plan))
-            builder.set_message(self._t(f"Send {count} items in {len(plan)} groups to {target}?",
-                                        f"将 {count} 项（{len(plan)} 组）发送到「{target}」？"))
+            summary = self._t(f"Send {count} items in {len(plan)} groups to {target}?",
+                              f"将 {count} 项（{len(plan)} 组）发送到「{target}」？")
+            videos = [c for c in plan if any(e.kind == "video" for e in c)]
+            if videos:
+                n = sum(map(_native_video_group, videos))
+                summary += self._t(f"\nUsing native forwarding for {n}/{len(videos)} video groups.",
+                                   f"\n原生转发 {n}/{len(videos)} 组视频。")
+                if n < len(videos):
+                    summary += self._t(" Regrouped videos may lose quality options.", "重组的视频可能丢失画质选项。")
+            builder.set_message(summary)
             builder.set_negative_button(self._t("Cancel", "取消"), None)
             builder.set_positive_button(self._t("Send", "确认发送"), lambda *_: run_on_ui_thread(
                 lambda: self._send_confirmed(chat, context, account, did, plan, epoch, topic, owner), 80))
@@ -1768,6 +1790,27 @@ class MediaOrganizer(BasePlugin):
             self._log("target preflight rejected", exc)
             self._alert(context, self._t("Cannot read native destination permissions or topic metadata on this build.",
                                         "此版本无法读取原生目标权限或话题资料。"))
+
+    def _forward_request(self, controller, peer, chunk, topic):
+        from secrets import randbelow
+
+        req = jclass(_TL + "TL_messages_forwardMessages")()
+        source = controller.getInputPeer(chunk[0].key[0])
+        if source is None or isinstance(source, self.classes["InputPeerEmpty"]):
+            raise ValueError("source peer unavailable")
+        req.from_peer, req.to_peer = source, peer
+        req.drop_author = req.drop_media_captions = True
+        if topic > 1:
+            req.top_msg_id = topic
+            req.flags |= 1 << 9
+        integer = jclass("java.lang.Integer")
+        for entry in chunk:
+            # Only the selected message in its current chat, never a forward header.
+            if self._copy_channel_id(entry.message, entry.key) is None:
+                raise ValueError("ambiguous message")
+            req.id.add(integer(entry.key[1]))
+            req.random_id.add(Long(1 + randbelow((1 << 63) - 1)))
+        return req
 
     def _input(self, entry):
         prefix = "Photo" if entry.kind == "photo" else "Doc"
@@ -1805,40 +1848,33 @@ class MediaOrganizer(BasePlugin):
         return req
 
     def _refresh_copy_chunk(self, chat, context, account, controller, connection, flags, entries, epoch, done):
-        # Fetch the selected copy in its own message namespace. Forward headers and
-        # getRealId() may describe another post and are never lookup inputs.
-        refreshed = []
+        # Fetch selected copies once per source. The server can return them in any order.
+        sources = iter(dict.fromkeys(e.key[0] for e in entries))
+        refreshed = {}
 
         def active():
             return (self.active and self.epoch is epoch and int(chat.getCurrentAccount()) == account
                     and int(context.getCurrentAccount()) == account)
 
-        def next_entry():
+        def next_source():
             stage = "copy_route"
             try:
                 if not active():
                     done(None, "account")
                     return
-                if len(refreshed) == len(entries):
-                    if any((a.reference.access_hash, a.reference.file_reference) !=
-                           (b.reference.access_hash, b.reference.file_reference)
-                           for a, b in zip(entries, refreshed)):
-                        done(tuple(refreshed))
+                source = next(sources, None)
+                if source is None:
+                    ordered = tuple(refreshed[e.key] for e in entries)
+                    if any(a.reference != b.reference for a, b in zip(entries, ordered)):
+                        done(ordered)
                     else:
                         done(None, "copy_unchanged")
                     return
-                old = entries[len(refreshed)]
-                source, msg_id = old.key
-                owner = old.message.messageOwner
-                current = self._entry(chat, controller, old.message)
-                if current is None or not _same_source_media(current, old):
-                    done(None, "source")
-                    return
-                channel_id = self._copy_channel_id(old.message, old.key)
+                batch = [e for e in entries if e.key[0] == source]
+                channel_id = self._copy_channel_id(batch[0].message, batch[0].key)
                 if channel_id is None:
                     done(None, stage)
                     return
-                peer = owner.peer_id
                 if channel_id:
                     req = jclass(_TL + "TL_channels_getMessages")()
                     req.channel = controller.getInputChannel(channel_id)
@@ -1847,77 +1883,84 @@ class MediaOrganizer(BasePlugin):
                         return
                 else:
                     req = jclass(_TL + "TL_messages_getMessages")()
-                # Java bindings vary. Inspect the declared vector before filling
-                # it so an erased ArrayList cannot accept the wrong wire type.
                 stage = "copy_api"
                 vector = req.getClass().getField("id").getGenericType()
                 element = str(vector.getActualTypeArguments()[0].getTypeName())
-                if element == "java.lang.Integer":
-                    input_id = jclass(element)(msg_id)
-                elif element == _TL + "InputMessage":
-                    input_id = jclass(_TL + "TL_inputMessageID")()
-                    input_id.id = msg_id
-                else:
-                    done(None, stage)
-                    return
-                req.id.add(input_id)
-
-                def complete(response, error):
-                    def validate():
-                        stage = "copy_api"
-                        try:
-                            if not active():
-                                done(None, "account")
-                                return
-                            if error is not None or response is None:
-                                done(None, "copy_read")
-                                return
-                            result = cast(jclass(_TL + "messages_Messages"), response)
-                            stage = "copy_missing"
-                            if int(result.messages.size()) != 1:
-                                raise ValueError("origin missing")
-                            owner = result.messages.get(0)
-                            if not isinstance(owner, self.classes["TLMessage"]):
-                                done(None, stage)
-                                return
-                            stage = "copy_identity"
-                            if int(owner.id) != msg_id or any(
-                                    int(getattr(owner.peer_id, field)) != int(getattr(peer, field))
-                                    for field in ("user_id", "chat_id", "channel_id")):
-                                done(None, stage)
-                                return
-                            stage = "copy_policy"
-                            if source < 0:
-                                peers = result.chats
-                                matches = [p for p in (peers.get(j) for j in range(int(peers.size())))
-                                           if int(p.id) == -source]
-                                if len(matches) != 1 or _chat_restriction(
-                                        matches[0], source=source, displayed=int(chat.getDialogId())):
-                                    raise ValueError("copy group unavailable")
-                            message = jclass(_JAVA + "messenger.MessageObject")(account, owner, False, False)
-                            entry = self._entry(chat, controller, message)
-                            if entry is None:
-                                done(None, stage)
-                                return
-                            stage = "copy_identity"
-                            if not _same_source_media(entry, old):
-                                raise ValueError("refreshed item changed")
-                            if not entry.reference.access_hash or not entry.reference.file_reference:
-                                done(None, "copy_unchanged")
-                                return
-                        except Exception as exc:
-                            self._log(stage, exc)
-                            done(None, stage)
-                            return
-                        refreshed.append(entry)
-                        next_entry()
-                    run_on_ui_thread(validate)
-
-                connection.sendRequest(req, _Reply(complete), flags)
+                for old in batch:
+                    current = self._entry(chat, controller, old.message)
+                    if current is None or not _same_source_media(current, old):
+                        done(None, "source")
+                        return
+                    if self._copy_channel_id(old.message, old.key) != channel_id:
+                        done(None, "copy_route")
+                        return
+                    if element == "java.lang.Integer":
+                        input_id = jclass(element)(old.key[1])
+                    elif element == _TL + "InputMessage":
+                        input_id = jclass(_TL + "TL_inputMessageID")()
+                        input_id.id = old.key[1]
+                    else:
+                        done(None, stage)
+                        return
+                    req.id.add(input_id)
+                connection.sendRequest(req, _Reply(lambda response, error: run_on_ui_thread(
+                    lambda: validate(source, batch, response, error))), flags)
             except Exception as exc:
                 self._log(stage, exc)
                 done(None, stage)
-        next_entry()
+
+        def validate(source, batch, response, error):
+            stage = "copy_api"
+            try:
+                if not active():
+                    done(None, "account")
+                    return
+                if error is not None or response is None:
+                    done(None, "copy_read")
+                    return
+                result = cast(jclass(_TL + "messages_Messages"), response)
+                stage = "copy_missing"
+                if int(result.messages.size()) != len(batch):
+                    raise ValueError("incomplete batch")
+                owners = {}
+                for i in range(len(batch)):
+                    owner = result.messages.get(i)
+                    if not isinstance(owner, self.classes["TLMessage"]):
+                        raise ValueError("missing message")
+                    owners[int(owner.id)] = owner
+                stage = "copy_policy"
+                if source < 0:
+                    peers = result.chats
+                    matches = [p for p in (peers.get(j) for j in range(int(peers.size()))) if int(p.id) == -source]
+                    if len(matches) != 1 or _chat_restriction(
+                            matches[0], source=source, displayed=int(chat.getDialogId())):
+                        raise ValueError("copy group unavailable")
+                for old in batch:
+                    stage = "copy_identity"
+                    owner = owners[old.key[1]]
+                    peer = old.message.messageOwner.peer_id
+                    if any(int(getattr(owner.peer_id, field)) != int(getattr(peer, field))
+                           for field in ("user_id", "chat_id", "channel_id")):
+                        raise ValueError("copy peer changed")
+                    stage = "copy_policy"
+                    message = jclass(_JAVA + "messenger.MessageObject")(account, owner, False, False)
+                    entry = self._entry(chat, controller, message)
+                    if entry is None:
+                        done(None, stage)
+                        return
+                    if not _same_source_media(entry, old):
+                        done(None, "copy_identity")
+                        return
+                    if not entry.reference.access_hash or not entry.reference.file_reference:
+                        done(None, "copy_unchanged")
+                        return
+                    refreshed[old.key] = entry
+            except Exception as exc:
+                self._log(stage, exc)
+                done(None, stage)
+                return
+            next_source()
+        next_source()
 
     def _close_picker(self, chat, owner, context, account):
         if owner is None:
@@ -2002,7 +2045,8 @@ class MediaOrganizer(BasePlugin):
                 return
             stage = "account"
             try:
-                if int(chat.getCurrentAccount()) != account or int(context.getCurrentAccount()) != account:
+                if (int(self.classes["User"].selectedAccount) != account
+                        or int(chat.getCurrentAccount()) != account or int(context.getCurrentAccount()) != account):
                     finish(stage)
                     return
                 stage = "source"
@@ -2034,15 +2078,18 @@ class MediaOrganizer(BasePlugin):
                     self._refresh_copy_chunk(chat, context, account, controller, connection,
                                              flags, refreshed, epoch, retry)
 
-                if fresh_entries is None and any(not e.reference.access_hash or not e.reference.file_reference
-                                                 for e in refreshed):
+                native = _native_video_group(refreshed)
+                if native:
+                    req = self._forward_request(controller, peer, refreshed, topic)
+                elif fresh_entries is None and any(not e.reference.access_hash or not e.reference.file_reference
+                                                   for e in refreshed):
                     refresh_copy(None)
                     return
-                req = (self._request(peer, refreshed) if random_ids is None
-                       else self._request(peer, refreshed, random_ids))
+                else:
+                    req = self._request(peer, refreshed, random_ids)
 
                 # A root send in General (explicit TopicKey 1) has no reply header.
-                if topic > 1:
+                if not native and topic > 1:
                     stage = "routing"
                     if hasattr(req, "reply_to"):
                         reply = jclass(_TL + "TL_inputReplyToMessage")()
@@ -2075,7 +2122,7 @@ class MediaOrganizer(BasePlugin):
                         if not self.active or epoch is not self.epoch:
                             return
                         if reason is not None:
-                            if fresh_entries is None and response is None and _can_refresh_reference(error):
+                            if not native and fresh_entries is None and response is None and _can_refresh_reference(error):
                                 # A definite rejection permits one retry of this exact group.
                                 try:
                                     ids = (int(req.random_id),) if len(refreshed) == 1 else tuple(
@@ -2102,3 +2149,6 @@ class MediaOrganizer(BasePlugin):
                 self._log("send failed at " + stage, exc)
                 finish(stage)
         step(0)
+        # The first request is queued. Keep the send lock until the final reply.
+        if self.busy and self._close_picker(chat, owner, context, account):
+            context, owner = chat, None

@@ -50,9 +50,9 @@ Saved Messages and a private test chat. Start with one plugin enabled.
    real private material to probe this.
 5. Open Share from the edited grid. Cancel the send confirmation and check the picker
    stays usable. In an authorized device test, check an ordinary target and a specific
-   forum topic. Only after the last group is acknowledged should the picker return to
-   the originating chat. Verify retained UI on partial failure, failed preflight,
-   account switch and navigation to another page while waiting.
+   forum topic. Check that the picker returns when the first request is queued.
+   Clear the selection only on full success. Check the accepted group count on
+   partial failure, and verify that navigation or account changes never pop a different screen.
 6. Enable Batch Download and Media Organizer together and verify the buttons do not collide. Individually
    disable/uninstall them and reopen the chat. The built-in UI should be intact.
 
@@ -65,6 +65,13 @@ step number, and a sanitized error. No private conversation content is required.
 再从聊天多选栏打开「媒体整理」。选中自己的两组相册与一条单独媒体，比较拖动前后的组号和数量。
 点按多选，测试移动、新建组和移除，再撤销或全部重置。滑动组标题滚动；多选时也可以滑动缩略图浏览。拖动时格子左半边插在前面，右半边插在后面；
 末行空位表示追加，两组间的「＋ 新建组」用于插入新组，下一组标题表示插在该组开头，底部标题用于新建组。需要一次性分组时，在「更多 → 按数量分组」选择每组上限。在「分享至…」选择目标，到确认页取消即可完成真机编辑器走查。
+
+### 媒体整理 0.3.2
+
+关闭自动下载，选择一个允许转发、仅中档已完整缓存的视频。先确认原消息能离线播放。
+联网后单独发到收藏消息，确认框应显示「原生转发 1/1 组视频」。收到成功提示后重新进入收藏，
+检查来源、说明和画质菜单，再断网播放并拖动进度，观察是否提示「本地播放」。
+同一个原相册保持顺序再试一次。合并不同相册或颠倒组内顺序时，检查提示、分组和排列是否符合预览。
 
 ## 本地回归与真机复测 / Local coverage
 

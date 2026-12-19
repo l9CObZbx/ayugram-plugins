@@ -36,6 +36,18 @@ def item(n, kind="photo", **kw):
 
 
 class PlannerTest(unittest.TestCase):
+    def test_forward_only_representable_video_groups(self):
+        native = fixture["_native_video_group"]
+        a, b = (item(i, "video", source_group=77) for i in (1, 2))
+        self.assertTrue(native((a,)))
+        self.assertTrue(native((a, b)))
+        self.assertFalse(native((b, a)))
+        self.assertFalse(native((item(1),)))
+        self.assertFalse(native((a, item(3, "video", source_group=78))))
+        b.key = (-12, 2)
+        self.assertFalse(native((a, b)))
+        self.assertFalse(native((item(1, "video"), item(2, "video"))))
+
     def test_album_size_caps_and_no_reordering(self):
         items = [item(i, "video" if i % 2 else "photo") for i in range(25)]
         chunks = plan(items, 10)
@@ -208,6 +220,8 @@ class AuthorizationsTest(unittest.TestCase):
             (self.owner, "ayuNoforwards", True, "protected"),
             (self.message, "isRestrictedMessage", True, "protected"),
             (self.owner, "ayuDeleted", True, "unsupported"),
+            (self.owner, "ephemeralReceiverBotId", 42, "unsupported"),
+            (self.message, "isEphemeral", lambda: True, "unsupported"),
             (self.media, "ttl_seconds", 1, "unsupported"),
             (self.media, "extended_media", NS(size=lambda: 1), "unsupported"),
             (self.message, "needDrawBluredPreview", lambda: True, "unsupported"),
@@ -667,7 +681,7 @@ class CopyRefreshTest(unittest.TestCase):
     # Only synthetic, self-owned media. Run the real selection and refresh checks.
     def refresh(self, source=7, channel=False, saved_topic=False, element="java.lang.Integer",
                 protected=False, changed=False, error=False, missing=False, local_id=12,
-                migrated=False, unchanged=False, fresh_flags=None, fresh_group=None):
+                migrated=False, unchanged=False, fresh_flags=None, fresh_group=None, batch=False):
         class Vec(list):
             add, size, get = list.append, list.__len__, list.__getitem__
 
@@ -724,6 +738,14 @@ class CopyRefreshTest(unittest.TestCase):
             raw[0] = 42
         fresh = owner(True)
         result = NS(messages=Vec([] if missing else [fresh]), chats=Vec([NS(**{**vars(group), **(fresh_group or {})})]) if source < 0 else Vec())
+        originals = [original]
+        if batch:
+            for n in (25, 19, 14, 18, 13):
+                other, reply = owner(False), owner(True)
+                other.id = reply.id = n
+                other.media.photo.id = reply.media.photo.id = n * 10
+                originals.append(plugin._entry(chat, controller, wrap(other)))
+                result.messages.insert(0, reply)
         requests, results = [], []
 
         def send(req, callback, flags):
@@ -741,7 +763,7 @@ class CopyRefreshTest(unittest.TestCase):
                   "run_on_ui_thread": lambda callback: callback()}
         with patch.dict(fixture, mocked):
             plugin._refresh_copy_chunk(chat, chat, 4, controller, NS(sendRequest=send),
-                                       1, (original,), epoch, lambda *args: results.append(args))
+                                       1, originals, epoch, lambda *args: results.append(args))
         selected.getRealId.assert_not_called()
         selected.getChannelId.assert_not_called()
         if not channel:
@@ -749,6 +771,18 @@ class CopyRefreshTest(unittest.TestCase):
         self.assertEqual(original.reference.file_reference, bytes([1, 254]))
         self.assertEqual(len(results), 1)
         return requests, results[0]
+
+    def test_six_items_one_read_reconstructs_edited_order_or_rejects_entire_group(self):
+        ids = [12, 25, 19, 14, 18, 13]
+        for source, channel in ((7, False), (-42, True)):
+            requests, (entries,) = self.refresh(source=source, channel=channel, batch=True)
+            self.assertEqual([r.id for r in requests], [ids])
+            self.assertEqual([e.key[1] for e in entries], ids)
+        for options, reason in ((dict(missing=True), "copy_missing"), (dict(protected=True), "copy_policy"),
+                                (dict(changed=True), "copy_identity"), (dict(fresh_flags={"id": 25}), "copy_identity")):
+            requests, result = self.refresh(batch=True, **options)
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(result, (None, reason))
 
     def test_forwarded_copy_in_saved_and_saved_topic(self):
         for topic in (False, True):

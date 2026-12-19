@@ -5,6 +5,11 @@
 - Removed Stream Saver from the repository and subscription catalog. Uninstall any existing copy in AyuGram.
 - 已从仓库和订阅目录移除「全屏播放省流」。已安装的版本请在 AyuGram 中手动卸载。
 
+## Media Organizer 0.3.2 — Android test preview / 安卓测试预览
+
+- Forward single videos and same-album video groups in source order by message ID. The preview shows which fraction of video groups use native forwarding. Merged or reordered groups retain their edited layout. Video quality options and cache reuse need device verification.
+- 单个视频和保持原顺序的同相册视频组使用原生转发，隐藏来源和说明。合并或调序的组按编辑结果发送。请求提交后即可返回，全部成功后退出多选。需要刷新媒体引用时按来源批量查询。画质档位和缓存复用待真机验证。
+
 ## Cache First 0.2.9 — Android test preview / 安卓测试预览
 
 - Verify active full-screen local playback for notices when the chat spoiler flag remains unset. Keep preview and quality selection unchanged.

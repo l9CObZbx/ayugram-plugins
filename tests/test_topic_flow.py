@@ -13,7 +13,7 @@ class Vector(list):
 
 
 class TopicFlowTest(unittest.TestCase):
-    def flow(self, topic, modern=True, forum=True, change=None, before=None, retry=False, outcome="success"):
+    def flow(self, topic, modern=True, forum=True, change=None, before=None, retry=False, outcome="success", album=False):
         module, _ = sdk.OrganizerSDKImportTest().load([])
         p = module.MediaOrganizer()
         p.active, p.busy, p.epoch, p.pickers = True, False, object(), []
@@ -42,12 +42,15 @@ class TopicFlowTest(unittest.TestCase):
                     canWriteToChat=lambda _: True, isChannel=lambda _: True,
                     isForum=lambda _: forum, canSendVideo=lambda _: True)
         controller = NS(getChat=lambda _: group, getTopicsController=lambda: NS(findTopic=lookup),
-                        getSendPaidMessagesStars=lambda _: 0, getInputPeer=lambda _: "group",
+                        getSendPaidMessagesStars=lambda _: 0, getInputPeer=lambda did: "group" if did == -42 else "source",
                         processUpdates=Mock())
-        packets = []
+        packets, pending = [], []
 
         def capture(packet, callback, flags):
             packets.append(packet)
+            if outcome.startswith("delayed"):
+                pending.append(callback)
+                return
             self.assertIs(stack[-1], topics if topic else picker)
             if len(packets) == 2 and outcome == "partial":
                 callback.run(None, NS(code=400, text="CHAT_WRITE_FORBIDDEN"))
@@ -75,15 +78,24 @@ class TopicFlowTest(unittest.TestCase):
                          Delivery=NS(getInstance=lambda _: NS(sendRequest=capture), RequestFlagFailOnServerErrors=1))
         items = {}
         for i in (3, 1, 2):
-            items[i] = module._Entry(i, NS(), NS(id=i, access_hash=2, file_reference=b"ref"),
-                                     (42, i), "video", "clip", 8, 1, 1)
+            owner = NS(id=i, peer_id=NS(user_id=42, channel_id=0, chat_id=0), fwd_from=NS(channel_post=99))
+            msg = NS(messageOwner=owner)
+            ref = NS(id=i + 100, access_hash=2, file_reference=b"" if album or i == 2 else b"ref")
+            items[i] = module._Entry(msg, NS(), ref, (42, i), "video", "clip", 8, 1, 1,
+                                     source_group=77 if album else 0)
         # Three original singletons; insert video 3 before video 1 in its group.
-        plan = module._grid_move(module._original_groups(items.values()), (2, 0), (0, 0))
-        self.assertEqual(plan, ((items[3], items[1]), (items[2],)))
-        p._entry = lambda chat, controller, msg: items[msg]
+        plan = module._original_groups(items.values())
+        if not album:
+            plan = module._grid_move(plan, (2, 0), (0, 0))
+            self.assertEqual(plan, ((items[3], items[1]), (items[2],)))
+        p._entry = lambda chat, controller, msg: items[msg.messageOwner.id]
         if retry:
             p._refresh_copy_chunk = lambda *args: args[-1](args[-3])
         def java(name):
+            if name.endswith("TL_messages_forwardMessages"):
+                return lambda: NS(flags=0, id=Vector(), random_id=Vector())
+            if name == "java.lang.Integer":
+                return int
             if name.endswith("LaunchActivity"):
                 return layout
             return NS if name.endswith("TL_inputReplyToMessage") else type(None)
@@ -108,7 +120,29 @@ class TopicFlowTest(unittest.TestCase):
                 if change:
                     change(group, selected, rights, controller)
                 builder.set_positive_button.call_args.args[1]()
-        if packets and outcome == "success":
+            if outcome.startswith("delayed"):
+                self.assertEqual(stack, [chat])
+                self.assertTrue(p.busy)
+                self.assertEqual(len(pending), 1)
+                p._success_notice.assert_not_called()
+                p._clear_sent_selection.assert_not_called()
+                if outcome == "delayed_failure":
+                    pending.pop().run(None, NS(code=400, text="FILE_REFERENCE_EXPIRED"))
+                    p._success_notice.assert_not_called()
+                    p._clear_sent_selection.assert_not_called()
+                    self.assertIs(p._alert.call_args.args[0], chat)
+                elif outcome == "delayed_switch":
+                    p.classes["User"].selectedAccount = 3
+                    pending.pop().run(object(), None)
+                    self.assertEqual(len(packets), 1)
+                    self.assertIn("1/2", p._alert.call_args.args[1])
+                else:
+                    while pending:
+                        pending.pop(0).run(object(), None)
+                    self.assertIs(p._success_notice.call_args.args[0], chat)
+                    p._clear_sent_selection.assert_called_once()
+                self.assertFalse(p.busy)
+        if packets and (outcome == "success" or outcome.startswith("delayed")):
             self.assertEqual(stack, [chat])
         elif outcome == "navigated":
             self.assertEqual(stack[:-1], initial_stack)
@@ -128,16 +162,19 @@ class TopicFlowTest(unittest.TestCase):
                     preview = builder.set_message.call_args.args[0]
                     self.assertIn({0: "My group?", 1: "General #1", 428: "Topic #428"}[topic], preview)
                     album, single = packets
-                    self.assertEqual([m.media.id.id for m in album.multi_media], [3, 1])
-                    self.assertEqual(single.media.id.id, 2)
-                    for m in [*album.multi_media, single]:
+                    self.assertIn("1/2", preview)
+                    self.assertEqual([m.media.id.id for m in album.multi_media], [103, 101])
+                    for m in album.multi_media:
                         self.assertEqual(m.message, "")
-                    for packet in packets:
-                        self.assertEqual(packet.peer, "group")
-                        self.assertEqual(packet.flags, int(topic > 1))
-                        if topic > 1:
-                            reply = packet.reply_to if modern else packet
-                            self.assertEqual(reply.reply_to_msg_id, topic)
+                    self.assertEqual(album.peer, "group")
+                    self.assertEqual(album.flags, int(topic > 1))
+                    self.assertEqual(single.id, [2])
+                    self.assertEqual(single.to_peer, "group")
+                    self.assertEqual(single.flags, 512 if topic > 1 else 0)
+                    if topic > 1:
+                        reply = album.reply_to if modern else album
+                        self.assertEqual(reply.reply_to_msg_id, topic)
+                        self.assertEqual(single.top_msg_id, topic)
                     self.assertEqual(lookup.call_count, 3 if topic else 0)
 
     def test_picker_retained_on_cancel_partial_failure_or_navigation_change(self):
@@ -155,10 +192,35 @@ class TopicFlowTest(unittest.TestCase):
         refused, retry, single = packets
         self.assertEqual([m.random_id for m in refused.multi_media],
                          [m.random_id for m in retry.multi_media])
-        self.assertEqual([m.media.id.id for m in retry.multi_media], [3, 1])
-        for packet in packets:
+        self.assertEqual([m.media.id.id for m in retry.multi_media], [103, 101])
+        self.assertEqual(single.id, [2])
+        self.assertEqual(single.top_msg_id, 428)
+        for packet in [refused, retry]:
             self.assertEqual(packet.reply_to.reply_to_msg_id, 428)
             self.assertEqual(packet.flags, 1)
+
+    def test_native_album_uses_selected_ids_without_references_or_attribution(self):
+        for topic in (0, 1, 428):
+            p, packets, builder, _ = self.flow(topic, forum=bool(topic), outcome="delayed", album=True)
+            p._alert.assert_not_called()
+            self.assertIn("1/1", builder.set_message.call_args.args[0])
+            req, = packets
+            self.assertEqual((req.from_peer, req.to_peer), ("source", "group"))
+            self.assertEqual(req.id, [1, 2, 3])
+            self.assertEqual(len(set(req.random_id)), 3)
+            self.assertTrue(all(0 < n < 2**63 for n in req.random_id))
+            self.assertTrue(req.drop_author and req.drop_media_captions)
+            self.assertEqual(req.flags, 512 if topic > 1 else 0)
+            self.assertEqual(getattr(req, "top_msg_id", None), topic if topic > 1 else None)
+
+    def test_native_rejection_never_resends_as_media(self):
+        p, packets, _, _ = self.flow(428, outcome="delayed_failure", album=True)
+        self.assertEqual(len(packets), 1)
+        self.assertIn("0/1", p._alert.call_args.args[1])
+
+    def test_queued_send_returns_before_ack_and_rechecks_account(self):
+        for outcome in ("delayed", "delayed_switch"):
+            self.flow(428, outcome=outcome)
 
     def test_ambiguous_destination_has_no_confirmation(self):
         for topic, forum in ((0, True), (8, False), (-1, True)):
