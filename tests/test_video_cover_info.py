@@ -67,6 +67,7 @@ class Media:
 class List(list):
     get = list.__getitem__
     size = list.__len__
+    def isEmpty(self): return not self
 
 class Video:
     def __init__(self, duration):
@@ -83,6 +84,7 @@ class Image:
         self.visible = True
         self.size = (200,160)
     def getVisible(self): return self.visible
+    def hasImageSet(self): return True
     def getImageX(self): return 7.0
     def getImageY(self): return 16.0
     def getImageWidth(self): return self.size[0]
@@ -97,7 +99,7 @@ class Cell(Thing):
         **dict.fromkeys(("buttonState","miniButtonState","animatingDrawVideoImageButton"),"int"),
         **dict.fromkeys(("animatingDrawVideoImageButtonProgress","animatingLoadingProgressProgress",
                          "controlsAlpha"),"float"),
-        **dict.fromkeys(("infoLayout","docTitleLayout"),"android.text.StaticLayout"),
+        **dict.fromkeys(("infoLayout","docTitleLayout","loadingProgressLayout"),"android.text.StaticLayout"),
         "resourcesProvider": cover.THEME+"$ResourcesProvider",
         "DOCUMENT_ATTACH_TYPE_VIDEO": "int",
     }
@@ -131,6 +133,7 @@ class Cell(Thing):
     def getPhotoImage(self): return self.photo
     def getCurrentPosition(self): return self.position
     def getDelegate(self): return self.delegate
+    def getCheckBoxTranslation(self): return 0.0
     def invalidate(self): self.invalidates += 1
     def isAttachedToWindow(self): return True
 
@@ -215,7 +218,9 @@ class Param:
 
 BRIDGE = {
     cover.CELL:Cell,
-    cover.MESSENGER+"MessageObject":Box(TYPE_VIDEO=3,POSITION_FLAG_LEFT=1,POSITION_FLAG_RIGHT=2),
+    cover.MESSENGER+"MessageObject":Box(TYPE_VIDEO=3,POSITION_FLAG_LEFT=1,POSITION_FLAG_RIGHT=2,
+                                        isVideoDocument=lambda doc: getattr(doc, 'is_video', True)),
+    "java.util.Collection": List,
     cover.TL+"TL_messageMediaDocument":Media, cover.TL+"TL_message":Raw,
     cover.TL+"TL_documentAttributeVideo":Video,
     cover.MESSENGER+"AndroidUtilities":Utils,
@@ -418,6 +423,85 @@ class TestCover(TestCase):
         self.cell.photo.size=(math.nan,160)
         self.assertEqual(self.frame(),[])
         self.assertTrue(self.p.active)
+
+    def load_without(self,*names):
+        before=Cell.names.copy()
+        try:
+            for name in names:
+                Cell.names.pop(name,None)
+            self.p=cover.VideoCoverInfoPlugin()
+            self.p.on_plugin_load()
+        finally:
+            Cell.names=before
+
+    def test_real_empty_extended_media_is_not_restricted(self):
+        self.cell.message.messageOwner.media.extended_media = List()
+        self.assertEqual(self.labels(),["1:29 · 300 B"])
+        self.cell.message.messageOwner.media.extended_media.append(object())
+        self.assertEqual(self.labels(),[])
+
+    def test_runtime_optional_fields_do_not_disable_bridge(self):
+        self.load_without("DOCUMENT_ATTACH_TYPE_VIDEO", "resourcesProvider", "drawPhotoImage",
+                          "docTitleLayout", "animatingDrawVideoImageButton", "controlsAlpha")
+        self.assertTrue(self.p.active,self.p.logs)
+        self.assertIn("DOCUMENT_ATTACH_TYPE_VIDEO", self.p.optional_missing)
+        self.assertEqual(self.labels(),["1:29 · 300 B"])
+        self.cell.documentAttach.is_video=False
+        self.assertEqual(self.labels(),[])
+
+    def test_loading_layout_substitutes_missing_progress_flag(self):
+        self.load_without("animatingLoadingProgressProgress")
+        self.assertTrue(self.p.active,self.p.logs)
+        self.assertEqual(self.labels(),["1:29 · 300 B"])
+        self.cell.loadingProgressLayout=object()
+        self.assertEqual(self.labels(),[])
+
+    def test_unfamiliar_loading_state_still_fails_closed(self):
+        self.load_without("animatingLoadingProgressProgress","loadingProgressLayout")
+        self.assertFalse(self.p.active)
+        self.assertTrue(self.p.failure.startswith("field/loading progress"))
+        self.assertEqual(self.p.handles,[])
+
+    def test_diagnostics_show_exact_missing_field(self):
+        self.load_without("documentAttach")
+        self.assertFalse(self.p.active)
+        self.assertIn("field/documentAttach",self.p.failure)
+        self.assertTrue(any("field/documentAttach" in row.text for row in self.p.create_settings()))
+
+    def test_no_unsafe_method_fallback(self):
+        with patch.object(Cell,"getDeclaredMethods",return_value=[
+            Method("onDraw",["android.graphics.Canvas"]),
+            Method("drawOverlays",["android.graphics.Canvas","int"]),
+        ]):
+            self.load_without()
+        self.assertFalse(self.p.active)
+        self.assertIn("method/drawOverlays(Canvas)",self.p.failure)
+
+    def test_old_hook_param_without_extras_works(self):
+        cnv = Canvas()
+        minimal=Box(thisObject=self.cell,args=[cnv])
+        self.p.handle.before_hooked_method(minimal)
+        self.p.handle.after_hooked_method(minimal)
+        self.assertTrue(self.p.badge_drawn)
+        self.assertIn("1:29 · 300 B",[e[1] for e in cnv.events if e[0]=="text"])
+
+    def test_nested_callbacks_do_not_clear_outer_animation_guard(self):
+        self.cell.animatingDrawVideoImageButton=1
+        outer=Box(thisObject=self.cell,args=[Canvas()])
+        self.p.handle.before_hooked_method(outer)
+        self.cell.animatingDrawVideoImageButton=0
+        inner=Box(thisObject=self.cell,args=[Canvas()])
+        self.p.handle.before_hooked_method(inner)
+        self.p.handle.after_hooked_method(inner)
+        self.p.handle.after_hooked_method(outer)
+        self.assertTrue(inner.args[0].events)
+        self.assertEqual(outer.args[0].events, [])
+
+    def test_runtime_diagnostic_reports_stage_not_exception_content(self):
+        self.frame(error=True)
+        self.assertIn("draw/theme and canvas", self.p.failure)
+        self.assertIn("RuntimeError", self.p.failure)
+        self.assertNotIn("mock canvas error", self.p.failure)
 
     def test_combined_timer_layout_respects_rendered_width(self):
         self.assertEqual(cover.choose_label("1:29","300 B",False,24,len6),("1:29",24))

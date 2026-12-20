@@ -5,6 +5,11 @@
 - Removed Stream Saver from the repository and subscription catalog. Uninstall any existing copy in AyuGram.
 - 已从仓库和订阅目录移除「全屏播放省流」。已安装的版本请在 AyuGram 中手动卸载。
 
+## Video Cover Info 0.1.1 — Android compatibility preview / 安卓兼容验证版
+
+- Accept empty native extended-media lists on ordinary video messages, without exposing restricted media. Probe optional UI fields independently and report the failing stage in Settings.
+- 修复普通视频的空扩展媒体列表被误判为受限的问题，并在设置里显示兼容性失败阶段。保留原生下载与播放行为，20261104 Full 真机待复验。
+
 ## Video Cover Info 0.1.0 — Android test preview / 安卓测试预览
 
 - Fill missing duration and the cover-download document's size without changing playback or native progress. Unknown values are omitted.

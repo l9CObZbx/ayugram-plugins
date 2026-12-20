@@ -1,6 +1,7 @@
 """Augment ordinary AyuGram Full video covers without changing media state."""
 from collections import OrderedDict
 from math import ceil, isfinite
+from threading import local
 
 from base_plugin import BasePlugin, MethodHook
 from java import jclass, jfloat, jint, jlong
@@ -10,15 +11,19 @@ __id__ = "ayu_video_cover_info"
 __name__ = "视频封面信息 · Video Cover Info"
 __description__ = "补显聊天视频的时长和封面下载大小。 / Fill in missing video duration and cover download size."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __category__ = ["media", "chats"]
 
 CELL = "org.telegram.ui.Cells.ChatMessageCell"
 THEME = "org.telegram.ui.ActionBar.Theme"
 MESSENGER = "org.telegram.messenger."
 TL = "org.telegram.tgnet.TLRPC$"
-FRAME_MARKER = __id__ + ".transient"
 CACHE_LIMIT = 96
+
+
+def restricted_extension(value, collection):
+    # Older TL uses a nullable object, newer TL gives ordinary media an empty list.
+    return value is not None and (not isinstance(value, collection) or not value.isEmpty())
 
 
 def duration_seconds(attributes, video_attribute_type):
@@ -63,7 +68,8 @@ def native_controls_busy(button, mini, progress, video_button, size_animation, s
 
 def find_field(owner, name, expected):
     field = owner.getDeclaredField(name)
-    if str(field.getType().getName()) != expected:
+    actual = str(field.getType().getName())
+    if actual not in ((expected,) if isinstance(expected, str) else expected):
         raise LookupError(name)
     field.setAccessible(True)
     return field
@@ -84,27 +90,43 @@ def find_overlay(owner):
 class CoverHook(MethodHook):
     def __init__(self, plugin):
         self.plugin = plugin
+        self.frames = local()
 
     def before_hooked_method(self, param):
         plugin = self.plugin
         if not plugin.active:
             return
+        # Scope the animation check to this invocation without older runtimes'
+        # optional MethodHookParam object-extras bridge. Native drawing can nest.
+        stack = getattr(self.frames, "stack", None)
+        if stack is None:
+            stack = self.frames.stack = []
+        stack.append(False)
+        plugin.phase = "callback/before"
+        plugin.overlay_seen = True
         try:
             cell = param.thisObject
             message = cell.getMessageObject()
-            if message is not None and message.type == plugin.video_type and plugin.busy(cell):
-                param.setObjectExtra(FRAME_MARKER, plugin.blocked)
+            if message is not None and message.type == plugin.video_type:
+                stack[-1] = plugin.busy(cell)
         except Exception as exc:
             plugin.on_error(exc)
 
     def after_hooked_method(self, param):
         plugin = self.plugin
-        if not plugin.active:
+        stack = getattr(self.frames, "stack", None)
+        if not stack:
+            return
+        blocked = stack.pop()
+        if blocked or not plugin.active:
             return
         try:
-            # Let the original throw normally; never draw over a partially laid-out cell.
-            if not param.hasThrowable() and param.getObjectExtra(FRAME_MARKER) is None:
-                plugin.draw(param.thisObject, param.args[0])
+            plugin.phase = "callback/after"
+            has_error = getattr(param, "hasThrowable", None)
+            get_error = getattr(param, "getThrowable", None) if has_error is None else None
+            if (has_error is not None and has_error()) or (get_error is not None and get_error() is not None):
+                return
+            plugin.draw(param.thisObject, param.args[0])
         except Exception as exc:
             plugin.on_error(exc)
 
@@ -117,39 +139,89 @@ class VideoCoverInfoPlugin(BasePlugin):
         self.fields = {}
         self.labels = OrderedDict()
         self.status = "idle"
+        self.phase = "idle"
+        self.failure = None
+        self.overlay_seen = False
+        self.badge_drawn = False
+        self.optional_missing = []
 
     def on_plugin_load(self):
         if self.handle is not None:
             return
         self.status = "idle"
+        self.failure = None
+        self.overlay_seen = False
+        self.badge_drawn = False
+        self.optional_missing = []
+        self.fields = {}
         try:
+            self.phase = "class/ChatMessageCell"
             owner = jclass(CELL).getClass()
-            self.fields = {name: find_field(owner, name, kind) for name, kind in (
+            self.phase = "method/drawOverlays(Canvas)"
+            method = find_overlay(owner)
+            method.setAccessible(True)
+            layout_types = ("android.text.Layout", "android.text.StaticLayout")
+            for name, kind in (
                 ("documentAttach", TL + "Document"),
+                ("buttonState", "int"),
+                ("miniButtonState", "int"),
+                ("drawVideoImageButton", "boolean"),
+                ("animatingDrawVideoImageButtonProgress", "float"),
+                ("infoLayout", layout_types),
+            ):
+                self.phase = "field/" + name
+                self.fields[name] = find_field(owner, name, kind)
+
+            for name, kind in (
                 ("documentAttachType", "int"),
+                ("DOCUMENT_ATTACH_TYPE_VIDEO", "int"),
                 ("drawPhotoImage", "boolean"),
                 ("forceNotDrawTime", "boolean"),
                 ("autoPlayingMedia", "boolean"),
                 ("isSmallImage", "boolean"),
                 ("drawMediaCheckBox", "boolean"),
-                ("drawVideoImageButton", "boolean"),
                 ("animatingDrawVideoImageButton", "int"),
-                ("animatingDrawVideoImageButtonProgress", "float"),
                 ("animatingLoadingProgressProgress", "float"),
+                ("loadingProgressLayout", layout_types),
                 ("controlsAlpha", "float"),
-                ("buttonState", "int"),
-                ("miniButtonState", "int"),
-                ("infoLayout", "android.text.StaticLayout"),
-                ("docTitleLayout", "android.text.StaticLayout"),
+                ("docTitleLayout", layout_types),
                 ("resourcesProvider", THEME + "$ResourcesProvider"),
-            )}
-            self.video_attachment = find_field(owner, "DOCUMENT_ATTACH_TYPE_VIDEO", "int").getInt(None)
-            msg_class = jclass(MESSENGER + "MessageObject")
-            self.video_type = int(msg_class.TYPE_VIDEO)
-            self.full_mask = int(msg_class.POSITION_FLAG_LEFT) | int(msg_class.POSITION_FLAG_RIGHT)
+            ):
+                try:
+                    self.fields[name] = find_field(owner, name, kind)
+                except Exception:
+                    self.optional_missing.append(name)
+
+            # A static final constant may be absent from the installed bytecode.
+            # Without a native attachment type, verify the bound Document itself.
+            self.video_attachment = None
+            constant = self.fields.get("DOCUMENT_ATTACH_TYPE_VIDEO")
+            if constant is not None and "documentAttachType" in self.fields:
+                try:
+                    self.video_attachment = constant.getInt(None)
+                except Exception:
+                    self.optional_missing.append("DOCUMENT_ATTACH_TYPE_VIDEO")
+            if not ({"animatingLoadingProgressProgress", "loadingProgressLayout"} & self.fields.keys()):
+                self.phase = "field/loading progress (alpha or layout)"
+                raise LookupError("loading progress")
+
+            self.phase = "class/MessageObject and media"
+            self.message_class = jclass(MESSENGER + "MessageObject")
+            self.video_type = int(self.message_class.TYPE_VIDEO)
+            # POSITION_FLAG_LEFT/RIGHT are also inlined constants on some builds.
+            # Without them, support individual cells and conservatively skip albums.
+            self.full_mask = None
+            try:
+                self.full_mask = (int(self.message_class.POSITION_FLAG_LEFT) |
+                                  int(self.message_class.POSITION_FLAG_RIGHT))
+            except Exception:
+                self.optional_missing.append("POSITION_FLAG_LEFT/RIGHT")
             self.media_document = jclass(TL + "TL_messageMediaDocument")
             self.regular_message = jclass(TL + "TL_message")
             self.video_attribute = jclass(TL + "TL_documentAttributeVideo")
+            self.collection = jclass("java.util.Collection")
+
+            self.phase = "class/formatting and theme"
             self.utils = jclass(MESSENGER + "AndroidUtilities")
             self.locale = jclass(MESSENGER + "LocaleController")
             self.theme = jclass(THEME)
@@ -157,41 +229,52 @@ class VideoCoverInfoPlugin(BasePlugin):
             self.bg_paint = jclass("android.graphics.Paint")()
             self.weak_reference = jclass("java.lang.ref.WeakReference")
             self.system = jclass("java.lang.System")
-            self.blocked = jclass("java.lang.Boolean").TRUE
-            method = find_overlay(owner)
-            method.setAccessible(True)
+
+            self.phase = "hook/drawOverlays(Canvas)"
             self.handle = self.hook_method(method, CoverHook(self))
             if self.handle is None:
                 raise LookupError("overlay hook")
             self.active = True
             self.status = "active"
+            self.phase = "idle"
         except Exception as exc:
-            self.status = "unsupported"
-            self._log_failure(exc)
-
-    def _log_failure(self, error):
-        # Do not include message IDs, media, document names or exception payloads.
-        try:
-            self.log("Video Cover Info: native API unavailable (" + type(error).__name__ + ")")
-        except Exception:
-            pass
+            self.on_error(exc)
 
     def on_error(self, error):
-        # Stop on an unfamiliar native layout instead of repeatedly logging in draws.
+        # Only fixed API names, stages and exception type, never exception text.
         self.active = False
         self.status = "unsupported"
-        self._log_failure(error)
+        if self.failure is None:
+            self.failure = self.phase + " · " + type(error).__name__
+            try:
+                self.log("Video Cover Info: " + self.failure)
+            except Exception:
+                pass
 
     def create_settings(self):
         try:
-            zh = str(self.locale.getInstance().getCurrentLocale().getLanguage()) == "zh"
+            zh = str(jclass(MESSENGER + "LocaleController").getInstance().getCurrentLocale().getLanguage()) == "zh"
         except Exception:
             zh = False
-        if self.status == "unsupported":
-            return [Divider(text="此版本的封面接口不兼容，已保留原生显示。"
-                            if zh else "Unsupported cover interface. Native display is unchanged.")]
-        return [Divider(text="只补缺失信息，不改变下载或播放。"
-                        if zh else "Adds only missing labels. Downloads and playback are unchanged.")]
+        title = "视频封面信息 v" if zh else "Video Cover Info v"
+        rows = [Divider(text=title + __version__)]
+        if self.failure is not None:
+            rows.append(Divider(text="原生显示已保留，诊断：" if zh else "Native display unchanged. Diagnostic:"))
+            rows.append(Divider(text=self.failure))
+        elif self.active:
+            if self.badge_drawn:
+                stage = "已绘制补充标签。" if zh else "Supplemental label drawn."
+            elif self.overlay_seen:
+                stage = "收到绘制回调，尚未补充标签。" if zh else "Draw callback seen, no label added yet."
+            else:
+                stage = "钩子已注册，尚未收到绘制回调。" if zh else "Hook installed, waiting for a draw callback."
+            rows.append(Divider(text=stage))
+        if self.optional_missing:
+            prefix = "可选项不可用：" if zh else "Optional API absent: "
+            # Fixed symbols only. Keep lines short enough to capture in Settings.
+            for i in range(0, len(self.optional_missing), 3):
+                rows.append(Divider(text=prefix + ", ".join(self.optional_missing[i:i + 3])))
+        return rows
 
     def on_plugin_unload(self):
         self.active = False
@@ -219,16 +302,31 @@ class VideoCoverInfoPlugin(BasePlugin):
 
     def is_full_width(self, cell):
         position = cell.getCurrentPosition()
-        return position is None or (int(position.flags) & self.full_mask) == self.full_mask
+        if position is None:
+            return True
+        if self.full_mask is None:
+            return None
+        return (int(position.flags) & self.full_mask) == self.full_mask
+
+    def read(self, cell, name, kind="get", default=None):
+        field = self.fields.get(name)
+        return getattr(field, kind)(cell) if field is not None else default
 
     def busy(self, cell):
+        self.phase = "draw/native controls"
         fields = self.fields
+        load = fields.get("animatingLoadingProgressProgress")
+        if load is not None:
+            progress = load.getFloat(cell)
+        else:
+            progress = self.read(cell, "loadingProgressLayout") is not None
+        full_width = self.is_full_width(cell)
         return native_controls_busy(
             fields["buttonState"].getInt(cell), fields["miniButtonState"].getInt(cell),
-            fields["animatingLoadingProgressProgress"].getFloat(cell),
-            fields["drawVideoImageButton"].getBoolean(cell),
-            fields["animatingDrawVideoImageButton"].getInt(cell),
-            fields["animatingDrawVideoImageButtonProgress"].getFloat(cell), self.is_full_width(cell),
+            progress, fields["drawVideoImageButton"].getBoolean(cell),
+            self.read(cell, "animatingDrawVideoImageButton", "getInt", 0),
+            fields["animatingDrawVideoImageButtonProgress"].getFloat(cell),
+            full_width is not False or "animatingDrawVideoImageButton" not in fields,
         )
 
     def document_allowed(self, message, document):
@@ -240,7 +338,7 @@ class VideoCoverInfoPlugin(BasePlugin):
         if (media is None or not isinstance(media, self.media_document) or
                 media.ttl_seconds != 0 or raw.ttl != 0 or media.document is None or
                 document.key is not None or document.iv is not None or
-                getattr(media, "extended_media", None) is not None):
+                restricted_extension(getattr(media, "extended_media", None), self.collection)):
             return False
         if (message.preview or getattr(message, "sendPreview", False) or
                 getattr(message, "isRepostPreview", False) or message.isSponsored() or
@@ -274,41 +372,61 @@ class VideoCoverInfoPlugin(BasePlugin):
         return duration, formatted
 
     def draw(self, cell, canvas):
+        self.phase = "draw/message and layout"
         message = cell.getMessageObject()
         if message is None or message.type != self.video_type:
             return
         fields = self.fields
-        if (fields["documentAttachType"].getInt(cell) != self.video_attachment or
-                not fields["drawPhotoImage"].getBoolean(cell) or
-                fields["isSmallImage"].getBoolean(cell) or
-                fields["drawMediaCheckBox"].getBoolean(cell) or self.busy(cell)):
+        if (not self.read(cell, "drawPhotoImage", "getBoolean", True) or
+                self.read(cell, "isSmallImage", "getBoolean", False) or
+                self.read(cell, "drawMediaCheckBox", "getBoolean", False) or self.busy(cell)):
             return
-        alpha = float(fields["controlsAlpha"].getFloat(cell))
-        if not 0.03 <= alpha <= 1.0 or cell.drawFromPinchToZoom:
+        if "drawMediaCheckBox" not in fields and cell.getCheckBoxTranslation() != 0:
+            return
+        self.phase = "draw/zoom and image"
+        if getattr(cell, "drawFromPinchToZoom", False):
             return
         delegate = cell.getDelegate()
         helper = delegate.getPinchToZoomHelper() if delegate is not None else None
         if helper is not None and helper.isInOverlayModeFor(cell):
             return
-        doc = fields["documentAttach"].get(cell)
-        if doc is None or not self.document_allowed(message, doc):
-            return
         image = cell.getPhotoImage()
         if image is None or not image.getVisible():
+            return
+        if "drawPhotoImage" not in fields and not image.hasImageSet():
+            return
+        alpha = float(self.read(cell, "controlsAlpha", "getFloat", 1.0))
+        if not 0.03 <= alpha <= 1.0:
             return
         x, y = float(image.getImageX()), float(image.getImageY())
         width, height = float(image.getImageWidth()), float(image.getImageHeight())
         if not all(isfinite(v) for v in (x, y, width, height)):
             return
         full_width = self.is_full_width(cell)
+        if full_width is None:
+            return
+        self.phase = "draw/document and access"
+        doc = fields["documentAttach"].get(cell)
+        if doc is None or not self.document_allowed(message, doc):
+            return
+        if self.video_attachment is not None:
+            if fields["documentAttachType"].getInt(cell) != self.video_attachment:
+                return
+        elif not self.message_class.isVideoDocument(doc):
+            return
+
+        self.phase = "draw/native timer layout"
         timer = native_timer_visible(
             full_width, fields["infoLayout"].get(cell) is not None,
-            fields["forceNotDrawTime"].getBoolean(cell),
-            fields["autoPlayingMedia"].getBoolean(cell), fields["docTitleLayout"].get(cell) is not None,
+            self.read(cell, "forceNotDrawTime", "getBoolean", False),
+            self.read(cell, "autoPlayingMedia", "getBoolean", True),
+            self.read(cell, "docTitleLayout", default=True) is not None,
         )
+        self.phase = "draw/format duration and size"
         duration, size = self.label_text(cell, message, doc)
         if (timer and not size) or not (duration or size):
             return
+        self.phase = "draw/theme and canvas"
         self.draw_label(canvas, cell, image, x, y, width, height, alpha, duration, size, timer)
 
     def draw_label(self, canvas, cell, image, x, y, width, height, alpha, duration, size, timer):
@@ -318,7 +436,10 @@ class VideoCoverInfoPlugin(BasePlugin):
         native_text = self.theme.chat_infoPaint
         if native_text is None:
             return
-        provider = self.fields["resourcesProvider"].get(cell)
+        provider = self.read(cell, "resourcesProvider")
+        if "resourcesProvider" not in self.fields:
+            provider_getter = getattr(cell, "getResourcesProvider", None)
+            provider = provider_getter() if provider_getter is not None else None
         bg_key = self.theme.key_paint_chatTimeBackground
         native_bg = provider.getPaint(bg_key) if provider is not None else None
         if native_bg is None:
@@ -355,6 +476,7 @@ class VideoCoverInfoPlugin(BasePlugin):
             if canvas.clipRect(jfloat(x), jfloat(y), jfloat(x + width), jfloat(y + height)):
                 canvas.drawRoundRect(*(jfloat(v) for v in coords), corner, corner, bg)
                 canvas.drawText(label, jfloat(left + padding), jfloat(baseline), paint)
+                self.badge_drawn = True
         finally:
             canvas.restoreToCount(save)
 

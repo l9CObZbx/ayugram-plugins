@@ -46,6 +46,11 @@ With Wi-Fi-only off, tapping Batch Download can use cellular data for the entire
 If your Full build displays **Plugins → Catalog → Repositories**, add this
 repository's HTTPS GitHub URL. The default branch contains
 [`extera-plugins.json`](extera-plugins.json) in the official schema-1 format.
+Catalog updates are always published on `main`, with the `.plugin` file and
+its regenerated `extera-plugins.json` committed together. Keep the same
+repository subscription URL and refresh the catalog to see updates. A single
+index lists only the current version of each plugin ID, not its version history.
+
 For exteraGram builds which fall back to jsDelivr, specifying the explicit
 `/tree/main` branch may help; the mirror can lag. If the Catalog or repository
 menu is absent, install manually. Custom Git catalogs on the released AyuGram

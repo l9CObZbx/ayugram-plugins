@@ -34,14 +34,14 @@
       "name": "视频封面信息 · Video Cover Info",
       "description": "补显聊天视频的时长和封面下载大小。 / Fill in missing video duration and cover download size.",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "category": [
         "media",
         "chats"
       ],
       "file": "plugins/ayu_video_cover_info.plugin",
-      "sha256": "74a927dee51836effdf289074fac9a65dd61853c9d564f1678ee5ae503945755",
-      "size": 16312
+      "sha256": "3ebb28b8a5ea5d2af7f02412b9e0d90f74d19090a7208f8813d7fece3f919b4f",
+      "size": 21764
     },
     {
       "id": "ayu_batch_download",
