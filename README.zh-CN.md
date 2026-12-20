@@ -9,6 +9,7 @@
 | [批量缓存 · Batch Download](plugins/batch_download.plugin) | 多选图片、视频或文件加入缓存。可限制 Wi-Fi 和计费网络。 |
 | [媒体整理 · Media Organizer](plugins/media_organizer.plugin) | 拖动、拆分和合并相册，确认后发送。可关闭缩略图或放大网格。 |
 | [缓存优先播放 · Cache First](plugins/ayu_cache_first_playback.plugin) | 全屏优先播放完整缓存，可选列表只预览本地视频。[说明](docs/cache-first-playback.md) |
+| [视频封面信息 · Video Cover Info](plugins/ayu_video_cover_info.plugin) | 补显普通聊天视频缺失的时长和封面下载大小，不改变播放。 |
 | [流量监控 · Traffic Monitor](plugins/ayu_traffic_monitor.plugin) | 查看上传、下载和未归属波动，点视频记录展开来源和调用栈。[说明](docs/traffic-monitor.md) |
 
 **省流设置**　先关闭客户端的自动下载。希望保留本地预览时，在缓存优先播放里开启「仅自动播放已缓存的视频」，再开启「省电模式 → 自动播放视频」并重新进入聊天。流量监控默认空闲时隐藏，任一方向达到 128 KiB/s 时显示。批量缓存和媒体整理只在多选整理或批量缓存时需要。
@@ -19,7 +20,7 @@
 
 1. 在本仓库 **Releases** 下载各自的 `.plugin` 资源，不要下载源码 ZIP。Release 未包含所需插件时，请用订阅目录，或从上表打开脚本的 **Raw / Download raw file**。
 2. 在 AyuGram Full 的 **设置 → 插件** 中选择从文件安装（若有），或把下载的文件交给 AyuGram 打开。核对来源和安装前安全检查；Git 仓库安装可能需要开启「未知来源」。
-3. 分别启用插件。在普通聊天记录长按一条媒体，再选其他消息，使用顶部多选工具栏的插件按钮。建议先按[真机步骤](docs/testing.md)用小文件验证。
+3. 分别启用插件。视频封面信息会自动补显，不用点下载。批量缓存和媒体整理仍从顶部多选工具栏操作。建议先按[真机步骤](docs/testing.md)用小文件验证。
 4. 手动更新时安装同 ID 的新版本。在插件页可单独禁用或卸载；已下载缓存以及之前确认发出的消息不会被自动撤销。
 
 未开启「仅限 Wi-Fi」时，一次点击可能使用移动流量缓存全部所选媒体。

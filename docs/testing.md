@@ -3,6 +3,13 @@
 Status: **v0.1.14 Android test preview / v0.1.14 真机待复测**. Use your own media in
 Saved Messages and a private test chat. Start with one plugin enabled.
 
+## Video Cover Info / 视频封面信息
+
+1. In Full 20261104, open ordinary uncached and cached videos, with autoplay on and off. Check that the supplement does not duplicate the native timer or size.
+2. For a multivariant clip, compare against the native cover download's total size rather than the size of the selected playback quality. Start and cancel a small test download; native controls must still work.
+3. Scroll away and return, then disable the plugin. Check that reused cells never retain the prior clip's label and that disabled behavior matches the native UI.
+4. 窄相册格优先时长；未揭示剧透、阅后即焚和未解锁付费媒体不能被补显。云端检查未替代本组手机验证。
+
 ## Batch Download / 批量缓存
 
 1. Tap Batch Download for one fresh video. Expect immediate enqueue and one short

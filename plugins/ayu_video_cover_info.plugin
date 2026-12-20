@@ -1,0 +1,360 @@
+"""Augment ordinary AyuGram Full video covers without changing media state."""
+from collections import OrderedDict
+from math import ceil, isfinite
+
+from base_plugin import BasePlugin, MethodHook
+from java import jclass, jfloat, jint, jlong
+from ui.settings import Divider
+
+__id__ = "ayu_video_cover_info"
+__name__ = "视频封面信息 · Video Cover Info"
+__description__ = "补显聊天视频的时长和封面下载大小。 / Fill in missing video duration and cover download size."
+__author__ = "ayugram-plugins contributors"
+__version__ = "0.1.0"
+__category__ = ["media", "chats"]
+
+CELL = "org.telegram.ui.Cells.ChatMessageCell"
+THEME = "org.telegram.ui.ActionBar.Theme"
+MESSENGER = "org.telegram.messenger."
+TL = "org.telegram.tgnet.TLRPC$"
+FRAME_MARKER = __id__ + ".transient"
+CACHE_LIMIT = 96
+
+
+def duration_seconds(attributes, video_attribute_type):
+    """Read the chosen document's declared duration; do not open media files."""
+    if attributes is not None:
+        for index in range(attributes.size()):
+            attribute = attributes.get(index)
+            if isinstance(attribute, video_attribute_type):
+                raw = float(attribute.duration)
+                if isfinite(raw) and 1 <= raw <= 2_147_483_647:
+                    return int(raw)
+    return 0
+
+
+def choose_label(duration, size, has_timer, budget, measure):
+    """Keep the native timer; only shrink a supplemental tile by dropping size."""
+    if not has_timer and duration and size:
+        combined = duration + " · " + size
+        width = measure(combined)
+        if width <= budget:
+            return combined, width
+    candidates = (size,) if has_timer else (duration, size)
+    for text in candidates:
+        if text:
+            width = measure(text)
+            if width <= budget:
+                return text, width
+    return None
+
+
+def native_timer_visible(full_width, info_layout, force_hide_time, auto_playing, size_layout):
+    # Narrow album tiles render transfer progress rather than infoLayout.
+    return (full_width and info_layout and
+            (not force_hide_time or auto_playing or size_layout))
+
+
+def native_controls_busy(button, mini, progress, video_button, size_animation, size_alpha, full_width=True):
+    # Also skip the last animation frame, based on the pre-draw snapshot.
+    return (button == 1 or mini == 1 or progress > 0 or video_button or
+            size_animation != 0 or (full_width and size_alpha > 0))
+
+
+def find_field(owner, name, expected):
+    field = owner.getDeclaredField(name)
+    if str(field.getType().getName()) != expected:
+        raise LookupError(name)
+    field.setAccessible(True)
+    return field
+
+
+def find_overlay(owner):
+    matches = [method for method in owner.getDeclaredMethods()
+               if str(method.getName()) == "drawOverlays"
+               and not (int(method.getModifiers()) & 8)
+               and str(method.getReturnType().getName()) == "void"
+               and tuple(str(kind.getName()) for kind in method.getParameterTypes())
+               == ("android.graphics.Canvas",)]
+    if len(matches) != 1:
+        raise LookupError("drawOverlays(Canvas)")
+    return matches[0]
+
+
+class CoverHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        plugin = self.plugin
+        if not plugin.active:
+            return
+        try:
+            cell = param.thisObject
+            message = cell.getMessageObject()
+            if message is not None and message.type == plugin.video_type and plugin.busy(cell):
+                param.setObjectExtra(FRAME_MARKER, plugin.blocked)
+        except Exception as exc:
+            plugin.on_error(exc)
+
+    def after_hooked_method(self, param):
+        plugin = self.plugin
+        if not plugin.active:
+            return
+        try:
+            # Let the original throw normally; never draw over a partially laid-out cell.
+            if not param.hasThrowable() and param.getObjectExtra(FRAME_MARKER) is None:
+                plugin.draw(param.thisObject, param.args[0])
+        except Exception as exc:
+            plugin.on_error(exc)
+
+
+class VideoCoverInfoPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self.active = False
+        self.handle = None
+        self.fields = {}
+        self.labels = OrderedDict()
+        self.status = "idle"
+
+    def on_plugin_load(self):
+        if self.handle is not None:
+            return
+        self.status = "idle"
+        try:
+            owner = jclass(CELL).getClass()
+            self.fields = {name: find_field(owner, name, kind) for name, kind in (
+                ("documentAttach", TL + "Document"),
+                ("documentAttachType", "int"),
+                ("drawPhotoImage", "boolean"),
+                ("forceNotDrawTime", "boolean"),
+                ("autoPlayingMedia", "boolean"),
+                ("isSmallImage", "boolean"),
+                ("drawMediaCheckBox", "boolean"),
+                ("drawVideoImageButton", "boolean"),
+                ("animatingDrawVideoImageButton", "int"),
+                ("animatingDrawVideoImageButtonProgress", "float"),
+                ("animatingLoadingProgressProgress", "float"),
+                ("controlsAlpha", "float"),
+                ("buttonState", "int"),
+                ("miniButtonState", "int"),
+                ("infoLayout", "android.text.StaticLayout"),
+                ("docTitleLayout", "android.text.StaticLayout"),
+                ("resourcesProvider", THEME + "$ResourcesProvider"),
+            )}
+            self.video_attachment = find_field(owner, "DOCUMENT_ATTACH_TYPE_VIDEO", "int").getInt(None)
+            msg_class = jclass(MESSENGER + "MessageObject")
+            self.video_type = int(msg_class.TYPE_VIDEO)
+            self.full_mask = int(msg_class.POSITION_FLAG_LEFT) | int(msg_class.POSITION_FLAG_RIGHT)
+            self.media_document = jclass(TL + "TL_messageMediaDocument")
+            self.regular_message = jclass(TL + "TL_message")
+            self.video_attribute = jclass(TL + "TL_documentAttributeVideo")
+            self.utils = jclass(MESSENGER + "AndroidUtilities")
+            self.locale = jclass(MESSENGER + "LocaleController")
+            self.theme = jclass(THEME)
+            self.text_paint = jclass("android.text.TextPaint")()
+            self.bg_paint = jclass("android.graphics.Paint")()
+            self.weak_reference = jclass("java.lang.ref.WeakReference")
+            self.system = jclass("java.lang.System")
+            self.blocked = jclass("java.lang.Boolean").TRUE
+            method = find_overlay(owner)
+            method.setAccessible(True)
+            self.handle = self.hook_method(method, CoverHook(self))
+            if self.handle is None:
+                raise LookupError("overlay hook")
+            self.active = True
+            self.status = "active"
+        except Exception as exc:
+            self.status = "unsupported"
+            self._log_failure(exc)
+
+    def _log_failure(self, error):
+        # Do not include message IDs, media, document names or exception payloads.
+        try:
+            self.log("Video Cover Info: native API unavailable (" + type(error).__name__ + ")")
+        except Exception:
+            pass
+
+    def on_error(self, error):
+        # Stop on an unfamiliar native layout instead of repeatedly logging in draws.
+        self.active = False
+        self.status = "unsupported"
+        self._log_failure(error)
+
+    def create_settings(self):
+        try:
+            zh = str(self.locale.getInstance().getCurrentLocale().getLanguage()) == "zh"
+        except Exception:
+            zh = False
+        if self.status == "unsupported":
+            return [Divider(text="此版本的封面接口不兼容，已保留原生显示。"
+                            if zh else "Unsupported cover interface. Native display is unchanged.")]
+        return [Divider(text="只补缺失信息，不改变下载或播放。"
+                        if zh else "Adds only missing labels. Downloads and playback are unchanged.")]
+
+    def on_plugin_unload(self):
+        self.active = False
+        handle, self.handle = self.handle, None
+        refs = [entry[0] for entry in tuple(self.labels.values())]
+        self.labels.clear()
+        try:
+            if handle is not None:
+                self.unhook_method(handle)
+        finally:
+            # No view state was changed. Repaint visible badges on the next UI pass.
+            def repaint():
+                for ref in refs:
+                    try:
+                        cell = ref.get()
+                        if cell is not None and cell.isAttachedToWindow():
+                            cell.invalidate()
+                    except Exception:
+                        continue
+            try:
+                from android_utils import run_on_ui_thread
+                run_on_ui_thread(repaint)
+            except Exception:
+                pass
+
+    def is_full_width(self, cell):
+        position = cell.getCurrentPosition()
+        return position is None or (int(position.flags) & self.full_mask) == self.full_mask
+
+    def busy(self, cell):
+        fields = self.fields
+        return native_controls_busy(
+            fields["buttonState"].getInt(cell), fields["miniButtonState"].getInt(cell),
+            fields["animatingLoadingProgressProgress"].getFloat(cell),
+            fields["drawVideoImageButton"].getBoolean(cell),
+            fields["animatingDrawVideoImageButton"].getInt(cell),
+            fields["animatingDrawVideoImageButtonProgress"].getFloat(cell), self.is_full_width(cell),
+        )
+
+    def document_allowed(self, message, document):
+        raw = message.messageOwner
+        # Use the real outer media, not a helper which unwraps paid/preview media.
+        if raw is None or not isinstance(raw, self.regular_message) or raw.id <= 0:
+            return False
+        media = raw.media
+        if (media is None or not isinstance(media, self.media_document) or
+                media.ttl_seconds != 0 or raw.ttl != 0 or media.document is None or
+                document.key is not None or document.iv is not None or
+                getattr(media, "extended_media", None) is not None):
+            return False
+        if (message.preview or getattr(message, "sendPreview", False) or
+                getattr(message, "isRepostPreview", False) or message.isSponsored() or
+                message.isSecretMedia() or message.needDrawBluredPreview()):
+            return False
+        hidden_sensitive = getattr(message, "isHiddenSensitive", None)
+        if hidden_sensitive is not None and hidden_sensitive():
+            return False
+        return not message.hasMediaSpoilers() or message.isMediaSpoilersRevealed
+
+    def label_text(self, cell, message, document):
+        key = int(self.system.identityHashCode(cell))
+        size = int(document.size)
+        # LocaleController uses the selected app locale, not necessarily system locale.
+        locale = str(self.locale.getInstance().getCurrentLocale())
+        previous = self.labels.get(key)
+        if previous is not None:
+            c_ref, m_ref, d_ref, b, lang, duration, formatted = previous
+            if (b == size and lang == locale and cell.equals(c_ref.get()) and
+                    message.equals(m_ref.get()) and document.equals(d_ref.get())):
+                self.labels.move_to_end(key)
+                return duration, formatted
+        seconds = duration_seconds(document.attributes, self.video_attribute)
+        duration = str(self.utils.formatShortDuration(jint(seconds))) if seconds > 0 else ""
+        formatted = str(self.utils.formatFileSize(jlong(size))) if size > 0 else ""
+        self.labels[key] = (self.weak_reference(cell), self.weak_reference(message),
+                            self.weak_reference(document), size, locale, duration, formatted)
+        self.labels.move_to_end(key)
+        if len(self.labels) > CACHE_LIMIT:
+            self.labels.popitem(last=False)
+        return duration, formatted
+
+    def draw(self, cell, canvas):
+        message = cell.getMessageObject()
+        if message is None or message.type != self.video_type:
+            return
+        fields = self.fields
+        if (fields["documentAttachType"].getInt(cell) != self.video_attachment or
+                not fields["drawPhotoImage"].getBoolean(cell) or
+                fields["isSmallImage"].getBoolean(cell) or
+                fields["drawMediaCheckBox"].getBoolean(cell) or self.busy(cell)):
+            return
+        alpha = float(fields["controlsAlpha"].getFloat(cell))
+        if not 0.03 <= alpha <= 1.0 or cell.drawFromPinchToZoom:
+            return
+        delegate = cell.getDelegate()
+        helper = delegate.getPinchToZoomHelper() if delegate is not None else None
+        if helper is not None and helper.isInOverlayModeFor(cell):
+            return
+        doc = fields["documentAttach"].get(cell)
+        if doc is None or not self.document_allowed(message, doc):
+            return
+        image = cell.getPhotoImage()
+        if image is None or not image.getVisible():
+            return
+        x, y = float(image.getImageX()), float(image.getImageY())
+        width, height = float(image.getImageWidth()), float(image.getImageHeight())
+        if not all(isfinite(v) for v in (x, y, width, height)):
+            return
+        full_width = self.is_full_width(cell)
+        timer = native_timer_visible(
+            full_width, fields["infoLayout"].get(cell) is not None,
+            fields["forceNotDrawTime"].getBoolean(cell),
+            fields["autoPlayingMedia"].getBoolean(cell), fields["docTitleLayout"].get(cell) is not None,
+        )
+        duration, size = self.label_text(cell, message, doc)
+        if (timer and not size) or not (duration or size):
+            return
+        self.draw_label(canvas, cell, image, x, y, width, height, alpha, duration, size, timer)
+
+    def draw_label(self, canvas, cell, image, x, y, width, height, alpha, duration, size, timer):
+        scale = float(self.utils.density)
+        if not isfinite(scale) or scale <= 0:
+            return
+        native_text = self.theme.chat_infoPaint
+        if native_text is None:
+            return
+        provider = self.fields["resourcesProvider"].get(cell)
+        bg_key = self.theme.key_paint_chatTimeBackground
+        native_bg = provider.getPaint(bg_key) if provider is not None else None
+        if native_bg is None:
+            native_bg = self.theme.getThemePaint(bg_key)
+        if native_bg is None:
+            return
+        paint, bg = self.text_paint, self.bg_paint
+        paint.set(native_text)
+        paint.setColor(self.theme.getColor(self.theme.key_chat_mediaInfoText, provider))
+        paint.setAlpha(round(paint.getAlpha() * alpha))
+        bg.set(native_bg)
+        bg.setAlpha(round(native_bg.getAlpha() * alpha))
+        radius = image.getRoundRadius()
+        native_radius = max(float(radius[0]), float(radius[1])) if radius is not None else 0
+        margin, padding = 4 * scale, (6 if native_radius >= 7 * scale else 4) * scale
+        top = (22 if timer else 4) * scale
+        ascent, descent = float(paint.ascent()), float(paint.descent())
+        line_height = max(16.5 * scale, ceil(descent - ascent + scale))
+        # Reserve the right edge for native controls and stay above central controls.
+        if top + line_height > height * 0.46:
+            return
+        budget = width - margin - padding * 2 - 18 * scale
+        choice = choose_label(duration, size, timer, budget, paint.measureText)
+        if choice is None:
+            return
+        label, measured = choice
+        left, upper = x + margin, y + top
+        right, lower = left + ceil(measured) + 2 * padding, upper + line_height
+        coords = (left, upper, right, lower)
+        corner = jfloat(max(0, min(8 * scale, native_radius, line_height * 0.5)))
+        baseline = upper + (line_height - ascent - descent) * 0.5
+        save = canvas.save()
+        try:
+            if canvas.clipRect(jfloat(x), jfloat(y), jfloat(x + width), jfloat(y + height)):
+                canvas.drawRoundRect(*(jfloat(v) for v in coords), corner, corner, bg)
+                canvas.drawText(label, jfloat(left + padding), jfloat(baseline), paint)
+        finally:
+            canvas.restoreToCount(save)
+

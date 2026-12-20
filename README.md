@@ -10,6 +10,7 @@ API key, telemetry, or third-party Python requirements.
 | [Batch Download](plugins/batch_download.plugin) | Queue selected media with optional Wi-Fi and unmetered network checks. |
 | [Media Organizer](plugins/media_organizer.plugin) | Arrange albums and confirm the destination. Switch to icons or larger tiles. |
 | [Cache First](plugins/ayu_cache_first_playback.plugin) | Prefer complete cached videos and optionally restrict chat autoplay to local files. [Details](docs/cache-first-playback.md) |
+| [Video Cover Info](plugins/ayu_video_cover_info.plugin) | Fill in missing duration and cover-download size for ordinary chat videos without changing playback. |
 | [Traffic Monitor](plugins/ayu_traffic_monitor.plugin) | Tap a video transfer to inspect its likely source, initial progress and call stack. [Details](docs/traffic-monitor.md) |
 
 **Playback settings** Keep automatic downloads off. To preview local videos, turn on Cache First → Autoplay cached videos only and Power Saving → Autoplay Videos, then reopen the chat. Traffic Monitor hides when idle and shows transfers from 128 KiB/s by default. The two selection tools are optional.
@@ -30,10 +31,10 @@ or Telegram.
    the security report before confirming. A Git-based repository can require
    **Unknown sources**. Prefer enabling this only while installing an audited
    plugin.
-3. Enable each plugin independently and open an ordinary chat. Long-press a
-   media message, then add more messages if desired. Use the plugin's action in
-   the selection bar. Follow the [device checklist](docs/testing.md) before
-   using it for a large batch.
+3. Enable each plugin independently and open an ordinary chat. Video Cover Info
+   adds missing labels without an extra tap. For Batch Download and Media
+   Organizer, select media and use the action in the selection bar. Follow the
+   [device checklist](docs/testing.md) before using it for a large batch.
 4. To update manually, install a newer version with the same plugin ID. Disable
    or uninstall a plugin under **Plugins** to stop its hooks. This does not
    undo downloads or messages that the user previously confirmed.

@@ -5,6 +5,11 @@
 - Removed Stream Saver from the repository and subscription catalog. Uninstall any existing copy in AyuGram.
 - 已从仓库和订阅目录移除「全屏播放省流」。已安装的版本请在 AyuGram 中手动卸载。
 
+## Video Cover Info 0.1.0 — Android test preview / 安卓测试预览
+
+- Fill missing duration and the cover-download document's size without changing playback or native progress. Unknown values are omitted.
+- 补显普通聊天视频缺失的时长和封面下载大小。保留原生倒计时和下载进度，未知值不显示。
+
 ## Media Organizer 0.3.2 — Android test preview / 安卓测试预览
 
 - Forward single videos and same-album video groups in source order by message ID. The preview shows which fraction of video groups use native forwarding. Merged or reordered groups retain their edited layout. Video quality options and cache reuse need device verification.

@@ -30,6 +30,20 @@
       "size": 103942
     },
     {
+      "id": "ayu_video_cover_info",
+      "name": "视频封面信息 · Video Cover Info",
+      "description": "补显聊天视频的时长和封面下载大小。 / Fill in missing video duration and cover download size.",
+      "author": "ayugram-plugins contributors",
+      "version": "0.1.0",
+      "category": [
+        "media",
+        "chats"
+      ],
+      "file": "plugins/ayu_video_cover_info.plugin",
+      "sha256": "74a927dee51836effdf289074fac9a65dd61853c9d564f1678ee5ae503945755",
+      "size": 16312
+    },
+    {
       "id": "ayu_batch_download",
       "name": "批量缓存 · Batch Download",
       "description": "多选图片、视频和文件加入本地缓存，可限制网络类型。 / Cache selected media with network controls.",

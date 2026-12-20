@@ -58,7 +58,7 @@ def main():
     args = parser.parse_args()
     paths = sorted((ROOT / "plugins").glob("*.plugin"))
     names = {"batch_download.plugin", "media_organizer.plugin", "ayu_cache_first_playback.plugin",
-             "ayu_traffic_monitor.plugin"}
+             "ayu_traffic_monitor.plugin", "ayu_video_cover_info.plugin"}
     if {p.name for p in paths} != names:
         parser.error(f"expected exactly {', '.join(sorted(names))}")
     entries = [metadata(p) for p in paths]

@@ -1,0 +1,429 @@
+"""Host-only tests. Java bridge doubles are not an Android integration test."""
+import importlib.machinery
+import importlib.util
+import math
+from pathlib import Path
+from types import ModuleType, SimpleNamespace as Box
+from unittest import TestCase, main
+import sys
+from unittest.mock import patch
+
+class BasePlugin:
+    def __init__(self):
+        self.logs = []
+        self.handles = []
+        self.removed = []
+    def hook_method(self, method, handler):
+        self.handles.append(handler)
+        return handler
+    def unhook_method(self, handle):
+        self.removed.append(handle)
+    def log(self, value):
+        self.logs.append(value)
+
+bridge_modules = {}
+for name, api in {
+    "base_plugin": dict(BasePlugin=BasePlugin, MethodHook=object),
+    "java": dict(jclass=None, jfloat=float, jint=int, jlong=int),
+    "ui": {},
+    "ui.settings": dict(Divider=Box),
+    "android_utils": dict(run_on_ui_thread=lambda f:f()),
+}.items():
+    bridge_modules[name] = ModuleType(name)
+    vars(bridge_modules[name]).update(api)
+
+root = Path(__file__).resolve().parents[1]
+loader = importlib.machinery.SourceFileLoader("cover_tested", str(root / "plugins/ayu_video_cover_info.plugin"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+cover = importlib.util.module_from_spec(spec)
+with patch.dict(sys.modules, bridge_modules):
+    loader.exec_module(cover)
+
+class Thing:
+    def equals(self, other):
+        return self is other
+
+class AppMessage(Thing):
+    def __init__(self, doc):
+        self.type, self.preview, self.sendPreview, self.isRepostPreview = 3, False, False, False
+        self.spoiler = self.hidden = self.secret = self.blur = self.sponsored = False
+        self.isMediaSpoilersRevealed = False
+        self.messageOwner = Raw()
+        self.messageOwner.media = Media(doc)
+    def isSponsored(self): return self.sponsored
+    def isSecretMedia(self): return self.secret
+    def needDrawBluredPreview(self): return self.blur
+    def isHiddenSensitive(self): return self.hidden
+    def hasMediaSpoilers(self): return self.spoiler
+
+class Raw:
+    def __init__(self):
+        self.id, self.ttl = 80, 0
+
+class Media:
+    def __init__(self, doc):
+        self.document, self.ttl_seconds, self.extended_media = doc, 0, None
+
+class List(list):
+    get = list.__getitem__
+    size = list.__len__
+
+class Video:
+    def __init__(self, duration):
+        self.duration = duration
+
+class Document(Thing):
+    def __init__(self, size, duration=89):
+        self.key = self.iv = None
+        self.size = size
+        self.attributes = List((Video(duration),))
+
+class Image:
+    def __init__(self):
+        self.visible = True
+        self.size = (200,160)
+    def getVisible(self): return self.visible
+    def getImageX(self): return 7.0
+    def getImageY(self): return 16.0
+    def getImageWidth(self): return self.size[0]
+    def getImageHeight(self): return self.size[1]
+    def getRoundRadius(self): return [12, 12, 12, 12]
+
+class Cell(Thing):
+    names = {
+        "documentAttach": cover.TL+"Document", "documentAttachType":"int",
+        **dict.fromkeys(("drawPhotoImage","forceNotDrawTime","autoPlayingMedia","isSmallImage",
+                         "drawMediaCheckBox","drawVideoImageButton"),"boolean"),
+        **dict.fromkeys(("buttonState","miniButtonState","animatingDrawVideoImageButton"),"int"),
+        **dict.fromkeys(("animatingDrawVideoImageButtonProgress","animatingLoadingProgressProgress",
+                         "controlsAlpha"),"float"),
+        **dict.fromkeys(("infoLayout","docTitleLayout"),"android.text.StaticLayout"),
+        "resourcesProvider": cover.THEME+"$ResourcesProvider",
+        "DOCUMENT_ATTACH_TYPE_VIDEO": "int",
+    }
+    @classmethod
+    def getClass(cls): return cls
+    @classmethod
+    def getDeclaredField(cls,name): return Field(name,cls.names[name])
+    @classmethod
+    def getDeclaredMethods(cls):
+        return [
+            Method("drawOverlays", ["android.graphics.Canvas"]),
+            Method("drawOverlays", ["android.graphics.Canvas","boolean"]),
+            Method("drawOverlays", ["android.graphics.Canvas"], "int"),
+            Method("drawOverlays", ["android.graphics.Canvas"], "void", 8),
+        ]
+    def __init__(self):
+        self.message = AppMessage(Document(900))
+        self.image = Image()
+        self.invalidates = 0
+        self.photo = self.image
+        self.position = None
+        self.delegate = None
+        self.drawFromPinchToZoom = False
+        for name, kind in self.names.items():
+            setattr(self, name, dict(boolean=False, int=0, float=0.0).get(kind))
+        self.documentAttach = Document(300)
+        self.documentAttachType = 4
+        self.drawPhotoImage = True
+        self.controlsAlpha = 1.0
+    def getMessageObject(self): return self.message
+    def getPhotoImage(self): return self.photo
+    def getCurrentPosition(self): return self.position
+    def getDelegate(self): return self.delegate
+    def invalidate(self): self.invalidates += 1
+    def isAttachedToWindow(self): return True
+
+class Method:
+    def __init__(self,name,args,ret="void",mod=1):
+        self.name,self.args,self.ret,self.mod = name,args,ret,mod
+    def getName(self): return self.name
+    def getParameterTypes(self): return [Box(getName=lambda t=t:t) for t in self.args]
+    def getReturnType(self): return Box(getName=lambda:self.ret)
+    def getModifiers(self): return self.mod
+    def setAccessible(self, flag): assert flag
+
+class Field:
+    def __init__(self,name,kind): self.name,self.kind = name,kind
+    def getType(self): return Box(getName=lambda:self.kind)
+    def setAccessible(self, flag): assert flag
+    def get(self, obj): return getattr(obj, self.name)
+    def getInt(self, obj):
+        return 4 if obj is None else int(self.get(obj))
+    def getFloat(self, obj): return float(self.get(obj))
+    def getBoolean(self, obj): return bool(self.get(obj))
+
+class Paint:
+    def __init__(self):
+        self.color = 0xFFEEEEEE
+        self.alpha = 255
+    def set(self, other):
+        self.color,self.alpha = other.color,other.alpha
+    def getAlpha(self): return self.alpha
+    def setAlpha(self, value): self.alpha = int(value)
+    def setColor(self,color): self.color = color
+    def measureText(self,text): return len(text)*6
+    def ascent(self): return -10
+    def descent(self): return 3
+
+class Theme:
+    chat_infoPaint = Paint()
+    key_paint_chatTimeBackground, key_chat_mediaInfoText = "bg", 12
+    paint = Paint()
+    paint.alpha = 190
+    @classmethod
+    def getThemePaint(cls,key): return cls.paint
+    @classmethod
+    def getColor(cls,key,provider): return provider.color if provider is not None else 0xFFAEFEFE
+
+class Utils:
+    density = 1.0
+    sizes = []
+    durations = []
+    @classmethod
+    def formatFileSize(cls,n):
+        cls.sizes.append(n)
+        return f"{n} B"
+    @classmethod
+    def formatShortDuration(cls,n):
+        cls.durations.append(n)
+        return f"{n//60}:{n%60:02d}"
+
+class Canvas:
+    def __init__(self,error=False,visible=True):
+        self.events, self.error, self.visible = [],error,visible
+    def save(self): return 2
+    def clipRect(self,*coords):
+        self.events.append(("clip",coords))
+        return self.visible
+    def drawRoundRect(self,*coords):
+        self.events.append(("rounded",coords[:-1],coords[-1].alpha))
+    def drawText(self,label,x,y,p):
+        if self.error: raise RuntimeError("mock canvas error")
+        self.events.append(("text",label,x,y,p.color,p.alpha))
+    def restoreToCount(self,count): self.events.append(("restore",count))
+
+class Param:
+    def __init__(self,cell,canvas=None,broken=False):
+        self.thisObject = cell
+        self.args = [canvas]
+        self.meta = {}
+        self.broken = broken
+    def hasThrowable(self): return self.broken
+    def setObjectExtra(self,k,v): self.meta[k]=v
+    def getObjectExtra(self,k): return self.meta.get(k)
+
+BRIDGE = {
+    cover.CELL:Cell,
+    cover.MESSENGER+"MessageObject":Box(TYPE_VIDEO=3,POSITION_FLAG_LEFT=1,POSITION_FLAG_RIGHT=2),
+    cover.TL+"TL_messageMediaDocument":Media, cover.TL+"TL_message":Raw,
+    cover.TL+"TL_documentAttributeVideo":Video,
+    cover.MESSENGER+"AndroidUtilities":Utils,
+    cover.MESSENGER+"LocaleController":Box(getInstance=lambda: Box(getCurrentLocale=lambda: "zh_CN")),
+    cover.THEME:Theme, "android.text.TextPaint":Paint, "android.graphics.Paint":Paint,
+    "java.lang.ref.WeakReference":lambda obj:Box(get=lambda:obj),
+    "java.lang.System":Box(identityHashCode=id),
+    "java.lang.Boolean":Box(TRUE=object()),
+}
+cover.jclass = BRIDGE.__getitem__
+
+class TestCover(TestCase):
+    def setUp(self):
+        self.p = cover.VideoCoverInfoPlugin()
+        self.p.on_plugin_load()
+        self.assertTrue(self.p.active,self.p.logs)
+        self.cell = Cell()
+        Utils.sizes.clear()
+        Utils.durations.clear()
+
+    def frame(self, mutate=None, error=False, visible=True, native_error=False):
+        c = Canvas(error,visible)
+        param=Param(self.cell,c,broken=native_error)
+        self.p.handle.before_hooked_method(param)
+        if mutate: mutate()
+        self.p.handle.after_hooked_method(param)
+        return c.events
+
+    def labels(self,*args,**kw):
+        return [e[1] for e in self.frame(*args,**kw) if e[0]=="text"]
+
+    def inject_timer(self):
+        self.cell.infoLayout=object()
+        self.cell.docTitleLayout=object()
+
+    def test_keeps_download_document_not_base_or_cached_doc(self):
+        self.assertEqual(self.labels(),["1:29 · 300 B"])
+        self.assertEqual(Utils.sizes,[300])
+        self.assertIsNot(self.cell.documentAttach,self.cell.message.messageOwner.media.document)
+
+    def test_native_timer_only_adds_size_under_it(self):
+        self.inject_timer()
+        events=self.frame()
+        self.assertEqual(events[1][1][1],38)
+        self.assertEqual(events[2][1],"300 B")
+
+    def test_native_animated_size_not_duplicated(self):
+        self.inject_timer()
+        self.cell.animatingDrawVideoImageButtonProgress=1
+        self.assertEqual(self.labels(),[])
+        self.assertEqual(Utils.sizes,[])
+
+    def test_does_not_overlay_last_transition_frame(self):
+        self.cell.animatingDrawVideoImageButton=1
+        self.assertEqual(self.labels(lambda:setattr(self.cell,"animatingDrawVideoImageButton",0)),[])
+        self.assertEqual(self.labels(),["1:29 · 300 B"])
+
+    def test_native_progress_stays_in_control(self):
+        for k,v in (("buttonState",1),("miniButtonState",1),("animatingLoadingProgressProgress",0.1),
+                    ("drawVideoImageButton",True)):
+            setattr(self.cell,k,v)
+            self.assertEqual(self.labels(),[],k)
+            setattr(self.cell,k,0)
+
+    def test_album_space_can_fall_back_to_duration(self):
+        self.inject_timer()
+        self.cell.position=Box(flags=1)
+        self.cell.forceNotDrawTime=True
+        self.cell.photo.size=(63,85)
+        self.cell.animatingDrawVideoImageButtonProgress=1.0
+        self.assertEqual(self.labels(),["1:29"])
+        self.cell.photo.size=(35,60)
+        self.assertEqual(self.labels(),[])
+
+    def test_full_width_album_can_have_native_timer(self):
+        self.inject_timer()
+        self.cell.position=Box(flags=3)
+        self.cell.forceNotDrawTime=True
+        self.assertEqual(self.labels(),["300 B"])
+
+    def test_size_unknown_never_formats_zero(self):
+        self.cell.documentAttach.size=0
+        self.assertEqual(self.labels(),["1:29"])
+        self.assertEqual(Utils.sizes,[])
+        self.inject_timer()
+        self.assertEqual(self.labels(),[])
+
+    def test_unknown_duration_omitted(self):
+        self.cell.documentAttach.attributes=List([object(),Video(math.nan),Video(0)])
+        self.assertEqual(self.labels(),["300 B"])
+        self.assertEqual(Utils.durations,[])
+
+    def test_no_metadata_no_badge(self):
+        self.cell.documentAttach.size=0
+        self.cell.documentAttach.attributes=List()
+        self.assertEqual(self.frame(),[])
+
+    def test_spoilers_need_reveal_hidden_sensitive_never_shown(self):
+        m=self.cell.message
+        m.spoiler=True
+        self.assertEqual(self.labels(),[])
+        m.isMediaSpoilersRevealed=True
+        self.assertEqual(self.labels(),["1:29 · 300 B"])
+        m.hidden=True
+        self.assertEqual(self.labels(),[])
+
+    def test_no_paid_secret_ttl_or_encrypted_metadata(self):
+        m=self.cell.message
+        for obj,key,new in ((m.messageOwner,"media",Box(document=Document(300))),
+                            (m.messageOwner.media,"extended_media",object()),
+                            (m.messageOwner.media,"ttl_seconds",3),
+                            (m.messageOwner,"ttl",3),
+                            (m,"secret",True),(m,"blur",True),(m,"preview",True),
+                            (m,"sponsored",True),(m,"isRepostPreview",True),
+                            (self.cell.documentAttach,"key",b"x")):
+            old=getattr(obj,key)
+            setattr(obj,key,new)
+            self.assertEqual(self.frame(),[],key)
+            setattr(obj,key,old)
+
+    def test_no_on_nonvideo_or_hidden_media(self):
+        m=self.cell.message
+        m.type=6
+        self.assertEqual(self.labels(),[])
+        m.type=3
+        self.cell.photo.visible=False
+        self.assertEqual(self.labels(),[])
+
+    def test_reused_cell_formats_current_message_and_delivery_doc(self):
+        self.assertEqual(self.labels(),["1:29 · 300 B"])
+        self.assertEqual(self.labels(),["1:29 · 300 B"])
+        self.assertEqual(Utils.sizes,[300])
+        self.cell.message=AppMessage(Document(900))
+        self.cell.documentAttach=Document(600,25)
+        self.assertEqual(self.labels(),["0:25 · 600 B"])
+        self.assertEqual(Utils.sizes,[300,600])
+
+    def test_resize_rechecks_geometry_and_visibility(self):
+        self.assertEqual(self.labels(),["1:29 · 300 B"])
+        self.cell.photo.size=(40,160)
+        self.assertEqual(self.labels(),[])
+        self.cell.photo.size=(200,160)
+        self.assertEqual(self.labels(visible=False),[])
+        self.assertEqual(self.labels(),["1:29 · 300 B"])
+        self.assertEqual(Utils.sizes,[300])
+
+    def test_native_paint_untouched_and_per_chat_theme_used(self):
+        provider_paint=Paint()
+        provider_paint.alpha=100
+        self.cell.resourcesProvider=Box(color=654,getPaint=lambda _:provider_paint)
+        self.cell.controlsAlpha=0.5
+        e=self.frame()
+        self.assertEqual(e[1][-1],50)
+        self.assertEqual(e[2][-2],654)
+        self.assertEqual(provider_paint.alpha,100)
+        self.assertEqual(Theme.chat_infoPaint.alpha,255)
+
+    def test_skips_pinching_and_selection(self):
+        for key in ("drawFromPinchToZoom","drawMediaCheckBox","isSmallImage"):
+            setattr(self.cell,key,True)
+            self.assertEqual(self.labels(),[],key)
+            setattr(self.cell,key,False)
+        self.cell.delegate=Box(getPinchToZoomHelper=lambda:Box(isInOverlayModeFor=lambda _:True))
+        self.assertEqual(self.labels(),[])
+
+    def test_canvas_restored_before_hook_auto_disables(self):
+        self.assertEqual(self.frame(error=True)[-1],("restore",2))
+        self.assertFalse(self.p.active)
+        self.assertIn("RuntimeError",self.p.logs[0])
+        self.assertNotIn("mock canvas",self.p.logs[0])
+        self.assertEqual(self.frame(),[])
+
+    def test_leaves_native_errors_untouched(self):
+        self.assertEqual(self.frame(native_error=True),[])
+        self.assertTrue(self.p.active)
+
+    def test_unload_unhooks_and_schedules_repaint(self):
+        self.frame()
+        with patch.dict(sys.modules, bridge_modules):
+            self.p.on_plugin_unload()
+        self.assertFalse(self.p.active)
+        self.assertIsNone(self.p.handle)
+        self.assertEqual(len(self.p.removed),1)
+        self.assertEqual(self.cell.invalidates,1)
+        self.assertEqual(len(self.p.labels),0)
+
+    def test_required_field_type_drift_fails_closed(self):
+        old=Cell.names["infoLayout"]
+        Cell.names["infoLayout"]="java.lang.String"
+        try:
+            plugin=cover.VideoCoverInfoPlugin()
+            plugin.on_plugin_load()
+            self.assertFalse(plugin.active)
+            self.assertEqual(plugin.status,"unsupported")
+            self.assertEqual(plugin.handles,[])
+        finally:
+            Cell.names["infoLayout"]=old
+
+    def test_invalid_canvas_positions_fail_closed(self):
+        self.cell.photo.size=(math.nan,160)
+        self.assertEqual(self.frame(),[])
+        self.assertTrue(self.p.active)
+
+    def test_combined_timer_layout_respects_rendered_width(self):
+        self.assertEqual(cover.choose_label("1:29","300 B",False,24,len6),("1:29",24))
+        self.assertIsNone(cover.choose_label("1:29","300 B",True,24,len6))
+
+def len6(text): return len(text)*6
+
+if __name__ == "__main__": main(verbosity=2)
+
