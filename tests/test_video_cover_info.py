@@ -26,7 +26,7 @@ for name, api in {
     "base_plugin": dict(BasePlugin=BasePlugin, MethodHook=object),
     "java": dict(jclass=None, jfloat=float, jint=int, jlong=int),
     "ui": {},
-    "ui.settings": dict(Divider=Box),
+    "ui.settings": dict(Divider=Box, Text=Box),
     "android_utils": dict(run_on_ui_thread=lambda f:f()),
 }.items():
     bridge_modules[name] = ModuleType(name)
@@ -94,11 +94,11 @@ class Image:
 class Cell(Thing):
     names = {
         "documentAttach": cover.TL+"Document", "documentAttachType":"int",
-        **dict.fromkeys(("drawPhotoImage","forceNotDrawTime","autoPlayingMedia","isSmallImage",
+        **dict.fromkeys(("drawPhotoImage","imageDrawn","forceNotDrawTime","autoPlayingMedia","isSmallImage",
                          "drawMediaCheckBox","drawVideoImageButton"),"boolean"),
         **dict.fromkeys(("buttonState","miniButtonState","animatingDrawVideoImageButton"),"int"),
         **dict.fromkeys(("animatingDrawVideoImageButtonProgress","animatingLoadingProgressProgress",
-                         "controlsAlpha"),"float"),
+                         "controlsAlpha","alphaInternal"),"float"),
         **dict.fromkeys(("infoLayout","docTitleLayout","loadingProgressLayout"),"android.text.StaticLayout"),
         "resourcesProvider": cover.THEME+"$ResourcesProvider",
         "DOCUMENT_ATTACH_TYPE_VIDEO": "int",
@@ -110,10 +110,10 @@ class Cell(Thing):
     @classmethod
     def getDeclaredMethods(cls):
         return [
-            Method("drawOverlays", ["android.graphics.Canvas"]),
+            Method("onDraw", ["android.graphics.Canvas"]),
             Method("drawOverlays", ["android.graphics.Canvas","boolean"]),
-            Method("drawOverlays", ["android.graphics.Canvas"], "int"),
-            Method("drawOverlays", ["android.graphics.Canvas"], "void", 8),
+            Method("onDraw", ["android.graphics.Canvas"], "int"),
+            Method("onDraw", ["android.graphics.Canvas"], "void", 8),
         ]
     def __init__(self):
         self.message = AppMessage(Document(900))
@@ -128,12 +128,18 @@ class Cell(Thing):
         self.documentAttach = Document(300)
         self.documentAttachType = 4
         self.drawPhotoImage = True
+        self.imageDrawn = True
         self.controlsAlpha = 1.0
+        self.alphaInternal = 1.0
+        self.transition = Box(animateBackgroundBoundsInner=False, messageEntering=False)
     def getMessageObject(self): return self.message
     def getPhotoImage(self): return self.photo
     def getCurrentPosition(self): return self.position
     def getDelegate(self): return self.delegate
     def getCheckBoxTranslation(self): return 0.0
+    def getTransitionParams(self): return self.transition
+    def getWidth(self): return 300
+    def getHeight(self): return 300
     def invalidate(self): self.invalidates += 1
     def isAttachedToWindow(self): return True
 
@@ -466,16 +472,16 @@ class TestCover(TestCase):
         self.load_without("documentAttach")
         self.assertFalse(self.p.active)
         self.assertIn("field/documentAttach",self.p.failure)
-        self.assertTrue(any("field/documentAttach" in row.text for row in self.p.create_settings()))
+        self.assertTrue(any("field/documentAttach" in row.text for row in self.p.live_diagnostics()))
 
     def test_no_unsafe_method_fallback(self):
         with patch.object(Cell,"getDeclaredMethods",return_value=[
-            Method("onDraw",["android.graphics.Canvas"]),
-            Method("drawOverlays",["android.graphics.Canvas","int"]),
+            Method("drawOverlays",["android.graphics.Canvas"]),
+            Method("onDraw",["android.graphics.Canvas","int"]),
         ]):
             self.load_without()
         self.assertFalse(self.p.active)
-        self.assertIn("method/drawOverlays(Canvas)",self.p.failure)
+        self.assertIn("method/onDraw(Canvas)",self.p.failure)
 
     def test_old_hook_param_without_extras_works(self):
         cnv = Canvas()
@@ -502,6 +508,41 @@ class TestCover(TestCase):
         self.assertIn("draw/theme and canvas", self.p.failure)
         self.assertIn("RuntimeError", self.p.failure)
         self.assertNotIn("mock canvas error", self.p.failure)
+
+    def test_one_framework_hook_does_not_rely_on_inner_overlay(self):
+        self.assertEqual(len(self.p.handles), 1)
+        self.assertEqual(cover.find_cell_draw(Cell).getName(), "onDraw")
+        self.assertEqual(self.labels(), ["1:29 · 300 B"])
+
+    def test_diagnostics_live_subpage_ignores_settings_cache(self):
+        settings_snapshot = self.p.create_settings()
+        read_diagnostics = settings_snapshot[1].create_sub_fragment
+        self.assertIn("no draw callback yet", read_diagnostics()[0].text)
+        self.cell.imageDrawn = False
+        self.assertEqual(self.labels(), [])
+        self.assertIn("no label added yet", read_diagnostics()[0].text)
+        self.assertIn("native-image-or-controls", read_diagnostics()[1].text)
+        self.cell.imageDrawn = True
+        self.assertEqual(self.labels(), ["1:29 · 300 B"])
+        self.assertIn("Supplemental label drawn", read_diagnostics()[0].text)
+
+    def test_native_frame_must_have_rendered_media(self):
+        for name, value in (("imageDrawn", False), ("alphaInternal", 0.5)):
+            with patch.object(self.cell, name, value):
+                self.assertEqual(self.frame(), [])
+        with patch.object(self.cell.transition, "animateBackgroundBoundsInner", True):
+            self.assertEqual(self.frame(), [])
+        with patch.object(self.cell.transition, "messageEntering", True):
+            self.assertEqual(self.frame(), [])
+        self.assertEqual(self.labels(), ["1:29 · 300 B"])
+
+    def test_deleted_archive_is_not_augmented(self):
+        self.cell.message.deleted = True
+        self.assertEqual(self.frame(), [])
+
+    def test_attached_geometry_remains_in_cell(self):
+        with patch.object(self.cell.photo, "getImageY", return_value=1000):
+            self.assertEqual(self.frame(), [])
 
     def test_combined_timer_layout_respects_rendered_width(self):
         self.assertEqual(cover.choose_label("1:29","300 B",False,24,len6),("1:29",24))

@@ -10,6 +10,8 @@ Saved Messages and a private test chat. Start with one plugin enabled.
 3. Scroll away and return, then disable the plugin. Check that reused cells never retain the prior clip's label and that disabled behavior matches the native UI.
 4. 窄相册格优先时长；未揭示剧透、阅后即焚和未解锁付费媒体不能被补显。云端检查未替代本组手机验证。
 
+5. If no label appears after scrolling a normal chat video into view, reopen plugin settings and tap **Live diagnostics / 查看实时诊断**. Record only the version and the reported stage, not chat details.
+
 ## Batch Download / 批量缓存
 
 1. Tap Batch Download for one fresh video. Expect immediate enqueue and one short
