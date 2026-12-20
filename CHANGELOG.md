@@ -5,6 +5,11 @@
 - Removed Stream Saver from the repository and subscription catalog. Uninstall any existing copy in AyuGram.
 - 已从仓库和订阅目录移除「全屏播放省流」。已安装的版本请在 AyuGram 中手动卸载。
 
+## Video Cover Info 0.1.4 — Android compatibility preview / 安卓兼容验证版
+
+- Match the native before/after drawing callbacks by Java invocation identity instead of Python thread-local state, which can disappear between JNI calls. Preserve native controls during animation and retain the existing media restrictions. Reproduced and verified with a native-thread host regression; device verification remains pending.
+- 用 Java 绘制调用身份配对前后回调，避免两次 JNI 进入 Python 时丢掉画面状态。继续避让原生动画和按钮，不改变媒体限制。原生线程回归已验证，Android 真机待复验。
+
 ## Video Cover Info 0.1.3 — Android compatibility preview / 安卓兼容验证版
 
 - Distinguish the centered native play/download control from the upper-left labels. Add only missing information in a free rectangle, without covering native progress or duplicating the total. The diagnostics page shows only local, aggregate drawing outcomes.

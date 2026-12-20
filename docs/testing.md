@@ -14,6 +14,11 @@ Saved Messages and a private test chat. Start with one plugin enabled.
 
 6. Try a clip with its download/play button centered and one with the small upper-left download button. Check cached videos, an active download showing a total, and an album tile showing only a percentage. Where geometry permits, absent values may appear to either side of a button or just under the native label; no icon, progress, timer, or total should be covered or duplicated.
 
+The host suite also creates one native C thread and invokes the Python before/after
+callbacks separately. This reproduced the old missing-label/no-outcome symptom,
+and now verifies a drawn label that still leaves the animated button unobstructed.
+It does not replace verification on AyuGram Android.
+
 ## Batch Download / 批量缓存
 
 1. Tap Batch Download for one fresh video. Expect immediate enqueue and one short

@@ -1,8 +1,13 @@
 """Host-only tests. Java bridge doubles are not an Android integration test."""
+import ctypes
 import importlib.machinery
 import importlib.util
 import math
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from threading import get_native_id
 from types import ModuleType, SimpleNamespace as Box
 from unittest import TestCase, main
 import sys
@@ -213,13 +218,15 @@ class Canvas:
         self.events.append(("text",label,x,y,p.color,p.alpha))
     def restoreToCount(self,count): self.events.append(("restore",count))
 
-class Param:
+class PlainParam(Thing):
     def __init__(self,cell,canvas=None,broken=False):
         self.thisObject = cell
         self.args = [canvas]
         self.meta = {}
         self.broken = broken
     def hasThrowable(self): return self.broken
+
+class Param(PlainParam):
     def setObjectExtra(self,k,v): self.meta[k]=v
     def getObjectExtra(self,k): return self.meta.get(k)
 
@@ -234,7 +241,7 @@ BRIDGE = {
     cover.MESSENGER+"LocaleController":Box(getInstance=lambda: Box(getCurrentLocale=lambda: "zh_CN")),
     cover.THEME:Theme, "android.text.TextPaint":Paint, "android.graphics.Paint":Paint,
     "java.lang.ref.WeakReference":lambda obj:Box(get=lambda:obj),
-    "java.lang.System":Box(identityHashCode=id),
+    "java.lang.System":Box(identityHashCode=lambda value: id(getattr(value, "java_object", value))),
     "java.lang.Boolean":Box(TRUE=object()),
 }
 cover.jclass = BRIDGE.__getitem__
@@ -552,24 +559,140 @@ class TestCover(TestCase):
 
     def test_old_hook_param_without_extras_works(self):
         cnv = Canvas()
-        minimal=Box(thisObject=self.cell,args=[cnv])
+        minimal=PlainParam(self.cell, cnv)
         self.p.handle.before_hooked_method(minimal)
         self.p.handle.after_hooked_method(minimal)
         self.assertTrue(self.p.badge_drawn)
         self.assertIn("1:29 · 300 B",[e[1] for e in cnv.events if e[0]=="text"])
 
+    def test_foreign_native_thread_delivers_both_callbacks_and_draws(self):
+        # Two independent Python entries on one foreign thread, like JNI.
+        if sys.platform != "linux" or shutil.which("cc") is None:
+            self.skipTest("requires a POSIX native thread and C compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = str(Path(tmp) / "draw_bridge.so")
+            subprocess.run(
+                ["cc", "-x", "c", "-shared", "-fPIC", "-pthread", "-o", lib, "-"],
+                input=b"""
+                #include <pthread.h>
+                typedef void (*Callback)(int);
+                static void *worker(void *arg) {
+                    Callback callback = *(Callback *) arg;
+                    callback(0);
+                    callback(1);
+                    return 0;
+                }
+                int draw(Callback callback) {
+                    pthread_t thread;
+                    int error = pthread_create(&thread, 0, worker, &callback);
+                    return error ? error : pthread_join(thread, 0);
+                }
+                """,
+                capture_output=True, check=True,
+            )
+            bridge = ctypes.CDLL(lib)
+            callback_type = ctypes.CFUNCTYPE(None, ctypes.c_int)
+            bridge.draw.argtypes = [callback_type]
+            bridge.draw.restype = ctypes.c_int
+            param = Param(self.cell, Canvas())
+            self.cell.animatingDrawVideoImageButton = 1
+            ids, errors = [], []
+
+            @callback_type
+            def draw(stage):
+                ids.append(get_native_id())
+                try:
+                    if stage == 0:
+                        self.p.handle.before_hooked_method(param)
+                        # Native draw has consumed the last frame reserving the corner.
+                        self.cell.animatingDrawVideoImageButton = 0
+                    else:
+                        self.p.handle.after_hooked_method(param)
+                except Exception as exc:
+                    errors.append(exc)
+
+            self.assertEqual(bridge.draw(draw), 0)
+            self.assertEqual(len(ids), 2)
+            self.assertEqual(ids[0], ids[1])
+            self.assertNotEqual(ids[0], get_native_id())
+            self.assertEqual(errors, [])
+            self.assertTrue(self.p.video_seen)
+            labels = [e[1] for e in param.args[0].events if e[0] == "text"]
+            rows = [row.text for row in self.p.live_diagnostics()]
+            self.assertEqual(labels, ["1:29 · 300 B"], rows)
+            rect = next(e[1] for e in param.args[0].events if e[0] == "rounded")
+            self.assertGreaterEqual(rect[0], 7 + 36)
+            self.assertIn("label-drawn: 1", rows)
+
+
     def test_nested_callbacks_do_not_clear_outer_animation_guard(self):
         self.cell.animatingDrawVideoImageButton=1
-        outer=Box(thisObject=self.cell,args=[Canvas()])
+        outer=PlainParam(self.cell, Canvas())
         self.p.handle.before_hooked_method(outer)
         self.cell.animatingDrawVideoImageButton=0
-        inner=Box(thisObject=self.cell,args=[Canvas()])
+        inner=PlainParam(self.cell, Canvas())
         self.p.handle.before_hooked_method(inner)
         self.p.handle.after_hooked_method(inner)
         self.p.handle.after_hooked_method(outer)
         self.assertTrue(inner.args[0].events)
         outer_rect = next(e[1] for e in outer.args[0].events if e[0] == 'rounded')
         self.assertGreaterEqual(outer_rect[0],7+36)
+
+    def test_separate_python_wrappers_match_one_java_invocation(self):
+        class Wrapper(PlainParam):
+            def __init__(self, java_object, cell, canvas):
+                super().__init__(cell, canvas)
+                self.java_object = java_object
+            def equals(self, other):
+                return self.java_object is other.java_object
+        java_object, canvas = object(), Canvas()
+        self.cell.animatingDrawVideoImageButton = 1
+        self.p.handle.before_hooked_method(Wrapper(java_object, self.cell, canvas))
+        self.cell.animatingDrawVideoImageButton = 0
+        self.p.handle.after_hooked_method(Wrapper(java_object, self.cell, canvas))
+        self.assertEqual(self.p.reasons, {"label-drawn": 1})
+        rect = next(e[1] for e in canvas.events if e[0] == "rounded")
+        self.assertGreaterEqual(rect[0], 7 + 36)
+        self.assertFalse(self.p.pending)
+
+    def test_unknown_start_coverage_is_reported_and_not_drawn(self):
+        self.cell.animatingDrawVideoImageButtonProgress = math.nan
+        self.assertEqual(self.labels(lambda: setattr(self.cell, "animatingDrawVideoImageButtonProgress", 0)), [])
+        self.assertEqual(self.p.reasons, {"unknown-native-layout": 1})
+        self.assertFalse(self.p.pending)
+        self.assertEqual(self.labels(), ["1:29 · 300 B"])
+
+    def test_missing_album_position_mask_does_not_block_standalone_video(self):
+        self.p.full_mask = None
+        self.cell.position = Box(flags=3)
+        self.assertEqual(self.labels(), [])
+        self.assertEqual(self.p.reasons, {"unknown-native-layout": 1})
+        self.cell.position = None
+        self.assertEqual(self.labels(), ["1:29 · 300 B"])
+
+    def test_other_after_callback_can_neither_draw_nor_take_pending_snapshot(self):
+        first, second = PlainParam(self.cell, Canvas()), PlainParam(self.cell, Canvas())
+        with patch.object(self.p.system, "identityHashCode", return_value=7):
+            self.p.handle.before_hooked_method(first)
+            self.p.handle.after_hooked_method(second)
+            self.assertEqual(self.p.reasons, {"unpaired-video-callback": 1})
+            self.assertFalse(second.args[0].events)
+            self.assertEqual(len(self.p.pending), 1)
+            self.p.handle.after_hooked_method(first)
+            self.assertTrue(first.args[0].events)
+            self.assertFalse(self.p.pending)
+
+    def test_pending_is_bounded_and_cleared_on_unload(self):
+        frames = [PlainParam(self.cell, Canvas()) for _ in range(cover.FRAME_LIMIT + 2)]
+        for param in frames:
+            self.p.handle.before_hooked_method(param)
+        self.assertEqual(len(self.p.pending), cover.FRAME_LIMIT)
+        handle = self.p.handle
+        self.p.on_plugin_unload()
+        self.assertFalse(self.p.pending)
+        handle.after_hooked_method(frames[-1])
+        self.assertFalse(frames[-1].args[0].events)
+
 
     def test_runtime_diagnostic_reports_stage_not_exception_content(self):
         self.frame(error=True)

@@ -1,7 +1,6 @@
 """Augment ordinary AyuGram Full video covers without changing media state."""
 from collections import Counter, OrderedDict
 from math import ceil, isfinite
-from threading import local
 from typing import NamedTuple
 
 from base_plugin import BasePlugin, MethodHook
@@ -12,7 +11,7 @@ __id__ = "ayu_video_cover_info"
 __name__ = "视频封面信息 · Video Cover Info"
 __description__ = "补显聊天视频的时长和封面下载大小。 / Fill in missing video duration and cover download size."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 __category__ = ["media", "chats"]
 
 CELL = "org.telegram.ui.Cells.ChatMessageCell"
@@ -20,6 +19,7 @@ THEME = "org.telegram.ui.ActionBar.Theme"
 MESSENGER = "org.telegram.messenger."
 TL = "org.telegram.tgnet.TLRPC$"
 CACHE_LIMIT = 96
+FRAME_LIMIT = 32
 
 
 def restricted_extension(value, collection):
@@ -159,44 +159,68 @@ def find_cell_draw(owner):
 class CoverHook(MethodHook):
     def __init__(self, plugin):
         self.plugin = plugin
-        self.frames = local()
 
     def before_hooked_method(self, param):
         plugin = self.plugin
         if not plugin.active:
             return
-        # Scope the animation check to this invocation without older runtimes'
-        # optional MethodHookParam object-extras bridge. Native drawing can nest.
-        stack = getattr(self.frames, "stack", None)
-        if stack is None:
-            stack = self.frames.stack = []
-        stack.append(None)  # Non-video cells never need an after-draw callback.
         plugin.phase = "callback/before"
         plugin.draw_seen = True
         try:
             cell = param.thisObject
             message = cell.getMessageObject()
-            if message is not None and message.type == plugin.video_type:
-                plugin.video_seen = True
-                stack[-1] = plugin.coverage(cell)
+            if message is None or message.type != plugin.video_type:
+                return
+            plugin.video_seen = True
+            # Xposed uses one Java MethodHookParam per invocation. Chaquopy
+            # enters Python separately before/after on a Java-created thread;
+            # Python threading.local can be cleared between those entries.
+            # Java identity is stable even if Chaquopy rebuilds its wrapper.
+            key = int(plugin.system.identityHashCode(param))
+            entry = (plugin.weak_reference(param), plugin.coverage(cell))
+            if not plugin.active:
+                return
+            plugin.pending[key] = entry
+            plugin.pending.move_to_end(key)
+            if len(plugin.pending) > FRAME_LIMIT:
+                plugin.pending.popitem(last=False)
         except Exception as exc:
             plugin.on_error(exc)
 
     def after_hooked_method(self, param):
         plugin = self.plugin
-        stack = getattr(self.frames, "stack", None)
-        if not stack:
-            return
-        before = stack.pop()
-        if before is None or not plugin.active:
+        if not plugin.active:
             return
         try:
             plugin.phase = "callback/after"
+            cell = param.thisObject
+            message = cell.getMessageObject()
+            key = int(plugin.system.identityHashCode(param)) if plugin.pending else None
+            entry = plugin.pending.get(key)
+            matched = False
+            if entry is not None:
+                previous = entry[0].get()
+                # A rare identity hash collision must not consume another
+                # invocation's snapshot or cause a label to cover native UI.
+                if previous is not None and param.equals(previous):
+                    plugin.pending.pop(key, None)
+                    matched = True
+            if not plugin.active or message is None or message.type != plugin.video_type:
+                return
+            plugin.video_seen = True
+            if not matched:
+                plugin.note("unpaired-video-callback")
+                return
             has_error = getattr(param, "hasThrowable", None)
             get_error = getattr(param, "getThrowable", None) if has_error is None else None
             if (has_error is not None and has_error()) or (get_error is not None and get_error() is not None):
+                plugin.note("native-draw-error")
                 return
-            plugin.draw(param.thisObject, param.args[0], before)
+            before = entry[1]
+            if before is None:
+                plugin.note("unknown-native-layout")
+                return
+            plugin.draw(cell, param.args[0], before)
         except Exception as exc:
             plugin.on_error(exc)
 
@@ -208,6 +232,7 @@ class VideoCoverInfoPlugin(BasePlugin):
         self.handle = None
         self.fields = {}
         self.labels = OrderedDict()
+        self.pending = OrderedDict()
         self.status = "idle"
         self.phase = "idle"
         self.failure = None
@@ -326,6 +351,7 @@ class VideoCoverInfoPlugin(BasePlugin):
         # Only fixed API names, stages and exception type, never exception text.
         self.active = False
         self.status = "unsupported"
+        self.pending.clear()
         if self.failure is None:
             self.failure = self.phase + " · " + type(error).__name__
             try:
@@ -381,6 +407,7 @@ class VideoCoverInfoPlugin(BasePlugin):
     def on_plugin_unload(self):
         self.active = False
         handle, self.handle = self.handle, None
+        self.pending.clear()
         refs = [entry[0] for entry in tuple(self.labels.values())]
         self.labels.clear()
         try:
@@ -518,6 +545,7 @@ class VideoCoverInfoPlugin(BasePlugin):
             self.note("native-image-or-selection")
             return
         if "drawMediaCheckBox" not in fields and cell.getCheckBoxTranslation() != 0:
+            self.note("native-image-or-selection")
             return
         self.phase = "draw/zoom and image"
         self.skipped_at = "image-or-transition"
