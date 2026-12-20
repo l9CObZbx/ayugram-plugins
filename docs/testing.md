@@ -12,6 +12,8 @@ Saved Messages and a private test chat. Start with one plugin enabled.
 
 5. If no label appears after scrolling a normal chat video into view, reopen plugin settings and tap **Live diagnostics / 查看实时诊断**. Record only the version and the reported stage, not chat details.
 
+6. Try a clip with its download/play button centered and one with the small upper-left download button. Check cached videos, an active download showing a total, and an album tile showing only a percentage. Where geometry permits, absent values may appear to either side of a button or just under the native label; no icon, progress, timer, or total should be covered or duplicated.
+
 ## Batch Download / 批量缓存
 
 1. Tap Batch Download for one fresh video. Expect immediate enqueue and one short

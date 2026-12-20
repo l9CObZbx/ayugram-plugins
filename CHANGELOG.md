@@ -5,6 +5,11 @@
 - Removed Stream Saver from the repository and subscription catalog. Uninstall any existing copy in AyuGram.
 - 已从仓库和订阅目录移除「全屏播放省流」。已安装的版本请在 AyuGram 中手动卸载。
 
+## Video Cover Info 0.1.3 — Android compatibility preview / 安卓兼容验证版
+
+- Distinguish the centered native play/download control from the upper-left labels. Add only missing information in a free rectangle, without covering native progress or duplicating the total. The diagnostics page shows only local, aggregate drawing outcomes.
+- 区分封面中央按钮和左上信息栏，有空位才补缺失的标签。保留原生进度和总量；诊断仅显示本地分类计数。20261104 Full 待真机复验。
+
 ## Video Cover Info 0.1.2 — Android compatibility preview / 安卓兼容验证版
 
 - Observe the framework's chat-cell drawing callback rather than the optional inner overlay pass. Draw only where the native cell rendered its cover. Open **Live diagnostics** for current state; the normal settings list is cached by the client.

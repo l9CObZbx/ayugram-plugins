@@ -1,7 +1,8 @@
 """Augment ordinary AyuGram Full video covers without changing media state."""
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from math import ceil, isfinite
 from threading import local
+from typing import NamedTuple
 
 from base_plugin import BasePlugin, MethodHook
 from java import jclass, jfloat, jint, jlong
@@ -11,7 +12,7 @@ __id__ = "ayu_video_cover_info"
 __name__ = "视频封面信息 · Video Cover Info"
 __description__ = "补显聊天视频的时长和封面下载大小。 / Fill in missing video duration and cover download size."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 __category__ = ["media", "chats"]
 
 CELL = "org.telegram.ui.Cells.ChatMessageCell"
@@ -54,16 +55,84 @@ def choose_label(duration, size, has_timer, budget, measure):
     return None
 
 
-def native_timer_visible(full_width, info_layout, force_hide_time, auto_playing, size_layout):
-    # Narrow album tiles render transfer progress rather than infoLayout.
-    return (full_width and info_layout and
-            (not force_hide_time or auto_playing or size_layout))
+class NativeCoverage(NamedTuple):
+    duration: bool = False
+    size: bool = False
+    bottom_dp: float = 0.0
+    corner: bool = False
+    center: bool = False
 
 
-def native_controls_busy(button, mini, progress, video_button, size_animation, size_alpha, full_width=True):
-    # Also skip the last animation frame, based on the pre-draw snapshot.
-    return (button == 1 or mini == 1 or progress > 0 or video_button or
-            size_animation != 0 or (full_width and size_alpha > 0))
+def native_coverage(full, grouped, info, title, progress_layout, progress_total,
+                    force_hide, auto, button, mini, progress_alpha,
+                    video_button, size_animation, size_alpha):
+    """Which parts of the native badge can be drawn in this frame?
+
+    In the shipped source references, the center button and top-left badge
+    are independent. A nonzero size alpha alone is not a rendered badge.
+    """
+    loading = button == 1 or mini == 1 or progress_alpha > 0
+    corner = video_button or size_animation != 0
+    center = button in (0, 1, 2, 3) or mini in (0, 1)
+    if button not in (-1, 0, 1, 2, 3) or not (info or progress_layout) or not (
+        not force_hide or auto or video_button or progress_alpha > 0 or
+        (full and title) or (grouped and progress_layout and
+                             (button == 1 or (button == 3 and mini == 1)))
+    ):
+        return NativeCoverage(corner=corner, center=center)
+
+    size_slot = full and title and size_alpha > 0
+    loading_mode = loading if full else True
+    # Reserve the native progress row as it fades in/out, even if alpha is
+    # still zero on the first frame. This keeps our badge out of that transition.
+    progress = loading_mode and progress_layout and loading
+    duration = full and info and (not loading_mode or size_slot)
+    size = (progress and progress_total) or (size_slot and not progress)
+    occupied = bool(duration or progress or size_slot)
+    bottom = (20.5 + (15.5 * size_alpha if size_slot else 0.0)) if occupied else 0.0
+    return NativeCoverage(duration, size, bottom, corner, center)
+
+
+def merge_coverage(before, after):
+    return NativeCoverage(before.duration or after.duration, before.size or after.size,
+                          max(before.bottom_dp, after.bottom_dp),
+                          before.corner or after.corner, before.center or after.center)
+
+
+def badge_position(duration, size, native, width, height, scale, padding, line_height,
+                   measure, corner_rect=None, center_rect=None):
+    """Lay out the missing text in a free rectangle near the upper-left."""
+    if native.duration:
+        duration = ""
+    if native.size:
+        size = ""
+    if not (duration or size):
+        return None
+    top = max(4, native.bottom_dp + 1.5) * scale
+    starts = [(4 * scale, top)]
+    if corner_rect is not None:
+        starts.append((max(4 * scale, corner_rect[2] + 2 * scale), top))
+        starts.append((4 * scale, max(top, corner_rect[3] + 2 * scale)))
+    best = None
+    best_rank = 0
+    for left, upper in starts:
+        if upper + line_height > height * 0.48:
+            continue
+        right_limit = width - 18 * scale  # Keep the upper-right menu clear.
+        for rect in (corner_rect, center_rect):
+            if rect is None:
+                continue
+            x1, y1, x2, y2 = rect
+            if upper < y2 and upper + line_height > y1 and x2 > left:
+                right_limit = min(right_limit, x1 - 2 * scale)
+        choice = choose_label(duration, size, False, right_limit - left - 2 * padding, measure)
+        if choice is None:
+            continue
+        label, measured = choice
+        rank = 3 if label == duration + " · " + size else 2 if label == duration else 1
+        if rank > best_rank:
+            best_rank, best = rank, (label, ceil(measured), left, upper)
+    return best
 
 
 def find_field(owner, name, expected):
@@ -101,7 +170,7 @@ class CoverHook(MethodHook):
         stack = getattr(self.frames, "stack", None)
         if stack is None:
             stack = self.frames.stack = []
-        stack.append(True)  # Non-video cells never need an after-draw callback.
+        stack.append(None)  # Non-video cells never need an after-draw callback.
         plugin.phase = "callback/before"
         plugin.draw_seen = True
         try:
@@ -109,9 +178,7 @@ class CoverHook(MethodHook):
             message = cell.getMessageObject()
             if message is not None and message.type == plugin.video_type:
                 plugin.video_seen = True
-                stack[-1] = plugin.busy(cell)
-                if stack[-1]:
-                    plugin.skipped_at = 'native-controls'
+                stack[-1] = plugin.coverage(cell)
         except Exception as exc:
             plugin.on_error(exc)
 
@@ -120,8 +187,8 @@ class CoverHook(MethodHook):
         stack = getattr(self.frames, "stack", None)
         if not stack:
             return
-        blocked = stack.pop()
-        if blocked or not plugin.active:
+        before = stack.pop()
+        if before is None or not plugin.active:
             return
         try:
             plugin.phase = "callback/after"
@@ -129,7 +196,7 @@ class CoverHook(MethodHook):
             get_error = getattr(param, "getThrowable", None) if has_error is None else None
             if (has_error is not None and has_error()) or (get_error is not None and get_error() is not None):
                 return
-            plugin.draw(param.thisObject, param.args[0])
+            plugin.draw(param.thisObject, param.args[0], before)
         except Exception as exc:
             plugin.on_error(exc)
 
@@ -147,6 +214,7 @@ class VideoCoverInfoPlugin(BasePlugin):
         self.draw_seen = False
         self.video_seen = False
         self.skipped_at = None
+        self.reasons = Counter()
         self.badge_drawn = False
         self.optional_missing = []
 
@@ -158,6 +226,7 @@ class VideoCoverInfoPlugin(BasePlugin):
         self.draw_seen = False
         self.video_seen = False
         self.skipped_at = None
+        self.reasons = Counter()
         self.badge_drawn = False
         self.optional_missing = []
         self.fields = {}
@@ -193,6 +262,8 @@ class VideoCoverInfoPlugin(BasePlugin):
                 ("animatingDrawVideoImageButton", "int"),
                 ("animatingLoadingProgressProgress", "float"),
                 ("loadingProgressLayout", layout_types),
+                ("radialProgress", "org.telegram.ui.Components.RadialProgress2"),
+                ("videoRadialProgress", "org.telegram.ui.Components.RadialProgress2"),
                 ("controlsAlpha", "float"),
                 ("alphaInternal", "float"),
                 ("docTitleLayout", layout_types),
@@ -295,8 +366,12 @@ class VideoCoverInfoPlugin(BasePlugin):
             else:
                 stage = "钩子已注册，尚未收到绘制回调。" if zh else "Hook installed, no draw callback yet."
             rows.append(Divider(text=stage))
-            if self.video_seen and not self.badge_drawn and self.skipped_at:
+            if self.video_seen and self.skipped_at:
                 rows.append(Divider(text="最近跳过：" + self.skipped_at if zh else "Latest skip: " + self.skipped_at))
+        if self.reasons:
+            rows.append(Divider(text="本地帧统计" if zh else "Local frame counts"))
+            for reason, count in self.reasons.most_common(4):
+                rows.append(Divider(text=f"{reason}: {count}"))
         if self.optional_missing:
             prefix = "可选项不可用：" if zh else "Optional API absent: "
             for i in range(0, len(self.optional_missing), 3):
@@ -327,34 +402,65 @@ class VideoCoverInfoPlugin(BasePlugin):
             except Exception:
                 pass
 
-    def is_full_width(self, cell):
-        position = cell.getCurrentPosition()
-        if position is None:
-            return True
-        if self.full_mask is None:
-            return None
-        return (int(position.flags) & self.full_mask) == self.full_mask
-
     def read(self, cell, name, kind="get", default=None):
         field = self.fields.get(name)
         return getattr(field, kind)(cell) if field is not None else default
 
-    def busy(self, cell):
-        self.phase = "draw/native controls"
+    def note(self, reason):
+        self.skipped_at = reason
+        if self.reasons[reason] < 9999:
+            self.reasons[reason] += 1
+
+    def coverage(self, cell):
+        self.phase = "draw/native layout"
         fields = self.fields
-        load = fields.get("animatingLoadingProgressProgress")
-        if load is not None:
-            progress = load.getFloat(cell)
+        position = cell.getCurrentPosition()
+        if position is None:
+            full = True
+        elif self.full_mask is None:
+            return None
         else:
-            progress = self.read(cell, "loadingProgressLayout") is not None
-        full_width = self.is_full_width(cell)
-        return native_controls_busy(
+            full = (int(position.flags) & self.full_mask) == self.full_mask
+        loaded = self.read(cell, "loadingProgressLayout")
+        alpha = self.read(cell, "animatingLoadingProgressProgress", "getFloat", 1.0 if loaded is not None else 0.0)
+        # Percent-only progress is common in album tiles. If this app version
+        # does not expose the layout, reserve space and assume it carries size.
+        if "loadingProgressLayout" in fields:
+            progress_layout = loaded is not None
+            try:
+                progress_total = progress_layout and "/" in str(loaded.getText())
+            except Exception:
+                progress_total = progress_layout
+        else:
+            progress_layout = alpha > 0
+            progress_total = progress_layout
+        size_alpha = float(fields["animatingDrawVideoImageButtonProgress"].getFloat(cell))
+        if not isfinite(size_alpha) or not isfinite(alpha):
+            return None
+        return native_coverage(
+            full, position is not None, fields["infoLayout"].get(cell) is not None,
+            self.read(cell, "docTitleLayout", default=True) is not None,
+            progress_layout, progress_total,
+            self.read(cell, "forceNotDrawTime", "getBoolean", False),
+            self.read(cell, "autoPlayingMedia", "getBoolean", True),
             fields["buttonState"].getInt(cell), fields["miniButtonState"].getInt(cell),
-            progress, fields["drawVideoImageButton"].getBoolean(cell),
+            max(0.0, min(1.0, alpha)), fields["drawVideoImageButton"].getBoolean(cell),
             self.read(cell, "animatingDrawVideoImageButton", "getInt", 0),
-            fields["animatingDrawVideoImageButtonProgress"].getFloat(cell),
-            full_width is not False or "animatingDrawVideoImageButton" not in fields,
+            max(0.0, min(1.0, size_alpha)),
         )
+
+    def button_rect(self, cell, name, x, y, fallback, padding):
+        control = self.read(cell, name)
+        if control is not None:
+            try:
+                r = control.getProgressRect()
+                rect = (float(r.left) - x, float(r.top) - y, float(r.right) - x, float(r.bottom) - y)
+                if all(isfinite(v) for v in rect) and rect[0] < rect[2] and rect[1] < rect[3]:
+                    return rect[0] - padding, rect[1] - padding, rect[2] + padding, rect[3] + padding
+            except Exception:
+                # Both reference layouts put these buttons at the same anchors.
+                pass
+        return fallback
 
     def document_allowed(self, message, document):
         raw = message.messageOwner
@@ -399,17 +505,17 @@ class VideoCoverInfoPlugin(BasePlugin):
             self.labels.popitem(last=False)
         return duration, formatted
 
-    def draw(self, cell, canvas):
+    def draw(self, cell, canvas, before):
         self.phase = "draw/message and layout"
         message = cell.getMessageObject()
         if message is None or message.type != self.video_type:
             return
         fields = self.fields
-        self.skipped_at = "native-image-or-controls"
         if (not fields["imageDrawn"].getBoolean(cell) or
                 not self.read(cell, "drawPhotoImage", "getBoolean", True) or
                 self.read(cell, "isSmallImage", "getBoolean", False) or
-                self.read(cell, "drawMediaCheckBox", "getBoolean", False) or self.busy(cell)):
+                self.read(cell, "drawMediaCheckBox", "getBoolean", False)):
+            self.note("native-image-or-selection")
             return
         if "drawMediaCheckBox" not in fields and cell.getCheckBoxTranslation() != 0:
             return
@@ -443,9 +549,6 @@ class VideoCoverInfoPlugin(BasePlugin):
             return
         if x >= cell.getWidth() or y >= cell.getHeight():
             return
-        full_width = self.is_full_width(cell)
-        if full_width is None:
-            return
         self.phase = "draw/document and access"
         self.skipped_at = "document-or-access"
         doc = fields["documentAttach"].get(cell)
@@ -457,23 +560,25 @@ class VideoCoverInfoPlugin(BasePlugin):
         elif not self.message_class.isVideoDocument(doc):
             return
 
-        self.phase = "draw/native timer layout"
-        timer = native_timer_visible(
-            full_width, fields["infoLayout"].get(cell) is not None,
-            self.read(cell, "forceNotDrawTime", "getBoolean", False),
-            self.read(cell, "autoPlayingMedia", "getBoolean", True),
-            self.read(cell, "docTitleLayout", default=True) is not None,
-        )
+        self.phase = "draw/native badge occupancy"
+        after = self.coverage(cell)
+        if after is None:
+            self.note("unknown-native-layout")
+            return
+        native = merge_coverage(before, after)
+        if native.duration and native.size:
+            self.note("native-duration-and-size")
+            return
+
         self.phase = "draw/format duration and size"
-        self.skipped_at = "native-timer-or-missing-metadata"
         duration, size = self.label_text(cell, message, doc)
-        if (timer and not size) or not (duration or size):
+        if not ((duration and not native.duration) or (size and not native.size)):
+            self.note("native-label-or-unknown-metadata")
             return
         self.phase = "draw/theme and canvas"
-        self.skipped_at = "space-or-theme"
-        self.draw_label(canvas, cell, image, x, y, width, height, alpha, duration, size, timer)
+        self.draw_label(canvas, cell, image, x, y, width, height, alpha, duration, size, native)
 
-    def draw_label(self, canvas, cell, image, x, y, width, height, alpha, duration, size, timer):
+    def draw_label(self, canvas, cell, image, x, y, width, height, alpha, duration, size, native):
         scale = float(self.utils.density)
         if not isfinite(scale) or scale <= 0:
             return
@@ -498,20 +603,27 @@ class VideoCoverInfoPlugin(BasePlugin):
         bg.setAlpha(round(native_bg.getAlpha() * alpha))
         radius = image.getRoundRadius()
         native_radius = max(float(radius[0]), float(radius[1])) if radius is not None else 0
-        margin, padding = 4 * scale, (6 if native_radius >= 7 * scale else 4) * scale
-        top = (22 if timer else 4) * scale
+        padding = (6 if native_radius >= 7 * scale else 4) * scale
         ascent, descent = float(paint.ascent()), float(paint.descent())
         line_height = max(16.5 * scale, ceil(descent - ascent + scale))
-        # Reserve the right edge for native controls and stay above central controls.
-        if top + line_height > height * 0.46:
-            return
-        budget = width - margin - padding * 2 - 18 * scale
-        choice = choose_label(duration, size, timer, budget, paint.measureText)
+        corner_rect = center_rect = None
+        if native.corner:
+            corner_rect = self.button_rect(cell, "videoRadialProgress", x, y,
+                                           (4 * scale, 4 * scale, 36 * scale, 36 * scale),
+                                           4 * scale)
+        if native.center:
+            cx, cy, radius = width / 2, height / 2, 30 * scale
+            center_rect = self.button_rect(cell, "radialProgress", x, y,
+                                           (cx - radius, cy - radius, cx + radius, cy + radius),
+                                           6 * scale)
+        choice = badge_position(duration, size, native, width, height, scale, padding, line_height,
+                                paint.measureText, corner_rect, center_rect)
         if choice is None:
+            self.note("no-space-beside-native-controls")
             return
-        label, measured = choice
-        left, upper = x + margin, y + top
-        right, lower = left + ceil(measured) + 2 * padding, upper + line_height
+        label, measured, local_x, local_y = choice
+        left, upper = x + local_x, y + local_y
+        right, lower = left + measured + 2 * padding, upper + line_height
         coords = (left, upper, right, lower)
         corner = jfloat(max(0, min(8 * scale, native_radius, line_height * 0.5)))
         baseline = upper + (line_height - ascent - descent) * 0.5
@@ -521,6 +633,7 @@ class VideoCoverInfoPlugin(BasePlugin):
                 canvas.drawRoundRect(*(jfloat(v) for v in coords), corner, corner, bg)
                 canvas.drawText(label, jfloat(left + padding), jfloat(baseline), paint)
                 self.badge_drawn = True
+                self.note('label-drawn')
                 self.skipped_at = None
         finally:
             canvas.restoreToCount(save)

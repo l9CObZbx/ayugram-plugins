@@ -129,6 +129,7 @@ class Cell(Thing):
         self.documentAttachType = 4
         self.drawPhotoImage = True
         self.imageDrawn = True
+        self.buttonState = self.miniButtonState = -1
         self.controlsAlpha = 1.0
         self.alphaInternal = 1.0
         self.transition = Box(animateBackgroundBoundsInner=False, messageEntering=False)
@@ -279,17 +280,82 @@ class TestCover(TestCase):
         self.assertEqual(self.labels(),[])
         self.assertEqual(Utils.sizes,[])
 
-    def test_does_not_overlay_last_transition_frame(self):
+    def test_last_transition_frame_reserves_old_corner_without_hiding_label(self):
         self.cell.animatingDrawVideoImageButton=1
-        self.assertEqual(self.labels(lambda:setattr(self.cell,"animatingDrawVideoImageButton",0)),[])
+        e=self.frame(lambda:setattr(self.cell,"animatingDrawVideoImageButton",0))
+        self.assertEqual(e[2][1], "1:29 · 300 B")
+        self.assertGreaterEqual(e[1][1][0],7+36)
         self.assertEqual(self.labels(),["1:29 · 300 B"])
 
-    def test_native_progress_stays_in_control(self):
-        for k,v in (("buttonState",1),("miniButtonState",1),("animatingLoadingProgressProgress",0.1),
-                    ("drawVideoImageButton",True)):
-            setattr(self.cell,k,v)
-            self.assertEqual(self.labels(),[],k)
-            setattr(self.cell,k,0)
+    def test_static_size_alpha_with_no_native_layout_is_not_a_badge(self):
+        self.cell.animatingDrawVideoImageButtonProgress=1.0
+        self.cell.buttonState=0
+        self.assertEqual(self.labels(),["1:29 · 300 B"])
+
+    def test_native_timer_with_nonzero_alpha_but_no_size_layout_only_gets_size(self):
+        self.cell.infoLayout=object()
+        self.cell.animatingDrawVideoImageButtonProgress=1.0
+        self.cell.buttonState=0
+        self.assertEqual(self.labels(),["300 B"])
+
+    def test_size_layout_alone_without_native_render_gate_does_not_block(self):
+        self.cell.docTitleLayout=object()
+        self.cell.animatingDrawVideoImageButtonProgress=1.0
+        self.cell.buttonState=0
+        self.assertEqual(self.labels(),["1:29 · 300 B"])
+
+    def test_center_button_does_not_block_left_corner(self):
+        self.cell.buttonState=1
+        self.cell.miniButtonState=1
+        e=self.frame()
+        self.assertEqual(e[2][1], "1:29 · 300 B")
+        self.assertEqual(e[1][1][:2],(11,20))
+
+    def test_explicit_corner_button_uses_adjacent_room(self):
+        self.cell.drawVideoImageButton=True
+        e=self.frame()
+        self.assertEqual(e[2][1], "1:29 · 300 B")
+        self.assertGreaterEqual(e[1][1][0],7+36)
+
+    def test_corner_button_rectangle_is_read_not_guessed_when_available(self):
+        self.p.fields["videoRadialProgress"]=Field("videoRadialProgress","org.telegram.ui.Components.RadialProgress2")
+        self.cell.drawVideoImageButton=True
+        self.cell.videoRadialProgress=Box(getProgressRect=lambda:Box(left=15,top=24,right=57,bottom=49))
+        e=self.frame()
+        self.assertEqual(e[2][1], "1:29 · 300 B")
+        self.assertGreaterEqual(e[1][1][0],57+6)
+
+    def test_absolute_native_progress_total_never_duplicated(self):
+        self.cell.buttonState=1
+        self.cell.loadingProgressLayout=Box(getText=lambda:"123 B / 300 B")
+        self.cell.animatingLoadingProgressProgress=1.0
+        e=self.frame()
+        self.assertEqual(e[2][1],"1:29")
+        self.assertGreaterEqual(e[1][1][1],38)
+
+    def test_native_percentage_is_not_the_file_size(self):
+        self.cell.buttonState=1
+        self.cell.loadingProgressLayout=Box(getText=lambda:"25%")
+        self.cell.animatingLoadingProgressProgress=1.0
+        e=self.frame()
+        self.assertEqual(e[2][1],"1:29 · 300 B")
+        self.assertGreaterEqual(e[1][1][1],38)
+
+    def test_native_time_plus_progress_total_does_not_get_duplicate_badge(self):
+        self.inject_timer()
+        self.cell.buttonState=1
+        self.cell.drawVideoImageButton=True
+        self.cell.animatingDrawVideoImageButtonProgress=1.0
+        self.cell.animatingLoadingProgressProgress=1.0
+        self.cell.loadingProgressLayout=Box(getText=lambda:"123 B / 300 B")
+        self.assertEqual(self.frame(),[])
+        self.assertGreater(self.p.reasons["native-duration-and-size"],0)
+
+    def test_small_tile_avoids_real_center_obstruction(self):
+        self.cell.photo.size=(67,77)
+        self.cell.buttonState=1
+        self.assertEqual(self.frame(),[])
+        self.assertEqual(self.p.skipped_at,"no-space-beside-native-controls")
 
     def test_album_space_can_fall_back_to_duration(self):
         self.inject_timer()
@@ -459,8 +525,9 @@ class TestCover(TestCase):
         self.load_without("animatingLoadingProgressProgress")
         self.assertTrue(self.p.active,self.p.logs)
         self.assertEqual(self.labels(),["1:29 · 300 B"])
-        self.cell.loadingProgressLayout=object()
-        self.assertEqual(self.labels(),[])
+        self.cell.buttonState=1
+        self.cell.loadingProgressLayout=Box(getText=lambda:"123 B / 300 B")
+        self.assertEqual(self.labels(),["1:29"])
 
     def test_unfamiliar_loading_state_still_fails_closed(self):
         self.load_without("animatingLoadingProgressProgress","loadingProgressLayout")
@@ -501,7 +568,8 @@ class TestCover(TestCase):
         self.p.handle.after_hooked_method(inner)
         self.p.handle.after_hooked_method(outer)
         self.assertTrue(inner.args[0].events)
-        self.assertEqual(outer.args[0].events, [])
+        outer_rect = next(e[1] for e in outer.args[0].events if e[0] == 'rounded')
+        self.assertGreaterEqual(outer_rect[0],7+36)
 
     def test_runtime_diagnostic_reports_stage_not_exception_content(self):
         self.frame(error=True)
@@ -521,7 +589,7 @@ class TestCover(TestCase):
         self.cell.imageDrawn = False
         self.assertEqual(self.labels(), [])
         self.assertIn("no label added yet", read_diagnostics()[0].text)
-        self.assertIn("native-image-or-controls", read_diagnostics()[1].text)
+        self.assertIn("native-image-or-selection", read_diagnostics()[1].text)
         self.cell.imageDrawn = True
         self.assertEqual(self.labels(), ["1:29 · 300 B"])
         self.assertIn("Supplemental label drawn", read_diagnostics()[0].text)
