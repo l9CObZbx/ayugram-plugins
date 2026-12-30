@@ -7,7 +7,7 @@ API key, telemetry, or third-party Python requirements.
 
 | Plugin | What it does |
 | --- | --- |
-| [Forward Guard](plugins/ayu_forward_guard.plugin) | Hide protected forwards and block the entire selection if any item is protected. Local saves are unchanged. |
+| [Forward Guard](plugins/ayu_forward_guard.plugin) | Dim protected forward actions and block the entire selection if any item is protected. Local saves are unchanged. |
 | [Batch Download](plugins/batch_download.plugin) | Queue selected media with optional Wi-Fi and unmetered network checks. |
 | [Media Organizer](plugins/media_organizer.plugin) | Arrange albums and confirm the destination. Switch to icons or larger tiles. |
 | [Cache First](plugins/ayu_cache_first_playback.plugin) | Prefer complete cached videos and optionally restrict chat autoplay to local files. [Details](docs/cache-first-playback.md) |

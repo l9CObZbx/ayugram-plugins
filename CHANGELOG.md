@@ -2,6 +2,9 @@
 
 ## Unreleased / 未发布
 
+- Forward Guard 0.1.2 dims protected popup actions in place and uses native selection toolbar state.
+- 禁用受限转发 0.1.2 保留弹出菜单中转发项的位置并置灰，多选栏使用原生禁用样式。
+
 - Forward Guard 0.1.1 checks both popup paths and blocks the single-message recipient picker. Android verification pending.
 - 禁用受限转发 0.1.1 同时检查两种弹出菜单，补拦截单条消息的转发对象选择页。待真机复测。
 

@@ -41,8 +41,7 @@ class ForwardTests(unittest.TestCase):
         self.guard = mod["ForwardGuard"]()
         self.guard.ids = {}
         self.guard.field = getattr
-        self.guard.hidden = []
-        self.chat = Obj(OPTION_FORWARD=2, OPTION_SAVE_MESSAGE=200, selectedObjectGroup=None,
+        self.chat = Obj(scrimPopupWindow=None, OPTION_FORWARD=2, OPTION_SAVE_MESSAGE=200, selectedObjectGroup=None,
                         selectedObject=msg(), selectedMessagesIds=[Column(), Column()])
         self.results = []
 
@@ -59,12 +58,11 @@ class ForwardTests(unittest.TestCase):
         peers[1, 9] = Obj(ayuNoforwards=True)
         self.assertTrue(check(msg(9)))
 
-    def test_album_menu_keeps_gallery_and_link(self):
+    def test_album_blocks_forward_only(self):
         self.chat.selectedObjectGroup = Obj(messages=Column([msg(), msg(ayuNoforwards=True)]))
-        columns = [Column([11, 22, 33, 44]), Column(["link", "forward", "gallery", "save"]),
-                   Column([10, 2, 30, 200])]
-        self.guard.filter_menu(Obj(thisObject=self.chat, args=[msg(), *columns]))
-        self.assertEqual(columns, [[11, 33], ["link", "gallery"], [10, 30]])
+        for code in (2, 30, 200):
+            self.guard.option(Obj(thisObject=self.chat, args=[code], setResult=self.results.append))
+        self.assertEqual(self.results, [None, None])
 
     def test_send_and_option(self):
         batch = Column([msg()])
@@ -83,41 +81,23 @@ class ForwardTests(unittest.TestCase):
         self.assertEqual(self.results, [0, None, None])
 
     def test_mixed_selection_and_restore(self):
-        view = Obj(state=0)
-        view.equals = lambda other: other is view
-        view.getVisibility = lambda: view.state
-        view.setVisibility = lambda state: setattr(view, "state", state)
-        self.chat.getActionBar = lambda: Obj(getActionMode=lambda: Obj(getItem=lambda _: view))
-        self.chat.forward = 11
-        self.chat.forwardButton = None
-        self.guard.fields = {}
         a, b = self.chat.selectedMessagesIds
         a.append(msg())
         b.append(msg(noforwards=True))
         param = Obj(thisObject=self.chat, setResult=self.results.append)
-        self.guard.selection(param)
-        self.assertEqual(view.state, 8)
+        self.guard.permission(Obj(thisObject=b[0], setResult=self.results.append))
         self.guard.open_forward(param)
         b.clear()
-        self.guard.selection(param)
         self.guard.open_forward(param)
-        self.assertEqual(view.state, 0)
-        self.assertEqual(self.results, [None])
+        self.guard.permission(Obj(thisObject=a[0], setResult=self.results.append))
+        self.assertEqual(self.results, [False, None])
 
     def test_tap_menu_boxed_ids_without_static_fields(self):
         # The release build may lack both constant fields and the bottom bar.
         def boxed(code):
             return Obj(intValue=lambda: code)
         self.chat.getCurrentChat = lambda: Obj(ayuNoforwards=True)
-        options = Column([boxed(2), boxed(30), boxed(200)])
-        labels = Column(["forward", "gallery", "save"])
-        icons = Column([1, 2, 3])
-        param = Obj(thisObject=self.chat, args=[None, icons, labels, options],
-                    setResult=self.results.append)
-        self.guard.filter_menu(param)
-        self.assertEqual((icons, labels), ([2], ["gallery"]))
-        self.assertEqual(options[0].intValue(), 30)
-        param.args = [boxed(2)]
+        param = Obj(thisObject=self.chat, args=[boxed(2)], setResult=self.results.append)
         self.guard.option(param)
         self.guard.long_option(param)
         self.guard.context_forward(param)
@@ -125,9 +105,9 @@ class ForwardTests(unittest.TestCase):
 
     def test_popup_fallback_and_normal_chat(self):
         def row(label):
-            item = Obj(visible=0, enabled=True)
+            item = Obj(alpha=1, enabled=True)
             item.getTextView = lambda: Obj(getText=lambda: label)
-            item.setVisibility = lambda value: setattr(item, "visible", value)
+            item.setAlpha = lambda value: setattr(item, "alpha", value)
             item.setEnabled = lambda value: setattr(item, "enabled", value)
             return item
         rows = [row("转发"), row("保存到相册"), row("复制链接")]
@@ -144,5 +124,17 @@ class ForwardTests(unittest.TestCase):
             self.assertTrue(rows[0].enabled)
             self.chat.selectedObject = msg(ayuNoforwards=True)
             self.guard.menu(param)
-            self.assertEqual([(r.visible, r.enabled) for r in rows],
-                             [(8, False), (0, True), (0, True)])
+            self.assertEqual([(r.alpha, r.enabled) for r in rows],
+                             [(0.5, False), (1, True), (1, True)])
+
+    def test_quick_action_keeps_layout_and_only_dims_forward(self):
+        def button(icon):
+            item = Obj(alpha=1, enabled=True, getTag=lambda: Obj(icon=icon))
+            item.setEnabled = lambda v: setattr(item, "enabled", v)
+            item.setAlpha = lambda v: setattr(item, "alpha", v)
+            return item
+        items = [button(21), button(83), button(42)]
+        root = Obj(getTag=lambda: None, getChildAt=items.__getitem__, getChildCount=items.__len__)
+        self.guard.dim_shortcut(root, 83)
+        self.assertEqual([(r.alpha, r.enabled) for r in items],
+                         [(1, True), (0.5, False), (1, True)])

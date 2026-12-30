@@ -6,9 +6,9 @@ from java.lang import Long
 
 __id__ = "ayu_forward_guard"
 __name__ = "禁用受限转发 · Forward Guard"
-__description__ = "隐藏受限消息的转发入口，保留本地保存。 / Block protected forwards while leaving local saves alone."
+__description__ = "置灰并禁用受限消息的转发入口，保留本地保存。 / Dim and block protected forwards while leaving local saves alone."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 __category__ = ["chats"]
 
 CHAT = "org.telegram.ui.ChatActivity"
@@ -18,7 +18,7 @@ MSG = CORE + "MessageObject"
 
 # Both pinned AyuGram and exteraGram inline these ChatActivity constants.
 # Android release optimizers can strip the fields while keeping the switch IDs.
-DEFAULT_IDS = {"OPTION_FORWARD": 2, "OPTION_SAVE_MESSAGE": 200, "forward": 11}
+DEFAULT_IDS = {"OPTION_FORWARD": 2, "OPTION_SAVE_MESSAGE": 200}
 
 
 def number(value):
@@ -78,7 +78,7 @@ class ForwardGuard(BasePlugin):
             self.log("Forward Guard: " + name + " " + type(exc).__name__)
 
     def on_plugin_load(self):
-        self.tokens, self.hidden, self.warnings = [], [], set()
+        self.tokens, self.warnings = [], set()
         self.fields = {}
         self.ids = {}
         self._active = True
@@ -95,13 +95,11 @@ class ForwardGuard(BasePlugin):
         self.install(CHAT, "startContextForward", self.context_forward, [("boolean",)], result="boolean")
         self.install(CHAT, "handleContextMenuLongClick", self.long_option, [("int",)], result="boolean")
         menu = ("android.view.View", "boolean", "boolean", "float", "float")
-        self.install(CHAT, "fillMessageMenu", self.filter_menu,
-                     [(MSG,) + ("java.util.ArrayList",) * 3], True)
-        # A successful hook registration doesn't imply every popup uses it.
+        # Leave the menu model intact so quick actions retain their positions.
         self.install(CHAT, "createMenu", self.menu,
                      [menu + ("boolean",) * n for n in range(4)], True, "boolean")
-        self.install(CHAT, "updateActionModeTitle", self.selection, [()], True)
-        self.install(CHAT, "addToSelectedMessages", self.selection, [(MSG, "boolean")], True)
+        # ChatActivity derives selection toolbar alpha and enabled state from
+        # canForwardMessage(). Let it restore the native state on deselection.
 
     def install(self, owner, name, callback, signatures, after=False, result="void"):
         try:
@@ -190,22 +188,35 @@ class ForwardGuard(BasePlugin):
         if self.single(param.thisObject):
             param.setResult(jclass("java.lang.Boolean").TRUE)
 
-    def filter_menu(self, param):
-        chat = param.thisObject
-        if not (restricted(param.args[0]) or self.single(chat)):
-            return
-        icons, labels, options = param.args[1], param.args[2], param.args[3]
-        if icons.size() != options.size() or labels.size() != options.size():
-            return
-        for i in reversed(range(options.size())):
-            if self.forward_action(options.get(i)):
-                for column in (icons, labels, options):
-                    column.subList(i, i + 1).clear()
+    @staticmethod
+    def dim(view):
+        view.setEnabled(False)
+        view.setAlpha(0.5)
+
+    def dim_shortcut(self, root, icon):
+        # Only descend through this popup. ActionRow tags its image buttons
+        # with ActionItem objects, independent of language and button order.
+        pending = [root]
+        while pending:
+            view = pending.pop()
+            tag = view.getTag()
+            if getattr(tag, "icon", None) == icon:
+                self.dim(view)
+            if hasattr(view, "getChildCount"):
+                pending.extend(view.getChildAt(i) for i in range(view.getChildCount()))
 
     def menu(self, param):
         chat = param.thisObject
+        if not self.single(chat):
+            return
+        try:
+            popup = self.field(chat, "scrimPopupWindow")
+            if popup is not None:
+                self.dim_shortcut(popup.getContentView(), jclass(CORE + "R$drawable").msg_forward)
+        except Exception as exc:
+            self.warn("shortcut", exc)
         rows = self.field(chat, "scrimPopupWindowItems")
-        if rows is None or not self.single(chat):
+        if rows is None:
             return
         strings = jclass(CORE + "R$string")
         locale = jclass(CORE + "LocaleController")
@@ -222,39 +233,7 @@ class ForwardGuard(BasePlugin):
                 self.warn(key, exc)
         for row in rows:
             if row is not None and str(row.getTextView().getText()) in labels:
-                row.setEnabled(False)
-                row.setVisibility(8)
-
-    def visibility(self, view, hide):
-        if view is None:
-            return
-        self.hidden = [ref for ref in self.hidden if ref.get() is not None]
-        for ref in self.hidden:
-            if view.equals(ref.get()):
-                if not hide:
-                    view.setVisibility(0)
-                    self.hidden.remove(ref)
-                return
-        if hide and view.getVisibility() == 0:
-            self.hidden.append(jclass("java.lang.ref.WeakReference")(view))
-            view.setVisibility(8)
-
-    def selection(self, param):
-        chat = param.thisObject
-        bar = chat.getActionBar()
-        if bar is None or bar.getActionMode() is None:
-            return
-        hide = self.selected(chat)
-        self.visibility(bar.getActionMode().getItem(self.action_id("forward")), hide)
-        if self.fields.get("forwardButton", True) is None:
-            return
-        try:
-            button = self.field(chat, "forwardButton")
-        except Exception:
-            # Recent builds only have the toolbar action.
-            self.fields["forwardButton"] = None
-            return
-        self.visibility(button, hide)
+                self.dim(row)
 
     def on_plugin_unload(self):
         self._active = False
@@ -264,11 +243,3 @@ class ForwardGuard(BasePlugin):
             except Exception as exc:
                 self.warn("unhook", exc)
         self.tokens.clear()
-        refs, self.hidden = self.hidden, []
-
-        def restore():
-            for ref in refs:
-                view = ref.get()
-                if view is not None:
-                    view.setVisibility(0)
-        run_on_ui_thread(restore)
