@@ -11,7 +11,7 @@ classes = {
     "org.telegram.messenger.MessagesController": Obj(
         getInstance=lambda account: Obj(getChat=lambda key: peers.get((account, key)))),
     "java.lang.Integer": Obj(valueOf=int),
-    "java.lang.Boolean": Obj(FALSE=False),
+    "java.lang.Boolean": Obj(FALSE=False, TRUE=True),
     "java.lang.ref.WeakReference": lambda view: Obj(get=lambda: view),
 }
 with patch.dict(sys.modules, {
@@ -39,6 +39,7 @@ class ForwardTests(unittest.TestCase):
     def setUp(self):
         peers.clear()
         self.guard = mod["ForwardGuard"]()
+        self.guard.ids = {}
         self.guard.field = getattr
         self.guard.hidden = []
         self.chat = Obj(OPTION_FORWARD=2, OPTION_SAVE_MESSAGE=200, selectedObjectGroup=None,
@@ -102,3 +103,46 @@ class ForwardTests(unittest.TestCase):
         self.guard.open_forward(param)
         self.assertEqual(view.state, 0)
         self.assertEqual(self.results, [None])
+
+    def test_tap_menu_boxed_ids_without_static_fields(self):
+        # The release build may lack both constant fields and the bottom bar.
+        def boxed(code):
+            return Obj(intValue=lambda: code)
+        self.chat.getCurrentChat = lambda: Obj(ayuNoforwards=True)
+        options = Column([boxed(2), boxed(30), boxed(200)])
+        labels = Column(["forward", "gallery", "save"])
+        icons = Column([1, 2, 3])
+        param = Obj(thisObject=self.chat, args=[None, icons, labels, options],
+                    setResult=self.results.append)
+        self.guard.filter_menu(param)
+        self.assertEqual((icons, labels), ([2], ["gallery"]))
+        self.assertEqual(options[0].intValue(), 30)
+        param.args = [boxed(2)]
+        self.guard.option(param)
+        self.guard.long_option(param)
+        self.guard.context_forward(param)
+        self.assertEqual(self.results, [None, True, True])
+
+    def test_popup_fallback_and_normal_chat(self):
+        def row(label):
+            item = Obj(visible=0, enabled=True)
+            item.getTextView = lambda: Obj(getText=lambda: label)
+            item.setVisibility = lambda value: setattr(item, "visible", value)
+            item.setEnabled = lambda value: setattr(item, "enabled", value)
+            return item
+        rows = [row("转发"), row("保存到相册"), row("复制链接")]
+        self.chat.scrimPopupWindowItems = rows
+        param = Obj(thisObject=self.chat, args=[2], setResult=self.results.append)
+        with patch.dict(classes, {
+            mod["CORE"] + "R$string": Obj(Forward=1, Save=2),
+            mod["CORE"] + "LocaleController": Obj(getString=lambda key: {1: "转发", 2: "保存"}[key])
+        }):
+            self.guard.menu(param)
+            self.guard.context_forward(param)
+            self.guard.option(param)
+            self.assertEqual(self.results, [])
+            self.assertTrue(rows[0].enabled)
+            self.chat.selectedObject = msg(ayuNoforwards=True)
+            self.guard.menu(param)
+            self.assertEqual([(r.visible, r.enabled) for r in rows],
+                             [(8, False), (0, True), (0, True)])

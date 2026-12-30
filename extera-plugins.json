@@ -21,13 +21,13 @@
       "name": "禁用受限转发 · Forward Guard",
       "description": "隐藏受限消息的转发入口，保留本地保存。 / Block protected forwards while leaving local saves alone.",
       "author": "ayugram-plugins contributors",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "category": [
         "chats"
       ],
       "file": "plugins/ayu_forward_guard.plugin",
-      "sha256": "376a38b5b16a4b90535cb5e1993fb257e88abf6e756a80d7b48f55944f682b1a",
-      "size": 9182
+      "sha256": "3884f08eca070d90412bfc01f6561eb3bb04a4ee6f51e3b6b1cd30b9f3c9a78f",
+      "size": 10988
     },
     {
       "id": "ayu_traffic_monitor",

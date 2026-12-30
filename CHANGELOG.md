@@ -2,6 +2,9 @@
 
 ## Unreleased / 未发布
 
+- Forward Guard 0.1.1 checks both popup paths and blocks the single-message recipient picker. Android verification pending.
+- 禁用受限转发 0.1.1 同时检查两种弹出菜单，补拦截单条消息的转发对象选择页。待真机复测。
+
 - Removed Stream Saver from the repository and subscription catalog. Uninstall any existing copy in AyuGram.
 - 已从仓库和订阅目录移除「全屏播放省流」。已安装的版本请在 AyuGram 中手动卸载。
 

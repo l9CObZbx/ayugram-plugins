@@ -8,12 +8,22 @@ __id__ = "ayu_forward_guard"
 __name__ = "禁用受限转发 · Forward Guard"
 __description__ = "隐藏受限消息的转发入口，保留本地保存。 / Block protected forwards while leaving local saves alone."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __category__ = ["chats"]
 
 CHAT = "org.telegram.ui.ChatActivity"
 CORE = "org.telegram.messenger."
 MSG = CORE + "MessageObject"
+
+
+# Both pinned AyuGram and exteraGram inline these ChatActivity constants.
+# Android release optimizers can strip the fields while keeping the switch IDs.
+DEFAULT_IDS = {"OPTION_FORWARD": 2, "OPTION_SAVE_MESSAGE": 200, "forward": 11}
+
+
+def number(value):
+    # Xposed args and generic ArrayList entries can be boxed java.lang.Integer.
+    return int(value.intValue()) if hasattr(value, "intValue") else int(value)
 
 
 def protected(obj):
@@ -70,6 +80,7 @@ class ForwardGuard(BasePlugin):
     def on_plugin_load(self):
         self.tokens, self.hidden, self.warnings = [], [], set()
         self.fields = {}
+        self.ids = {}
         self._active = True
         # Only the MessageObject batch overloads dispatch AyuForward. Never
         # intercept file uploads, text sends or the download/cache controller.
@@ -81,11 +92,14 @@ class ForwardGuard(BasePlugin):
             self.install(MSG, name, self.permission, [()], result="boolean")
         self.install(CHAT, "openForward", self.open_forward, [("boolean",)])
         self.install(CHAT, "processSelectedOption", self.option, [("int",)])
+        self.install(CHAT, "startContextForward", self.context_forward, [("boolean",)], result="boolean")
+        self.install(CHAT, "handleContextMenuLongClick", self.long_option, [("int",)], result="boolean")
         menu = ("android.view.View", "boolean", "boolean", "float", "float")
-        if not self.install(CHAT, "fillMessageMenu", self.filter_menu,
-                            [(MSG,) + ("java.util.ArrayList",) * 3], True):
-            self.install(CHAT, "createMenu", self.menu,
-                         [menu + ("boolean",) * n for n in range(4)], True, "boolean")
+        self.install(CHAT, "fillMessageMenu", self.filter_menu,
+                     [(MSG,) + ("java.util.ArrayList",) * 3], True)
+        # A successful hook registration doesn't imply every popup uses it.
+        self.install(CHAT, "createMenu", self.menu,
+                     [menu + ("boolean",) * n for n in range(4)], True, "boolean")
         self.install(CHAT, "updateActionModeTitle", self.selection, [()], True)
         self.install(CHAT, "addToSelectedMessages", self.selection, [(MSG, "boolean")], True)
 
@@ -113,9 +127,21 @@ class ForwardGuard(BasePlugin):
             field = jclass(CHAT).getClass().getDeclaredField(name)
             field.setAccessible(True)
             self.fields[name] = field
-        if name in ("forward", "OPTION_FORWARD", "OPTION_SAVE_MESSAGE"):
-            return self.fields[name].getInt(None)
         return self.fields[name].get(chat)
+
+    def action_id(self, name):
+        if name not in self.ids:
+            try:
+                field = jclass(CHAT).getClass().getDeclaredField(name)
+                field.setAccessible(True)
+                self.ids[name] = int(field.getInt(None))
+            except Exception:
+                self.ids[name] = DEFAULT_IDS[name]
+        return self.ids[name]
+
+    def forward_action(self, value):
+        code = number(value)
+        return code == self.action_id("OPTION_FORWARD") or code == self.action_id("OPTION_SAVE_MESSAGE")
 
     def send(self, param):
         messages = param.args[0]
@@ -137,6 +163,9 @@ class ForwardGuard(BasePlugin):
                    for i in range(bucket.size()))
 
     def single(self, chat):
+        current = getattr(chat, "getCurrentChat", None)
+        if callable(current) and protected(current()):
+            return True
         if restricted(self.field(chat, "selectedObject")):
             return True
         group = self.field(chat, "selectedObjectGroup")
@@ -149,9 +178,17 @@ class ForwardGuard(BasePlugin):
     def option(self, param):
         # Save Message forwards to self. Save to Gallery has a separate action.
         chat = param.thisObject
-        if int(param.args[0]) in (self.field(chat, "OPTION_FORWARD"),
-                                 self.field(chat, "OPTION_SAVE_MESSAGE")) and self.single(chat):
+        if self.forward_action(param.args[0]) and self.single(chat):
             param.setResult(None)
+
+    def long_option(self, param):
+        if self.forward_action(param.args[0]) and self.single(param.thisObject):
+            param.setResult(jclass("java.lang.Boolean").TRUE)
+
+    def context_forward(self, param):
+        # Both normal and no-quote actions pass here before the recipient picker.
+        if self.single(param.thisObject):
+            param.setResult(jclass("java.lang.Boolean").TRUE)
 
     def filter_menu(self, param):
         chat = param.thisObject
@@ -160,9 +197,8 @@ class ForwardGuard(BasePlugin):
         icons, labels, options = param.args[1], param.args[2], param.args[3]
         if icons.size() != options.size() or labels.size() != options.size():
             return
-        remove = (self.field(chat, "OPTION_FORWARD"), self.field(chat, "OPTION_SAVE_MESSAGE"))
         for i in reversed(range(options.size())):
-            if int(options.get(i)) in remove:
+            if self.forward_action(options.get(i)):
                 for column in (icons, labels, options):
                     column.subList(i, i + 1).clear()
 
@@ -173,9 +209,20 @@ class ForwardGuard(BasePlugin):
             return
         strings = jclass(CORE + "R$string")
         locale = jclass(CORE + "LocaleController")
-        labels = {str(locale.getString(key, getattr(strings, key))) for key in ("Forward", "Save")}
+        labels = set()
+        for key in ("Forward", "Save"):
+            try:
+                resource = getattr(strings, key)
+                try:
+                    label = locale.getString(resource)
+                except TypeError:
+                    label = locale.getString(key, resource)
+                labels.add(str(label))
+            except Exception as exc:
+                self.warn(key, exc)
         for row in rows:
             if row is not None and str(row.getTextView().getText()) in labels:
+                row.setEnabled(False)
                 row.setVisibility(8)
 
     def visibility(self, view, hide):
@@ -198,7 +245,7 @@ class ForwardGuard(BasePlugin):
         if bar is None or bar.getActionMode() is None:
             return
         hide = self.selected(chat)
-        self.visibility(bar.getActionMode().getItem(int(self.field(chat, "forward"))), hide)
+        self.visibility(bar.getActionMode().getItem(self.action_id("forward")), hide)
         if self.fields.get("forwardButton", True) is None:
             return
         try:
