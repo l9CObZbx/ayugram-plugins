@@ -6,6 +6,7 @@
 
 | 插件 | 用途 |
 | --- | --- |
+| [禁用受限转发 · Forward Guard](plugins/ayu_forward_guard.plugin) | 隐藏受限消息的转发和转发到收藏夹入口。多选含受限消息时整批禁止转发，保留本地保存。 |
 | [批量缓存 · Batch Download](plugins/batch_download.plugin) | 多选图片、视频或文件加入缓存。可限制 Wi-Fi 和计费网络。 |
 | [媒体整理 · Media Organizer](plugins/media_organizer.plugin) | 拖动、拆分和合并相册，确认后发送。可关闭缩略图或放大网格。 |
 | [缓存优先播放 · Cache First](plugins/ayu_cache_first_playback.plugin) | 全屏优先播放完整缓存，可选列表只预览本地视频。[说明](docs/cache-first-playback.md) |

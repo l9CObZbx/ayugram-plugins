@@ -17,6 +17,19 @@
       "size": 60301
     },
     {
+      "id": "ayu_forward_guard",
+      "name": "禁用受限转发 · Forward Guard",
+      "description": "隐藏受限消息的转发入口，保留本地保存。 / Block protected forwards while leaving local saves alone.",
+      "author": "ayugram-plugins contributors",
+      "version": "0.1.0",
+      "category": [
+        "chats"
+      ],
+      "file": "plugins/ayu_forward_guard.plugin",
+      "sha256": "376a38b5b16a4b90535cb5e1993fb257e88abf6e756a80d7b48f55944f682b1a",
+      "size": 9182
+    },
+    {
       "id": "ayu_traffic_monitor",
       "name": "流量监控 · Traffic Monitor",
       "description": "网速波动提醒，查看本地封面、聊天来源和传输进度。 / Traffic alerts with cached covers, chat sources and progress.",

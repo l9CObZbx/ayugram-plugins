@@ -1,0 +1,227 @@
+"""Restore forwarding restrictions without changing Telegram's media flags."""
+from android_utils import run_on_ui_thread
+from base_plugin import BasePlugin, MethodHook
+from java import jclass
+from java.lang import Long
+
+__id__ = "ayu_forward_guard"
+__name__ = "禁用受限转发 · Forward Guard"
+__description__ = "隐藏受限消息的转发入口，保留本地保存。 / Block protected forwards while leaving local saves alone."
+__author__ = "ayugram-plugins contributors"
+__version__ = "0.1.0"
+__category__ = ["chats"]
+
+CHAT = "org.telegram.ui.ChatActivity"
+CORE = "org.telegram.messenger."
+MSG = CORE + "MessageObject"
+
+
+def protected(obj):
+    return obj is not None and (bool(getattr(obj, "ayuNoforwards", False))
+                                or bool(getattr(obj, "noforwards", False)))
+
+
+def restricted(message):
+    if message is None:
+        return False
+    if protected(message.messageOwner):
+        return True
+    chat_id = int(message.getChatId())
+    if not chat_id:
+        return False
+    controller = jclass(CORE + "MessagesController").getInstance(message.currentAccount)
+    chat = controller.getChat(Long(chat_id))
+    if protected(chat):
+        return True
+    migrated = getattr(chat, "migrated_to", None)
+    return migrated is not None and protected(controller.getChat(Long(migrated.channel_id)))
+
+
+def blocked(messages):
+    return any(restricted(messages.get(i)) for i in range(messages.size()))
+
+
+class GuardHook(MethodHook):
+    def __init__(self, plugin, callback, after):
+        self.plugin, self.callback, self.after = plugin, callback, after
+
+    def invoke(self, param):
+        if self.plugin._active:
+            try:
+                self.callback(param)
+            except Exception as exc:
+                self.plugin.warn(self.callback.__name__, exc)
+
+    def before_hooked_method(self, param):
+        if not self.after:
+            self.invoke(param)
+
+    def after_hooked_method(self, param):
+        if self.after and not param.hasThrowable():
+            self.invoke(param)
+
+
+class ForwardGuard(BasePlugin):
+    def warn(self, name, exc):
+        if name not in self.warnings:
+            self.warnings.add(name)
+            self.log("Forward Guard: " + name + " " + type(exc).__name__)
+
+    def on_plugin_load(self):
+        self.tokens, self.hidden, self.warnings = [], [], set()
+        self.fields = {}
+        self._active = True
+        # Only the MessageObject batch overloads dispatch AyuForward. Never
+        # intercept file uploads, text sends or the download/cache controller.
+        signature = ("java.util.ArrayList", "long", "boolean", "boolean", "boolean", "int")
+        self.install(CORE + "SendMessagesHelper", "sendMessage", self.send,
+                     [signature, signature + (MSG,), signature + ("long",),
+                      signature + (MSG, "int", "long")], result="int")
+        for name in ("canForwardMessage", "needDrawShareButton"):
+            self.install(MSG, name, self.permission, [()], result="boolean")
+        self.install(CHAT, "openForward", self.open_forward, [("boolean",)])
+        self.install(CHAT, "processSelectedOption", self.option, [("int",)])
+        menu = ("android.view.View", "boolean", "boolean", "float", "float")
+        if not self.install(CHAT, "fillMessageMenu", self.filter_menu,
+                            [(MSG,) + ("java.util.ArrayList",) * 3], True):
+            self.install(CHAT, "createMenu", self.menu,
+                         [menu + ("boolean",) * n for n in range(4)], True, "boolean")
+        self.install(CHAT, "updateActionModeTitle", self.selection, [()], True)
+        self.install(CHAT, "addToSelectedMessages", self.selection, [(MSG, "boolean")], True)
+
+    def install(self, owner, name, callback, signatures, after=False, result="void"):
+        try:
+            found = False
+            for method in jclass(owner).getClass().getDeclaredMethods():
+                if str(method.getName()) != name or str(method.getReturnType().getName()) != result:
+                    continue
+                if tuple(str(t.getName()) for t in method.getParameterTypes()) not in signatures:
+                    continue
+                method.setAccessible(True)
+                token = self.hook_method(method, GuardHook(self, callback, after))
+                if token is None:
+                    raise RuntimeError()
+                self.tokens.append(token)
+                found = True
+            return found
+        except Exception as exc:
+            self.warn(name, exc)
+            return False
+
+    def field(self, chat, name):
+        if name not in self.fields:
+            field = jclass(CHAT).getClass().getDeclaredField(name)
+            field.setAccessible(True)
+            self.fields[name] = field
+        if name in ("forward", "OPTION_FORWARD", "OPTION_SAVE_MESSAGE"):
+            return self.fields[name].getInt(None)
+        return self.fields[name].get(chat)
+
+    def send(self, param):
+        messages = param.args[0]
+        if messages is not None and blocked(messages):
+            param.setResult(jclass("java.lang.Integer").valueOf(0))
+            try:
+                from ui.bulletin import BulletinHelper
+                run_on_ui_thread(lambda: BulletinHelper.show_info("已阻止受限转发 / Forward blocked"))
+            except ImportError:
+                pass
+
+    def permission(self, param):
+        if restricted(param.thisObject):
+            param.setResult(jclass("java.lang.Boolean").FALSE)
+
+    def selected(self, chat):
+        return any(restricted(bucket.valueAt(i))
+                   for bucket in self.field(chat, "selectedMessagesIds")
+                   for i in range(bucket.size()))
+
+    def single(self, chat):
+        if restricted(self.field(chat, "selectedObject")):
+            return True
+        group = self.field(chat, "selectedObjectGroup")
+        return group is not None and blocked(group.messages)
+
+    def open_forward(self, param):
+        if self.selected(param.thisObject):
+            param.setResult(None)
+
+    def option(self, param):
+        # Save Message forwards to self. Save to Gallery has a separate action.
+        chat = param.thisObject
+        if int(param.args[0]) in (self.field(chat, "OPTION_FORWARD"),
+                                 self.field(chat, "OPTION_SAVE_MESSAGE")) and self.single(chat):
+            param.setResult(None)
+
+    def filter_menu(self, param):
+        chat = param.thisObject
+        if not (restricted(param.args[0]) or self.single(chat)):
+            return
+        icons, labels, options = param.args[1], param.args[2], param.args[3]
+        if icons.size() != options.size() or labels.size() != options.size():
+            return
+        remove = (self.field(chat, "OPTION_FORWARD"), self.field(chat, "OPTION_SAVE_MESSAGE"))
+        for i in reversed(range(options.size())):
+            if int(options.get(i)) in remove:
+                for column in (icons, labels, options):
+                    column.subList(i, i + 1).clear()
+
+    def menu(self, param):
+        chat = param.thisObject
+        rows = self.field(chat, "scrimPopupWindowItems")
+        if rows is None or not self.single(chat):
+            return
+        strings = jclass(CORE + "R$string")
+        locale = jclass(CORE + "LocaleController")
+        labels = {str(locale.getString(key, getattr(strings, key))) for key in ("Forward", "Save")}
+        for row in rows:
+            if row is not None and str(row.getTextView().getText()) in labels:
+                row.setVisibility(8)
+
+    def visibility(self, view, hide):
+        if view is None:
+            return
+        self.hidden = [ref for ref in self.hidden if ref.get() is not None]
+        for ref in self.hidden:
+            if view.equals(ref.get()):
+                if not hide:
+                    view.setVisibility(0)
+                    self.hidden.remove(ref)
+                return
+        if hide and view.getVisibility() == 0:
+            self.hidden.append(jclass("java.lang.ref.WeakReference")(view))
+            view.setVisibility(8)
+
+    def selection(self, param):
+        chat = param.thisObject
+        bar = chat.getActionBar()
+        if bar is None or bar.getActionMode() is None:
+            return
+        hide = self.selected(chat)
+        self.visibility(bar.getActionMode().getItem(int(self.field(chat, "forward"))), hide)
+        if self.fields.get("forwardButton", True) is None:
+            return
+        try:
+            button = self.field(chat, "forwardButton")
+        except Exception:
+            # Recent builds only have the toolbar action.
+            self.fields["forwardButton"] = None
+            return
+        self.visibility(button, hide)
+
+    def on_plugin_unload(self):
+        self._active = False
+        for token in self.tokens:
+            try:
+                self.unhook_method(token)
+            except Exception as exc:
+                self.warn("unhook", exc)
+        self.tokens.clear()
+        refs, self.hidden = self.hidden, []
+
+        def restore():
+            for ref in refs:
+                view = ref.get()
+                if view is not None:
+                    view.setVisibility(0)
+        run_on_ui_thread(restore)
