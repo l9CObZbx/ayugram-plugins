@@ -125,6 +125,9 @@ See the [compatibility notes and offline Android test](cache-first-playback.md).
 
 ## Forward Guard / 禁用受限转发
 
+- 点按受限消息，等一秒让菜单动画结束，检查转发图标仍为半透明且不可用。再点普通消息，转发应保持正常亮度。分别检查快捷图标和文字菜单。
+- Wait one second after tapping a protected message. Check the shortcut and text row stay dim, then verify a normal message still offers forwarding.
+
 - 在测试频道开关内容保护，重新进入聊天。分别检查点按单条消息的弹出菜单（含长按转发图标）、长按多选菜单、快捷图标、侧边箭头、多选栏和全屏查看器。普通消息仍可转发。菜单和多选栏的转发保留原位、置灰，点击和长按均不能打开选择页或触发下载重传，复制链接、本地保存和手动上传保持原状。
 - 在允许转发的频道测试单条受保护消息。混选时整批阻止，取消选中受限项后普通项应恢复转发。禁用插件后重新进入聊天复测。
 - Test channel and individual protection in the menu, quick actions, selection bar and viewer. Verify no automatic reupload, normal forwarding after deselection, unchanged local saves and manual uploads, and native behavior after disabling and reopening the chat.

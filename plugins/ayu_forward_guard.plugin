@@ -8,7 +8,7 @@ __id__ = "ayu_forward_guard"
 __name__ = "禁用受限转发 · Forward Guard"
 __description__ = "置灰并禁用受限消息的转发入口，保留本地保存。 / Dim and block protected forwards while leaving local saves alone."
 __author__ = "ayugram-plugins contributors"
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 __category__ = ["chats"]
 
 CHAT = "org.telegram.ui.ChatActivity"
@@ -81,6 +81,8 @@ class ForwardGuard(BasePlugin):
         self.tokens, self.warnings = [], set()
         self.fields = {}
         self.ids = {}
+        self.menu_labels = set()
+        self.forward_icon = None
         self._active = True
         # Only the MessageObject batch overloads dispatch AyuForward. Never
         # intercept file uploads, text sends or the download/cache controller.
@@ -96,6 +98,8 @@ class ForwardGuard(BasePlugin):
         self.install(CHAT, "handleContextMenuLongClick", self.long_option, [("int",)], result="boolean")
         menu = ("android.view.View", "boolean", "boolean", "float", "float")
         # Leave the menu model intact so quick actions retain their positions.
+        self.install(CHAT, "fillMessageMenu", self.menu_resources,
+                     [(MSG,) + ("java.util.ArrayList",) * 3], True)
         self.install(CHAT, "createMenu", self.menu,
                      [menu + ("boolean",) * n for n in range(4)], True, "boolean")
         # ChatActivity derives selection toolbar alpha and enabled state from
@@ -188,6 +192,21 @@ class ForwardGuard(BasePlugin):
         if self.single(param.thisObject):
             param.setResult(jclass("java.lang.Boolean").TRUE)
 
+    def menu_resources(self, param):
+        # Read only the standard action labels and icon for this menu. Release
+        # APKs can inline resource IDs, leaving no reflective R fields.
+        self.menu_labels = set()
+        self.forward_icon = None
+        icons, labels, options = param.args[1], param.args[2], param.args[3]
+        if icons.size() != options.size() or labels.size() != options.size():
+            return
+        for i in range(options.size()):
+            code = number(options.get(i))
+            if self.forward_action(code):
+                self.menu_labels.add(str(labels.get(i)).strip())
+                if code == self.action_id("OPTION_FORWARD"):
+                    self.forward_icon = number(icons.get(i))
+
     @staticmethod
     def dim(view):
         view.setEnabled(False)
@@ -202,6 +221,10 @@ class ForwardGuard(BasePlugin):
             tag = view.getTag()
             if getattr(tag, "icon", None) == icon:
                 self.dim(view)
+                # ActionRow posts its entrance animation after createMenu.
+                # It reads ActionItem.enabled, not button.isEnabled().
+                if hasattr(tag, "enabled"):
+                    tag.enabled = False
             if hasattr(view, "getChildCount"):
                 pending.extend(view.getChildAt(i) for i in range(view.getChildCount()))
 
@@ -212,12 +235,19 @@ class ForwardGuard(BasePlugin):
         try:
             popup = self.field(chat, "scrimPopupWindow")
             if popup is not None:
-                self.dim_shortcut(popup.getContentView(), jclass(CORE + "R$drawable").msg_forward)
+                icon = self.forward_icon or jclass(CORE + "R$drawable").msg_forward
+                self.dim_shortcut(popup.getContentView(), icon)
         except Exception as exc:
             self.warn("shortcut", exc)
         rows = self.field(chat, "scrimPopupWindowItems")
         if rows is None:
             return
+        labels = self.menu_labels or self.legacy_labels()
+        for row in rows:
+            if row is not None and str(row.getTextView().getText()).strip() in labels:
+                self.dim(row)
+
+    def legacy_labels(self):
         strings = jclass(CORE + "R$string")
         locale = jclass(CORE + "LocaleController")
         labels = set()
@@ -231,9 +261,7 @@ class ForwardGuard(BasePlugin):
                 labels.add(str(label))
             except Exception as exc:
                 self.warn(key, exc)
-        for row in rows:
-            if row is not None and str(row.getTextView().getText()) in labels:
-                self.dim(row)
+        return labels
 
     def on_plugin_unload(self):
         self._active = False

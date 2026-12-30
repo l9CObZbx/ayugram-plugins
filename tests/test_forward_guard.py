@@ -40,6 +40,8 @@ class ForwardTests(unittest.TestCase):
         peers.clear()
         self.guard = mod["ForwardGuard"]()
         self.guard.ids = {}
+        self.guard.forward_icon = None
+        self.guard.menu_labels = set()
         self.guard.field = getattr
         self.chat = Obj(scrimPopupWindow=None, OPTION_FORWARD=2, OPTION_SAVE_MESSAGE=200, selectedObjectGroup=None,
                         selectedObject=msg(), selectedMessagesIds=[Column(), Column()])
@@ -138,3 +140,32 @@ class ForwardTests(unittest.TestCase):
         self.guard.dim_shortcut(root, 83)
         self.assertEqual([(r.alpha, r.enabled) for r in items],
                          [(1, True), (0.5, False), (1, True)])
+
+    def test_popup_animation_reads_action_item_after_button_is_disabled(self):
+        def button(icon):
+            tag = Obj(icon=icon, enabled=True)
+            item = Obj(alpha=0, enabled=True, getTag=lambda: tag)
+            item.setEnabled = lambda v: setattr(item, "enabled", v)
+            item.setAlpha = lambda v: setattr(item, "alpha", v)
+            item.animate_in = lambda: item.setAlpha(1 if tag.enabled else 0.5)
+            return item
+
+        buttons = [button(17), button(99)]
+        root = Obj(getTag=lambda: None, getChildAt=buttons.__getitem__, getChildCount=buttons.__len__)
+        self.chat.scrimPopupWindow = Obj(getContentView=lambda: root)
+        self.chat.scrimPopupWindowItems = []
+        self.chat.selectedObject = msg(ayuNoforwards=True)
+        # No R$string or R$drawable class. Use the live menu's resource IDs.
+        param = Obj(thisObject=self.chat, args=[self.chat.selectedObject,
+                    Column([17, 99]), Column(["复制链接", "转发"]), Column([30, 2])])
+        self.guard.menu_resources(param)
+        self.guard.menu(param)
+        for item in buttons:
+            item.animate_in()
+        self.assertEqual([(v.enabled, v.alpha) for v in buttons], [(True, 1), (False, 0.5)])
+        self.assertEqual(self.guard.menu_labels, {"转发"})
+        self.chat.selectedObject = msg()
+        buttons[1] = button(99)
+        self.guard.menu(param)
+        buttons[1].animate_in()
+        self.assertEqual((buttons[1].enabled, buttons[1].alpha), (True, 1))

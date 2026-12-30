@@ -2,6 +2,9 @@
 
 ## Unreleased / 未发布
 
+- Forward Guard 0.1.3 keeps the single-message forward icon dim through the popup animation and reads action IDs from the live menu.
+- 禁用受限转发 0.1.3 同步快捷图标的动画状态，从当前菜单读取转发图标和文案，避免弹出后恢复正常亮度。
+
 - Forward Guard 0.1.2 dims protected popup actions in place and uses native selection toolbar state.
 - 禁用受限转发 0.1.2 保留弹出菜单中转发项的位置并置灰，多选栏使用原生禁用样式。
 
